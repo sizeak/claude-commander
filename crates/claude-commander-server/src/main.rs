@@ -15,7 +15,7 @@ use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use claude_commander_server::auth::AuthConfig;
 use claude_commander_server::config::{check_no_auth_bind, resolve};
-use claude_commander_server::embed::{self, TokenDecision};
+use claude_commander_server::embed::{self, McpTokenOutcome, TokenDecision};
 
 /// Identify this binary to the telemetry layer (required by `CommanderService`).
 fn frontend() -> FrontendInfo {
@@ -101,7 +101,7 @@ fn resolve_auth(cfg: &ServerConfig, allow_no_auth: bool) -> AuthConfig {
         warn!("authentication disabled (--allow-no-auth); only safe on a loopback bind");
         return AuthConfig::Disabled;
     }
-    match embed::token_decision(cfg) {
+    match embed::token_decision(cfg.token.as_deref()) {
         TokenDecision::Existing(token) => AuthConfig::Token(token),
         TokenDecision::Generated(token) => {
             info!("no token configured; generated a one-time bearer token for this run: {token}");
@@ -111,13 +111,38 @@ fn resolve_auth(cfg: &ServerConfig, allow_no_auth: bool) -> AuthConfig {
     }
 }
 
+/// Give an enabled `[mcp]` table a persistent token. Unlike the admin token,
+/// this binary *does* persist it: an MCP token is pasted into a third party's
+/// configuration, so one that changed every run would be useless. The value is
+/// logged only when it could not be saved, since then the log is the only place
+/// the operator can read it.
+fn settle_mcp_token(
+    config: &mut claude_commander_core::Config,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let path = claude_commander_core::Config::config_file_path()?;
+    match embed::settle_mcp_token(&mut config.mcp, &path) {
+        McpTokenOutcome::Disabled | McpTokenOutcome::Existing => {}
+        McpTokenOutcome::Persisted => {
+            info!("generated an MCP bearer token and saved it as `[mcp] token` in {path:?}");
+        }
+        McpTokenOutcome::Unsaved(e) => {
+            warn!("generated an MCP bearer token but could not save it to {path:?}: {e}");
+            if let Some(token) = &config.mcp.token {
+                info!("MCP bearer token for this run: {token}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     setup_logging(cli.debug);
 
-    let config = claude_commander_core::Config::load()?;
+    let mut config = claude_commander_core::Config::load()?;
     let cfg = resolve_config(config.server.clone(), &cli)?;
+    settle_mcp_token(&mut config)?;
 
     // Hard error (not just a warning) if --allow-no-auth is used on a
     // non-loopback bind: that would expose an unauthenticated API to the
@@ -133,6 +158,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let commander_enabled = config.commander_enabled;
+    let mcp = config.mcp.clone();
     let service = CommanderService::for_cli(config, frontend())?;
     // Drive the same background loops the local TUI runs (agent-state polling,
     // PR-status checks, project auto-pull, state-sync) so remote clients see live
@@ -146,8 +172,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // sessions case hibernation targets — would never hibernate.
     service.start_hibernation_loop();
 
-    let server = embed::start(service, &cfg, auth).await?;
+    let server = embed::start(service, &cfg, auth, &mcp).await?;
     info!("claude-commander-server listening on {}", server.url());
+    if let Some(url) = server.mcp_url() {
+        info!("MCP listening on {url}");
+    }
 
     server.join().await;
     Ok(())

@@ -15,9 +15,9 @@ use std::path::Path;
 
 use claude_commander_core::Config;
 use claude_commander_core::api::CommanderService;
-use claude_commander_core::config::ServerConfig;
+use claude_commander_core::config::{McpConfig, ServerConfig};
 use claude_commander_server::auth::AuthConfig;
-use claude_commander_server::embed::{self, EmbeddedServer, TokenDecision};
+use claude_commander_server::embed::{self, EmbeddedServer, McpTokenOutcome, TokenDecision};
 use claude_commander_tui::EmbeddedServerStatus;
 use tracing::{info, warn};
 
@@ -47,6 +47,9 @@ pub struct ServePlan {
     /// is *not* persisted would change on every launch, which would break every
     /// client the operator had already paired.
     pub persist_token: Option<String>,
+    /// The `[mcp]` settings, with any generated token already persisted and
+    /// mirrored in. The MCP listener only ever runs beside the server.
+    pub mcp: McpConfig,
 }
 
 /// Settle this run's token against already-resolved settings.
@@ -55,8 +58,8 @@ pub struct ServePlan {
 /// but writes nothing. The caller owns the write, and must do it before
 /// constructing the `ConfigStore` so the store's mtime cache does not then see
 /// its own file as an external edit.
-pub fn plan(cfg: ServerConfig) -> ServePlan {
-    let (token, persist_token) = match embed::token_decision(&cfg) {
+pub fn plan(cfg: ServerConfig, mcp: McpConfig) -> ServePlan {
+    let (token, persist_token) = match embed::token_decision(cfg.token.as_deref()) {
         TokenDecision::Existing(t) => (t, None),
         TokenDecision::Generated(t) => (t.clone(), Some(t)),
     };
@@ -65,6 +68,7 @@ pub fn plan(cfg: ServerConfig) -> ServePlan {
         token: Some(token),
         persist_token,
         cfg,
+        mcp,
     }
 }
 
@@ -113,7 +117,7 @@ pub fn prepare(
     if !should_serve(cfg.auto_start, serve, no_serve) {
         return None;
     }
-    let resolved = plan(cfg);
+    let mut resolved = plan(cfg, config.mcp.clone());
 
     if let Some(token) = &resolved.persist_token {
         if let Err(e) = claude_commander_core::config::persist_server_token(config_path, token) {
@@ -122,6 +126,15 @@ pub fn prepare(
         }
         config.server.token = Some(token.clone());
     }
+
+    // The MCP token is settled only on a run that serves, for the same reason
+    // as the server token: a user who never serves should never find one in
+    // their config file.
+    if let McpTokenOutcome::Unsaved(e) = embed::settle_mcp_token(&mut resolved.mcp, config_path) {
+        warn!("generated MCP token could not be saved to {config_path:?}: {e}");
+        warn!("MCP is reachable with it this run, but it will change on the next");
+    }
+    config.mcp.token = resolved.mcp.token.clone();
 
     Some(resolved)
 }
@@ -137,12 +150,19 @@ pub async fn start(
     plan: ServePlan,
 ) -> (Option<EmbeddedServer>, EmbeddedServerStatus) {
     let ServePlan {
-        cfg, auth, token, ..
+        cfg,
+        auth,
+        token,
+        mcp,
+        ..
     } = plan;
-    match embed::start(service, &cfg, auth).await {
+    match embed::start(service, &cfg, auth, &mcp).await {
         Ok(server) => {
             let url = server.url();
             info!("serving the commander API on {url}");
+            if let Some(mcp_url) = server.mcp_url() {
+                info!("serving MCP on {mcp_url}");
+            }
             (Some(server), EmbeddedServerStatus::Listening { url, token })
         }
         Err(e) => {
@@ -183,7 +203,7 @@ mod tests {
             token: Some("configured".into()),
             ..Default::default()
         };
-        let plan = plan(base);
+        let plan = plan(base, McpConfig::default());
         assert_eq!(plan.token.as_deref(), Some("configured"));
         assert!(
             plan.persist_token.is_none(),
@@ -195,7 +215,7 @@ mod tests {
     /// token each paired client is holding.
     #[test]
     fn a_generated_token_is_flagged_for_persistence() {
-        let plan = plan(ServerConfig::default());
+        let plan = plan(ServerConfig::default(), McpConfig::default());
         let token = plan.token.clone().expect("a token is always resolved");
         assert_eq!(plan.persist_token.as_deref(), Some(token.as_str()));
         assert_eq!(token.len(), 64);
@@ -206,7 +226,7 @@ mod tests {
     /// has no way to make that choice deliberate.
     #[test]
     fn the_embedded_server_always_requires_a_token() {
-        let plan = plan(ServerConfig::default());
+        let plan = plan(ServerConfig::default(), McpConfig::default());
         assert!(matches!(plan.auth, AuthConfig::Token(_)));
     }
 
