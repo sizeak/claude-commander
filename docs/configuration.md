@@ -369,6 +369,16 @@ state_sync_interval_ms = 2000
 # port = 7878
 # token = "..."                  # generated and written here on first serve
 # cors_allowed_origins = []      # origins a browser may call /api from
+
+# MCP listener: Commander's sessions as tools for an MCP client (Claude, Claude
+# Code). Runs only while the server above runs. See docs/mcp.md.
+# [mcp]
+# enabled = true                 # off by default
+# bind = "127.0.0.1"
+# port = 7880                    # its own port; serves only /mcp
+# token = "..."                  # its own token, generated and written here on first run
+# allowed_hosts = ["localhost", "127.0.0.1", "::1"]  # add a tunnel's hostname here
+# access = "read"                # "read" (default) or "create"
 ```
 
 ### Serving this machine (`[server]`)
@@ -411,6 +421,14 @@ and rows under the server header could be misrouted to the local backend. A
 loopback server is fine only when it runs against a **separate** data directory.
 claude-commander logs a warning when a configured server's URL is a loopback
 address as a reminder.
+
+### MCP (`[mcp]`)
+
+`[mcp]` adds a second listener beside the server that speaks the Model Context
+Protocol, so Claude (including voice) or Claude Code can ask what your sessions
+are doing. It runs only while the server runs, on its own port, with its own
+bearer token — never the `[server]` token — and is off by default. Setup,
+tools and the Cloudflare tunnel recipe are in [docs/mcp.md](mcp.md).
 
 ## Idle-session hibernation
 

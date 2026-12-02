@@ -346,6 +346,27 @@ impl App {
                         },
                         "server_cors_allowed_origins",
                     ),
+                    // `[mcp]`: the MCP listener runs beside the server, never on
+                    // its own. Its token is generated on first run and, like the
+                    // server token, never rendered here.
+                    SettingsRow::header("MCP"),
+                    SettingsRow::toggle("Enable MCP", self.config.mcp.enabled, "mcp_enabled"),
+                    SettingsRow::text(
+                        "MCP Bind Address",
+                        self.config.mcp.bind.to_string(),
+                        "mcp_bind",
+                    ),
+                    SettingsRow::text("MCP Port", self.config.mcp.port.to_string(), "mcp_port"),
+                    SettingsRow::text(
+                        "MCP Allowed Hosts",
+                        self.config.mcp.allowed_hosts.join(", "),
+                        "mcp_allowed_hosts",
+                    ),
+                    SettingsRow::text(
+                        "MCP Access (read/create)",
+                        self.config.mcp.access.to_string(),
+                        "mcp_access",
+                    ),
                 ])
             }
             SettingsTab::Sections | SettingsTab::Workspaces => {
@@ -1664,26 +1685,36 @@ impl App {
                 self.config.keybindings.set_keys_for(action, parsed);
             }
             SettingsTab::Server => match field_key {
-                "server_bind" => match value.trim().parse::<std::net::IpAddr>() {
-                    Ok(ip) => self.config.server.bind = ip,
-                    Err(_) => {
-                        self.ui_state.status_message = Some((
-                            format!("Not an IP address: {value} (try 127.0.0.1 or 0.0.0.0)"),
-                            std::time::Instant::now() + std::time::Duration::from_secs(4),
-                        ));
-                        return;
-                    }
+                "server_bind" => match self.parse_bind(value) {
+                    Some(ip) => self.config.server.bind = ip,
+                    None => return,
                 },
-                // Port 0 is a legal port that binds an ephemeral one the
-                // operator cannot predict — useless for a client that has to be
-                // pointed at it — so it is refused here.
-                "server_port" => match value.trim().parse::<u16>() {
-                    Ok(p) if p > 0 => self.config.server.port = p,
-                    _ => {
-                        self.ui_state.status_message = Some((
-                            format!("Not a port: {value} (1-65535)"),
-                            std::time::Instant::now() + std::time::Duration::from_secs(4),
-                        ));
+                "server_port" => match self.parse_port(value) {
+                    Some(p) => self.config.server.port = p,
+                    None => return,
+                },
+                "mcp_bind" => match self.parse_bind(value) {
+                    Some(ip) => self.config.mcp.bind = ip,
+                    None => return,
+                },
+                "mcp_port" => match self.parse_port(value) {
+                    Some(p) => self.config.mcp.port = p,
+                    None => return,
+                },
+                // An empty list is stored as empty and enforced as the loopback
+                // default (`McpConfig::effective_allowed_hosts`), never as
+                // "allow every host".
+                "mcp_allowed_hosts" => {
+                    self.config.mcp.allowed_hosts = value
+                        .split(',')
+                        .map(|h| h.trim().to_string())
+                        .filter(|h| !h.is_empty())
+                        .collect();
+                }
+                "mcp_access" => match value.parse() {
+                    Ok(access) => self.config.mcp.access = access,
+                    Err(msg) => {
+                        self.flash_status(msg);
                         return;
                     }
                 },
@@ -1738,6 +1769,40 @@ impl App {
         self.persist_config();
     }
 
+    /// Show a short-lived status message (a rejected settings value).
+    fn flash_status(&mut self, message: String) {
+        self.ui_state.status_message = Some((
+            message,
+            std::time::Instant::now() + std::time::Duration::from_secs(4),
+        ));
+    }
+
+    /// Parse a bind address typed into the settings modal, flashing why on
+    /// failure.
+    fn parse_bind(&mut self, value: &str) -> Option<std::net::IpAddr> {
+        let parsed = value.trim().parse().ok();
+        if parsed.is_none() {
+            self.flash_status(format!(
+                "Not an IP address: {value} (try 127.0.0.1 or 0.0.0.0)"
+            ));
+        }
+        parsed
+    }
+
+    /// Parse a listen port typed into the settings modal, flashing why on
+    /// failure. Port 0 is a legal port that binds an ephemeral one the operator
+    /// cannot predict — useless for a client that has to be pointed at it — so
+    /// it is refused.
+    fn parse_port(&mut self, value: &str) -> Option<u16> {
+        match value.trim().parse::<u16>() {
+            Ok(p) if p > 0 => Some(p),
+            _ => {
+                self.flash_status(format!("Not a port: {value} (1-65535)"));
+                None
+            }
+        }
+    }
+
     /// Set a boolean General-tab setting to a typed value and persist.
     ///
     /// Booleans are stored as real `bool`s on [`Config`]; this avoids the
@@ -1764,6 +1829,7 @@ impl App {
             "stt_pause_media" => self.config.stt.pause_media = value,
             "telemetry_enabled" => self.config.telemetry.enabled = value,
             "server_auto_start" => self.config.server.auto_start = value,
+            "mcp_enabled" => self.config.mcp.enabled = value,
             _ => {
                 warn!("Unknown boolean setting: {}", field_key);
                 return;

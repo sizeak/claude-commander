@@ -1068,6 +1068,75 @@ fn submitting_the_token_placeholder_leaves_the_token_alone() {
     );
 }
 
+// --- Settings: Server tab, MCP section -----------------------------------
+
+#[test]
+fn server_tab_has_mcp_rows_but_never_the_mcp_token() {
+    let mut app = make_test_app();
+    app.config.mcp.token = Some("mcp-sekret".into());
+    let rows = app.build_settings_rows(SettingsTab::Server);
+    let keys: Vec<&str> = rows
+        .iter()
+        .map(|r| r.field_key.as_str())
+        .filter(|k| !k.is_empty())
+        .collect();
+    for key in [
+        "mcp_enabled",
+        "mcp_bind",
+        "mcp_port",
+        "mcp_allowed_hosts",
+        "mcp_access",
+    ] {
+        assert!(keys.contains(&key), "{key} missing from {keys:?}");
+    }
+    assert!(!keys.iter().any(|k| k.contains("mcp_token")), "{keys:?}");
+    for r in &rows {
+        assert!(
+            !r.text_value().contains("mcp-sekret"),
+            "MCP token leaked into the {} row",
+            r.field_key
+        );
+    }
+}
+
+#[test]
+fn mcp_settings_edits_round_trip_into_config() {
+    let mut app = make_test_app();
+    app.apply_bool_setting("mcp_enabled", true);
+    app.apply_settings_edit(SettingsTab::Server, "mcp_bind", "0.0.0.0");
+    app.apply_settings_edit(SettingsTab::Server, "mcp_port", "9001");
+    app.apply_settings_edit(
+        SettingsTab::Server,
+        "mcp_allowed_hosts",
+        "localhost, cc.example.com",
+    );
+    app.apply_settings_edit(SettingsTab::Server, "mcp_access", "create");
+
+    assert!(app.config.mcp.enabled);
+    assert_eq!(app.config.mcp.bind.to_string(), "0.0.0.0");
+    assert_eq!(app.config.mcp.port, 9001);
+    assert_eq!(
+        app.config.mcp.allowed_hosts,
+        ["localhost", "cc.example.com"]
+    );
+    assert_eq!(
+        app.config.mcp.access,
+        claude_commander_core::config::McpAccess::Create
+    );
+}
+
+#[test]
+fn mcp_settings_reject_bad_values_without_changing_config() {
+    let mut app = make_test_app();
+    let before = app.config.mcp.clone();
+    app.apply_settings_edit(SettingsTab::Server, "mcp_bind", "not-an-ip");
+    for bad in ["0", "70000", "eight"] {
+        app.apply_settings_edit(SettingsTab::Server, "mcp_port", bad);
+    }
+    app.apply_settings_edit(SettingsTab::Server, "mcp_access", "admin");
+    assert_eq!(app.config.mcp, before);
+}
+
 // --- Palette: copy server token -------------------------------------------
 
 #[test]
