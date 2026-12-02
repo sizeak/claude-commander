@@ -12,6 +12,7 @@
 mod config;
 mod config_store;
 pub mod keybindings;
+mod mcp;
 mod migrations;
 mod server;
 pub mod storage;
@@ -21,6 +22,7 @@ mod view_mode;
 
 pub use config::*;
 pub use config_store::ConfigStore;
+pub use mcp::{McpAccess, McpConfig, persist_token as persist_mcp_token};
 pub use server::{ServerConfig, persist_token as persist_server_token};
 /// The locked atomic-write plumbing `StateStore` uses, re-exported because the
 /// TUI crate persists `tui.json` beside `state.json` and must take the same lock
@@ -83,6 +85,66 @@ pub(crate) fn write_private_file(
         let _ = std::fs::remove_file(&tmp_path);
     })
 }
+
+/// Write `token` into the `[<table>]` table of the `config.toml` at
+/// `config_path` (`[server]`'s admin token, `[mcp]`'s MCP token), leaving the
+/// rest of the file — including comments and formatting — exactly as it was.
+///
+/// This is surgical rather than a whole-config re-serialise on purpose. The
+/// generated token is persisted *automatically*, on a launch where the operator
+/// did nothing but start the TUI, so it must not be the thing that silently
+/// strips the comments out of a hand-written config file. (`ConfigStore::mutate`
+/// does re-serialise wholesale, but only in response to a deliberate settings
+/// edit.)
+///
+/// Goes through [`write_private_file`], so the file
+/// stays `0o600` and the write is atomic — the same discipline every other
+/// token-bearing write here uses.
+pub(crate) fn persist_table_token(
+    config_path: &std::path::Path,
+    table: &str,
+    token: &str,
+) -> crate::error::Result<()> {
+    use crate::error::ConfigError;
+
+    // A missing file is not an error: the token is simply the first thing in it.
+    let existing = std::fs::read_to_string(config_path).unwrap_or_default();
+    let mut doc = existing
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| ConfigError::SaveFailed(format!("config.toml is not valid TOML: {e}")))?;
+
+    // `contains_table`/`Item::is_table` are true only for a `[server]` *header*
+    // table, so testing that and replacing on false would delete a perfectly
+    // valid inline `server = { bind = "0.0.0.0", port = 9999 }` — the exact data
+    // loss this function exists to prevent (receipt: toml_edit-0.25.12
+    // `item.rs:209` `is_table` → `as_table`, which is `None` for
+    // `Value::InlineTable`; pinned by `server.rs`'s
+    // `persist_token_preserves_an_inline_server_table`). So insert only
+    // when the key is genuinely absent, and edit whatever is there through
+    // `as_table_like_mut`, which accepts both spellings (`item.rs:311-317`).
+    let item = doc
+        .as_table_mut()
+        .entry(table)
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
+    match item.as_table_like_mut() {
+        Some(existing) => {
+            existing.insert("token", toml_edit::value(token));
+        }
+        None => {
+            // The key is present but not a table at all (`server = 3`). Core's
+            // loader would have rejected the file before we got here, so this is
+            // unreachable in practice; replacing is the only sane repair.
+            let mut fresh = toml_edit::Table::new();
+            fresh.insert("token", toml_edit::value(token));
+            *item = toml_edit::Item::Table(fresh);
+        }
+    }
+
+    write_private_file(config_path, doc.to_string())
+        .map_err(|e| ConfigError::SaveFailed(e.to_string()))?;
+    Ok(())
+}
+
 pub use keybindings::{BindableAction, KeyBinding, KeyBindings};
 pub use storage::*;
 pub use store::StateStore;

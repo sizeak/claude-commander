@@ -114,57 +114,11 @@ impl std::fmt::Debug for ServerConfig {
 
 /// Write `token` into the `[server]` table of the `config.toml` at
 /// `config_path`, leaving the rest of the file — including comments and
-/// formatting — exactly as it was.
-///
-/// This is surgical rather than a whole-config re-serialise on purpose. The
-/// generated token is persisted *automatically*, on a launch where the operator
-/// did nothing but start the TUI, so it must not be the thing that silently
-/// strips the comments out of a hand-written config file. (`ConfigStore::mutate`
-/// does re-serialise wholesale, but only in response to a deliberate settings
-/// edit.)
-///
-/// Goes through [`write_private_file`](super::write_private_file), so the file
-/// stays `0o600` and the write is atomic — the same discipline every other
-/// token-bearing write here uses.
+/// formatting — exactly as it was. See
+/// [`persist_table_token`](super::persist_table_token) for why this is a
+/// surgical edit rather than a whole-config re-serialise.
 pub fn persist_token(config_path: &std::path::Path, token: &str) -> crate::error::Result<()> {
-    use crate::error::ConfigError;
-
-    // A missing file is not an error: the token is simply the first thing in it.
-    let existing = std::fs::read_to_string(config_path).unwrap_or_default();
-    let mut doc = existing
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| ConfigError::SaveFailed(format!("config.toml is not valid TOML: {e}")))?;
-
-    // `contains_table`/`Item::is_table` are true only for a `[server]` *header*
-    // table, so testing that and replacing on false would delete a perfectly
-    // valid inline `server = { bind = "0.0.0.0", port = 9999 }` — the exact data
-    // loss this function exists to prevent (receipt: toml_edit-0.25.12
-    // `item.rs:209` `is_table` → `as_table`, which is `None` for
-    // `Value::InlineTable`; pinned by
-    // `persist_token_preserves_an_inline_server_table` below). So insert only
-    // when the key is genuinely absent, and edit whatever is there through
-    // `as_table_like_mut`, which accepts both spellings (`item.rs:311-317`).
-    let server = doc
-        .as_table_mut()
-        .entry("server")
-        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()));
-    match server.as_table_like_mut() {
-        Some(table) => {
-            table.insert("token", toml_edit::value(token));
-        }
-        None => {
-            // `server` is present but not a table at all (`server = 3`). Core's
-            // loader would have rejected the file before we got here, so this is
-            // unreachable in practice; replacing is the only sane repair.
-            let mut table = toml_edit::Table::new();
-            table.insert("token", toml_edit::value(token));
-            *server = toml_edit::Item::Table(table);
-        }
-    }
-
-    super::write_private_file(config_path, doc.to_string())
-        .map_err(|e| ConfigError::SaveFailed(e.to_string()))?;
-    Ok(())
+    super::persist_table_token(config_path, "server", token)
 }
 
 #[cfg(test)]
