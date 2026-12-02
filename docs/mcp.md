@@ -74,7 +74,9 @@ claude mcp add --transport http commander http://127.0.0.1:7880/mcp \
   a 401 without the token and a 404 with it. A tunnel routed to it cannot reach
   `/api`, `/ws/attach` or the web UI.
 - **Always authenticated.** There is no unauthenticated MCP mode, even on loopback
-  and even when the API runs with `--allow-no-auth`.
+  and even when the API runs with `--allow-no-auth`. Every method and path is
+  checked before the MCP transport sees the request, and a non-loopback bind
+  without a configured token refuses to start.
 - **Host allow-list.** Requests whose `Host` is not in `allowed_hosts` are refused
   with 403, which defeats DNS rebinding against a loopback listener.
 
@@ -82,28 +84,56 @@ claude mcp add --transport http commander http://127.0.0.1:7880/mcp \
 
 The deployment this was built for: Claude (web, mobile, voice) reaches Commander
 on a home machine with no inbound ports open, through a Cloudflare MCP portal for
-user sign-in and a Cloudflare Tunnel for transport. Hostnames below are
-placeholders.
+user sign-in and a Cloudflare Tunnel for transport — with `cloudflared` running
+on a **different machine on the LAN** from Commander. Hostnames and addresses
+below are placeholders.
 
-1. **Bind where the tunnel can reach.** If `cloudflared` runs on the same machine,
-   the default `127.0.0.1` is fine. If it runs elsewhere on the LAN, set `bind` to
-   this machine's LAN address (or `0.0.0.0`).
-2. **Route the tunnel to the MCP port.** Add a public hostname, e.g.
-   `commander-mcp.example.com`, whose service is `http://<this-machine>:7880` —
-   the MCP port, **not** the API's 7878. Routing it to the API would expose the
-   full session-control surface.
-3. **Allow that hostname.** The tunnel forwards the public hostname as `Host`, so
-   add it, keeping the loopback entries for local clients:
+```
+Claude ──▶ MCP portal (OAuth) ──▶ Cloudflare edge ──▶ cloudflared (LAN host A)
+                                                         │ plain HTTP across the LAN
+                                                         ▼
+                                       Commander MCP listener (LAN host B, :7880)
+```
+
+1. **Bind to Commander's LAN address.** `cloudflared` is on another machine, so
+   loopback is out of reach:
 
    ```toml
    [mcp]
-   allowed_hosts = ["localhost", "127.0.0.1", "::1", "commander-mcp.example.com"]
+   enabled = true
+   bind = "192.168.1.50"     # Commander's LAN address (or "0.0.0.0")
    ```
 
-   Without this every request through the tunnel is a 403.
+   A non-loopback bind **requires** `[mcp] token`. Normally it is generated and
+   saved on the first run; if it cannot be saved (or was removed by hand) the
+   server refuses to start and says why, rather than guarding a LAN-reachable
+   port with a per-run token nobody can read.
+2. **Route the tunnel to the MCP port.** In the tunnel's configuration, add a
+   public hostname, e.g. `commander-mcp.example.com`, whose service is
+   `http://192.168.1.50:7880` — Commander's LAN address and the MCP port, **not**
+   the API's 7878. Routing it to the API would expose the full session-control
+   surface.
+3. **Allow the hostnames clients will send.** By default `cloudflared` passes the
+   public hostname through as the `Host` header, and a LAN client (Claude Code on
+   another machine) sends the address it dialled, e.g. `192.168.1.50:7880`. List
+   both — an entry without a port matches any port — keeping loopback for local
+   clients:
+
+   ```toml
+   [mcp]
+   allowed_hosts = [
+     "localhost", "127.0.0.1", "::1",
+     "commander-mcp.example.com",   # forwarded by cloudflared
+     "192.168.1.50",                # LAN clients dialling Commander directly
+   ]
+   ```
+
+   A request with any other `Host` is a 403, and the server logs a warning naming
+   the refused host and the `allowed_hosts` key, so a missing entry is easy to
+   spot.
 4. **Protect the hostname with Cloudflare Access** — an Access application on
    `commander-mcp.example.com` whose policy admits only the portal (a service-auth
-   policy), so the origin is not reachable by anyone who learns the hostname.
+   policy), so the public hostname is not usable by anyone who learns it.
 5. **Put an MCP portal in front.** Add `https://commander-mcp.example.com/mcp` as a
    server in a Cloudflare MCP portal, configured to send
    `Authorization: Bearer <[mcp] token>` to it. The portal handles OAuth sign-in
@@ -111,9 +141,27 @@ placeholders.
    appears as something like `commander_overview`).
 6. **Connect Claude** to the portal's URL as a custom connector.
 
+**The LAN hop is the weak link.** Cloudflare Access protects the public hostname,
+not Commander's port: anything on the LAN can connect to `192.168.1.50:7880`
+directly and bypass Cloudflare entirely. There the MCP bearer token is the only
+gate — every method and path on the port is checked against it before anything
+else runs — and it crosses the LAN **in plaintext**, readable by anything that
+can observe that traffic. So:
+
+- firewall the MCP port to accept connections only from the `cloudflared` host
+  (and any LAN machine you run Claude Code on), e.g. with `nftables`/`ufw` on
+  Commander's machine;
+- treat the MCP token as a secret, distinct from `[server] token` (the server
+  refuses to start if they match), and rotate it by deleting it and restarting if
+  you suspect it leaked;
+- keep `access = "read"` unless you need the write tools.
+
 Cloudflare's dashboards and APIs change; treat steps 2, 4 and 5 as the shape of
 the setup rather than click-by-click instructions, and check Cloudflare's own
-documentation for the current way to configure each.
+documentation for the current way to configure each. That `cloudflared` forwards
+the public hostname as `Host` is its default as observed in this deployment; a
+tunnel configured with an origin `httpHostHeader` override sends that value
+instead, which is then what `allowed_hosts` must contain.
 
 The transport is stateless and answers each request with a single JSON response
 (no long-lived event streams), so a proxy's idle-connection timeout does not cut
@@ -125,5 +173,6 @@ it off mid-session.
 |---|---|
 | Connection refused | The server isn't running, `[mcp] enabled` is false, or the port differs. The server logs `serving MCP on …` when it starts the listener. |
 | 401 | Missing or wrong token — or the `[server]` token was sent instead of `[mcp] token`. |
-| 403 "Host header is not allowed" | The request's `Host` (often a tunnel hostname) is not in `allowed_hosts`. |
+| 403 "Host header is not allowed" | The request's `Host` (a tunnel hostname, or the LAN address a client dialled) is not in `allowed_hosts`. The server log names the refused host. |
+| Server won't start: "[mcp] bind = … is reachable from the network, but [mcp] token is not set" | A non-loopback bind with no token. Set one, or delete the empty key and restart so one is generated and saved. |
 | Server won't start: "[mcp] token must differ from [server] token" | Set a different `[mcp] token`, or delete it to have one generated. |

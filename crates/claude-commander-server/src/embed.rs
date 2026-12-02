@@ -99,6 +99,11 @@ pub enum StartError {
     /// `[mcp] token` is the same as the admin `[server]` token. The MCP token
     /// is handed to third parties, so sharing it would hand them the whole API.
     McpTokenReusesAdminToken,
+    /// The MCP listener would bind a routable address with no `[mcp] token`.
+    /// Off loopback the token is the only gate (a tunnel's last hop is plain
+    /// HTTP across the LAN), so a per-run token nobody can see is refused rather
+    /// than generated.
+    McpUnauthenticatedBind(String),
 }
 
 impl std::fmt::Display for StartError {
@@ -108,6 +113,7 @@ impl std::fmt::Display for StartError {
             Self::Bind { addr, source } => {
                 write!(f, "could not bind {addr}: {source}")
             }
+            Self::McpUnauthenticatedBind(msg) => write!(f, "{msg}"),
             Self::McpTokenReusesAdminToken => f.write_str(
                 "[mcp] token must differ from [server] token: the MCP token is given to \
                  third-party connectors and must not unlock the full API",
@@ -119,7 +125,9 @@ impl std::fmt::Display for StartError {
 impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::UnauthenticatedBind(_) | Self::McpTokenReusesAdminToken => None,
+            Self::UnauthenticatedBind(_)
+            | Self::McpTokenReusesAdminToken
+            | Self::McpUnauthenticatedBind(_) => None,
             Self::Bind { source, .. } => Some(source),
         }
     }
@@ -285,9 +293,11 @@ async fn bind(requested: SocketAddr) -> Result<(tokio::net::TcpListener, SocketA
 ///
 /// The MCP listener **always** requires its token — there is no MCP equivalent
 /// of `--allow-no-auth`, even on loopback, and even when the API itself runs
-/// without auth — so a non-loopback MCP bind is never unauthenticated. A missing
-/// token is generated for this run only: the frontends persist one first
-/// ([`settle_mcp_token`]), so reaching that arm means the write failed.
+/// without auth. The frontends persist a token first ([`settle_mcp_token`]), so
+/// a missing one here means that write failed: on loopback a per-run token is
+/// generated (only local processes can reach the port), but a routable bind is
+/// refused, because there a token nobody can read would leave the operator with
+/// a listener they cannot use and no stable secret guarding it.
 fn mcp_auth(mcp: &McpConfig, admin: &AuthConfig) -> Result<Option<AuthConfig>, StartError> {
     if !mcp.enabled {
         return Ok(None);
@@ -300,6 +310,14 @@ fn mcp_auth(mcp: &McpConfig, admin: &AuthConfig) -> Result<Option<AuthConfig>, S
     }
     let token = match token_decision(mcp.token.as_deref()) {
         TokenDecision::Existing(t) => t,
+        TokenDecision::Generated(_) if !mcp.bind.is_loopback() => {
+            return Err(StartError::McpUnauthenticatedBind(format!(
+                "[mcp] bind = {} is reachable from the network, but [mcp] token is not set: \
+                 the token is the only thing guarding the MCP port there. Set [mcp] token \
+                 (or remove it and restart so one is generated and saved), or bind to loopback.",
+                mcp.bind
+            )));
+        }
         TokenDecision::Generated(t) => {
             tracing::warn!(
                 "[mcp] has no token; generated one for this run only (it was not saved)"
@@ -931,6 +949,107 @@ mod tests {
             call["result"]["content"][0]["text"], "There are no sessions.",
             "{call}"
         );
+    }
+
+    /// Off loopback, the MCP port is reachable by the whole LAN (the tunnel's
+    /// hop is plain HTTP from another machine), so its token is the only gate:
+    /// a routable bind with no token must refuse to start, and say why.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn a_routable_mcp_bind_without_a_token_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::handlers::test_support::test_state(&dir);
+        let mcp = McpConfig {
+            enabled: true,
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+            token: None,
+            ..Default::default()
+        };
+        let err = start(
+            state.service.clone(),
+            &api_cfg(),
+            AuthConfig::Token("admin".into()),
+            &mcp,
+        )
+        .await
+        .expect_err("no token on a routable bind");
+        assert!(
+            matches!(err, StartError::McpUnauthenticatedBind(_)),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("[mcp] token"), "{msg}");
+        assert!(msg.contains("0.0.0.0"), "{msg}");
+    }
+
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn a_routable_mcp_bind_with_a_token_serves() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::handlers::test_support::test_state(&dir);
+        let mut mcp = mcp_cfg("mcp-token");
+        mcp.bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+        let server = start(
+            state.service.clone(),
+            &api_cfg(),
+            AuthConfig::Token("admin".into()),
+            &mcp,
+        )
+        .await
+        .unwrap();
+        let port = server.mcp_addr().unwrap().port();
+        let url = format!("http://127.0.0.1:{port}/mcp");
+        let client = reqwest::Client::new();
+        let anon = mcp_post(&client, &url, INIT).send().await.unwrap();
+        assert_eq!(anon.status(), 401);
+        let ok = mcp_post(&client, &url, INIT)
+            .bearer_auth("mcp-token")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok.status(), 200);
+    }
+
+    /// Every method on `/mcp` — not just POST — is refused before rmcp sees
+    /// it, since anyone on the LAN can reach the port directly.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn every_mcp_method_needs_the_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::handlers::test_support::test_state(&dir);
+        let server = start(
+            state.service.clone(),
+            &api_cfg(),
+            AuthConfig::Token("admin".into()),
+            &mcp_cfg("mcp-token"),
+        )
+        .await
+        .unwrap();
+        let url = server.mcp_url().unwrap();
+        let client = reqwest::Client::new();
+        for method in [
+            reqwest::Method::GET,
+            reqwest::Method::POST,
+            reqwest::Method::DELETE,
+            reqwest::Method::PUT,
+            reqwest::Method::OPTIONS,
+        ] {
+            let resp = client
+                .request(method.clone(), &url)
+                .header("Accept", "application/json, text/event-stream")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), 401, "{method} /mcp without a token");
+            let wrong = client
+                .request(method.clone(), &url)
+                .bearer_auth("admin")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(wrong.status(), 401, "{method} /mcp with the admin token");
+        }
     }
 
     /// A build without the `mcp` feature never listens, whatever the config says.
