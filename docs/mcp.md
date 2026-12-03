@@ -54,8 +54,8 @@ instead, so a supervisor sees the failure.
 |---|---|---|
 | `enabled` | `false` | Run the MCP listener beside the server. |
 | `bind` | `127.0.0.1` | Interface to listen on. |
-| `port` | `7880` | Its own port — never the API's; the server refuses an MCP port equal to `[server] port`. |
-| `token` | generated | Bearer token clients must send. Must differ from `[server] token`; the server refuses to start if they match. |
+| `port` | `7880` | Its own port — never the API's: MCP is not started on `[server] port`, and the settings modal will not save one. |
+| `token` | generated | Bearer token clients must send. Must differ from `[server] token`: MCP is not started if they match, and the settings modal will not save a `[server] token` equal to it. |
 | `allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | `Host` header values accepted (DNS-rebinding protection). An entry without a port matches any port. An empty list means the loopback default, never "any host". |
 
 The settings modal's **Server** tab edits everything except the token.
@@ -158,8 +158,8 @@ can observe that traffic. So:
   (and any LAN machine you run Claude Code on), e.g. with `nftables`/`ufw` on
   Commander's machine;
 - treat the MCP token as a secret, distinct from `[server] token` (the server
-  refuses to start if they match), and rotate it by deleting it and restarting if
-  you suspect it leaked.
+  will not start MCP if they match), and rotate it by deleting it and restarting
+  if you suspect it leaked.
 
 Cloudflare's dashboards and APIs change; treat steps 2, 4 and 5 as the shape of
 the setup rather than click-by-click instructions, and check Cloudflare's own
@@ -179,7 +179,7 @@ it off mid-session.
 | Connection refused | The server isn't running, `[mcp] enabled` is false, MCP was refused at startup (see the rows below), or the port differs. The server logs `serving MCP on http://…/mcp` when it starts the listener. |
 | 401 | Missing or wrong token — or the `[server]` token was sent instead of `[mcp] token`. |
 | 403 `Forbidden: Host header is not allowed` | The request's `Host` (a tunnel hostname, or the LAN address a client dialled) is not in `allowed_hosts`. The server logs a warning starting `MCP request refused: Host` that names the refused host and the `allowed_hosts` it was checked against. |
-| MCP not started: "[mcp] is enabled but [mcp] token is not set, so the MCP listener was not started" | No token: one was generated but could not be saved (an earlier log line says why — usually an unwritable `config.toml`), or it was removed by hand. Set one, or fix the file and restart so one is generated and saved. |
+| MCP not started: "[mcp] is enabled but [mcp] token is not set, so the MCP listener was not started" | No token: one was generated but could not be saved (an earlier log line says why — usually an unwritable `config.toml`). Set one, or fix the file and restart so one is generated and saved. |
 | MCP not started: "[mcp] token must differ from [server] token" | Set a different `[mcp] token`, or delete it to have one generated. |
 | MCP not started: "[mcp] port must differ from [server] port" | Give `[mcp] port` its own port (the default is 7880). |
 | MCP not started: "could not bind …" | Something else holds the MCP port — often another Commander server already running. |
