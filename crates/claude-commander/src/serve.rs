@@ -132,7 +132,10 @@ pub fn prepare(
     // their config file.
     if let McpTokenOutcome::Unsaved(e) = embed::settle_mcp_token(&mut resolved.mcp, config_path) {
         warn!("generated MCP token could not be saved to {config_path:?}: {e}");
-        warn!("MCP is reachable with it this run, but it will change on the next");
+        // Off loopback `settle_mcp_token` discards it and the start is refused.
+        if resolved.mcp.token.is_some() {
+            warn!("MCP is reachable with it this run, but it will change on the next");
+        }
     }
     config.mcp.token = resolved.mcp.token.clone();
 

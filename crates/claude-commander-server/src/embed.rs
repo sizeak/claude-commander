@@ -177,12 +177,28 @@ impl EmbeddedServer {
         self.mcp_addr().map(mcp_url)
     }
 
-    /// Serve until the task ends (i.e. forever, absent an error).
+    /// Serve until a listener stops (i.e. forever, absent an error).
+    ///
+    /// Returns as soon as *either* the API or the MCP listener ends, so a
+    /// standalone server never carries on silently without half of what it was
+    /// configured to serve; the survivor is aborted when `self` drops.
     pub async fn join(mut self) {
-        // Taking the handle disarms `Drop`, so awaiting here cannot race the
-        // abort that dropping this value would otherwise perform.
-        if let Some(task) = self.task.take() {
-            let _ = task.await;
+        // Taking the API handle disarms its abort in `Drop`, so awaiting it
+        // cannot race that abort; the MCP handle is awaited by reference and
+        // aborted on drop, which is a no-op if it is the one that finished.
+        let Some(api) = self.task.take() else {
+            return;
+        };
+        match self.mcp.as_mut() {
+            Some(mcp) => {
+                tokio::select! {
+                    _ = api => tracing::error!("the API listener stopped"),
+                    _ = &mut mcp.task => tracing::error!("the MCP listener stopped"),
+                }
+            }
+            None => {
+                let _ = api.await;
+            }
         }
     }
 }
@@ -289,23 +305,30 @@ async fn bind(requested: SocketAddr) -> Result<(tokio::net::TcpListener, SocketA
     Ok((listener, addr))
 }
 
+/// Whether this build will serve `[mcp]`: it is enabled, and the `mcp` feature
+/// is compiled in. Silent; [`start`] is what warns about an `enabled = true`
+/// this build cannot honour, so the warning appears once.
+pub fn mcp_will_serve(mcp: &McpConfig) -> bool {
+    mcp.enabled && cfg!(feature = "mcp")
+}
+
 /// The MCP listener's auth, or `None` when it should not run.
 ///
 /// The MCP listener **always** requires its token — there is no MCP equivalent
 /// of `--allow-no-auth`, even on loopback, and even when the API itself runs
 /// without auth. The frontends persist a token first ([`settle_mcp_token`]), so
-/// a missing one here means that write failed: on loopback a per-run token is
-/// generated (only local processes can reach the port), but a routable bind is
-/// refused, because there a token nobody can read would leave the operator with
-/// a listener they cannot use and no stable secret guarding it.
+/// a missing one here means that write failed (`settle_mcp_token` keeps an
+/// unsaved token only on loopback): on loopback a per-run token is generated
+/// (only local processes can reach the port), but a routable bind is refused,
+/// because there a token nobody can read would leave the operator with a
+/// listener they cannot use and no stable secret guarding it.
 fn mcp_auth(mcp: &McpConfig, admin: &AuthConfig) -> Result<Option<AuthConfig>, StartError> {
-    if !mcp.enabled {
-        return Ok(None);
-    }
-    if cfg!(not(feature = "mcp")) {
-        tracing::warn!(
-            "[mcp] enabled = true, but this build has no MCP support (the `mcp` feature)"
-        );
+    if !mcp_will_serve(mcp) {
+        if mcp.enabled {
+            tracing::warn!(
+                "[mcp] enabled = true, but this build has no MCP support (the `mcp` feature)"
+            );
+        }
         return Ok(None);
     }
     let token = match token_decision(mcp.token.as_deref()) {
@@ -371,8 +394,9 @@ pub enum McpTokenOutcome {
     Existing,
     /// A token was generated and written to `config.toml`.
     Persisted,
-    /// A token was generated but could not be saved: it works for this run
-    /// only. Carries the write error.
+    /// A token was generated but could not be saved. On loopback it is kept
+    /// and works for this run only; off loopback it is discarded, so [`start`]
+    /// refuses. Carries the write error.
     Unsaved(claude_commander_core::Error),
 }
 
@@ -386,20 +410,30 @@ pub enum McpTokenOutcome {
 /// therefore call this before [`start`], and before any `ConfigStore` is built
 /// over `config_path` (whose mtime cache would otherwise read this write as an
 /// external edit).
+///
+/// A token that could not be saved is kept only on a loopback bind. Off
+/// loopback it is dropped, leaving `mcp.token` unset so [`start`] refuses with
+/// [`StartError::McpUnauthenticatedBind`]: a LAN-reachable port guarded by a
+/// secret the operator was never shown is worse than one that does not start.
 pub fn settle_mcp_token(mcp: &mut McpConfig, config_path: &Path) -> McpTokenOutcome {
-    if !mcp.enabled {
+    if !mcp_will_serve(mcp) {
         return McpTokenOutcome::Disabled;
     }
     match token_decision(mcp.token.as_deref()) {
         TokenDecision::Existing(_) => McpTokenOutcome::Existing,
         TokenDecision::Generated(token) => {
-            let outcome =
-                match claude_commander_core::config::persist_mcp_token(config_path, &token) {
-                    Ok(()) => McpTokenOutcome::Persisted,
-                    Err(e) => McpTokenOutcome::Unsaved(e),
-                };
-            mcp.token = Some(token);
-            outcome
+            match claude_commander_core::config::persist_mcp_token(config_path, &token) {
+                Ok(()) => {
+                    mcp.token = Some(token);
+                    McpTokenOutcome::Persisted
+                }
+                Err(e) => {
+                    if mcp.bind.is_loopback() {
+                        mcp.token = Some(token);
+                    }
+                    McpTokenOutcome::Unsaved(e)
+                }
+            }
         }
     }
 }
@@ -1088,6 +1122,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn settling_generates_persists_and_mirrors_a_token() {
         let dir = tempfile::tempdir().unwrap();
@@ -1108,6 +1143,7 @@ mod tests {
         assert!(on_disk.mcp.enabled);
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn settling_leaves_an_existing_token_and_the_file_alone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1122,6 +1158,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
 
+    #[cfg(feature = "mcp")]
     #[test]
     fn an_unsaveable_token_still_works_for_this_run() {
         let dir = tempfile::tempdir().unwrap();
@@ -1136,5 +1173,82 @@ mod tests {
             McpTokenOutcome::Unsaved(_)
         ));
         assert!(mcp.token.is_some());
+    }
+
+    /// Off loopback a token that could not be saved is one nobody can read, so
+    /// it must not be kept: left unset, `start` refuses and says why, instead
+    /// of guarding a LAN-reachable port with an invisible secret.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn an_unsaveable_token_on_a_routable_bind_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        let mut mcp = McpConfig {
+            enabled: true,
+            bind: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 0,
+            ..Default::default()
+        };
+        assert!(matches!(
+            settle_mcp_token(&mut mcp, &blocker.join("config.toml")),
+            McpTokenOutcome::Unsaved(_)
+        ));
+        assert!(mcp.token.is_none(), "an unseen token must not be kept");
+
+        let state = crate::handlers::test_support::test_state(&dir);
+        let err = start(
+            state.service.clone(),
+            &api_cfg(),
+            AuthConfig::Token("admin".into()),
+            &mcp,
+        )
+        .await
+        .expect_err("no usable token on a routable bind");
+        assert!(
+            matches!(err, StartError::McpUnauthenticatedBind(_)),
+            "{err:?}"
+        );
+    }
+
+    /// A build that cannot serve MCP must not generate or write a token for it.
+    #[cfg(not(feature = "mcp"))]
+    #[test]
+    fn without_the_feature_settling_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[mcp]\nenabled = true\n").unwrap();
+        let mut mcp = McpConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            settle_mcp_token(&mut mcp, &path),
+            McpTokenOutcome::Disabled
+        ));
+        assert!(mcp.token.is_none());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "[mcp]\nenabled = true\n"
+        );
+    }
+
+    /// The standalone binary serves by `join`ing; if the MCP listener dies,
+    /// `join` must return rather than leave a server that silently stopped
+    /// serving what the operator enabled.
+    #[tokio::test]
+    async fn join_returns_when_the_mcp_listener_stops() {
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+        let server = EmbeddedServer {
+            addr,
+            task: Some(tokio::spawn(std::future::pending())),
+            mcp: Some(Listener {
+                addr,
+                task: tokio::spawn(async {}),
+            }),
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), server.join())
+            .await
+            .expect("join must return once the MCP listener has stopped");
     }
 }

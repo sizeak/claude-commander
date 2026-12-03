@@ -116,9 +116,15 @@ fn resolve_auth(cfg: &ServerConfig, allow_no_auth: bool) -> AuthConfig {
 /// configuration, so one that changed every run would be useless. The value is
 /// logged only when it could not be saved, since then the log is the only place
 /// the operator can read it.
+///
+/// A no-op — not even resolving the config path — unless this run will
+/// actually serve MCP.
 fn settle_mcp_token(
     config: &mut claude_commander_core::Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if !embed::mcp_will_serve(&config.mcp) {
+        return Ok(());
+    }
     let path = claude_commander_core::Config::config_file_path()?;
     match embed::settle_mcp_token(&mut config.mcp, &path) {
         McpTokenOutcome::Disabled | McpTokenOutcome::Existing => {}
@@ -142,7 +148,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut config = claude_commander_core::Config::load()?;
     let cfg = resolve_config(config.server.clone(), &cli)?;
-    settle_mcp_token(&mut config)?;
 
     // Hard error (not just a warning) if --allow-no-auth is used on a
     // non-loopback bind: that would expose an unauthenticated API to the
@@ -150,6 +155,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the operator gets the message on stderr before anything else runs.
     check_no_auth_bind(cfg.bind, cli.allow_no_auth)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+
+    // After the bind check, so a run that is about to be refused never
+    // writes a token into config.toml.
+    settle_mcp_token(&mut config)?;
 
     let auth = resolve_auth(&cfg, cli.allow_no_auth);
 
@@ -178,6 +187,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("MCP listening on {url}");
     }
 
+    // Serving is meant to last forever, so `join` returning means a listener
+    // stopped; exit non-zero so a supervisor sees a failure, not a clean exit.
     server.join().await;
-    Ok(())
+    Err("a listener stopped unexpectedly; see the log above".into())
 }

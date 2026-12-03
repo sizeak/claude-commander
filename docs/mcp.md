@@ -174,5 +174,5 @@ it off mid-session.
 | Connection refused | The server isn't running, `[mcp] enabled` is false, or the port differs. The server logs `serving MCP on …` when it starts the listener. |
 | 401 | Missing or wrong token — or the `[server]` token was sent instead of `[mcp] token`. |
 | 403 "Host header is not allowed" | The request's `Host` (a tunnel hostname, or the LAN address a client dialled) is not in `allowed_hosts`. The server log names the refused host. |
-| Server won't start: "[mcp] bind = … is reachable from the network, but [mcp] token is not set" | A non-loopback bind with no token. Set one, or delete the empty key and restart so one is generated and saved. |
+| Server won't start: "[mcp] bind = … is reachable from the network, but [mcp] token is not set" | A non-loopback bind with no token: one was generated but could not be saved (the log says why — usually an unwritable `config.toml`). Set one by hand, or fix the file and restart so one is generated and saved. |
 | Server won't start: "[mcp] token must differ from [server] token" | Set a different `[mcp] token`, or delete it to have one generated. |
