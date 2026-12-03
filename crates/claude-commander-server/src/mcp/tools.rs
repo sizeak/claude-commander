@@ -260,10 +260,15 @@ impl CommanderMcp {
                     .review_diff(&info.session_id, Some(format::MAX_DIFF_BYTES))
                     .await;
                 let diff = tool_err(diff, &what)?;
-                return Ok(match diff.filter(|d| !d.raw.trim().is_empty()) {
-                    Some(diff) => text(format::cap_diff(&diff.raw, diff.untracked_complete), None),
-                    None => text(format!("{} has no changes.", info.title), None),
-                });
+                return Ok(text(
+                    match diff {
+                        Some(diff) => {
+                            format::full_diff(&info.title, &diff.raw, diff.untracked_complete)
+                        }
+                        None => format!("{} has no changes.", info.title),
+                    },
+                    None,
+                ));
             }
             let stat = tool_err(self.service.diff_stat(&info.session_id).await, &what)?;
             Ok(match stat.filter(|s| !s.trim().is_empty()) {
