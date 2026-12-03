@@ -302,7 +302,9 @@ async fn list_untracked(path: &Path) -> Option<Vec<String>> {
 ///
 /// With a `budget`, no further file is diffed once the patch has reached that
 /// many bytes — for a caller that will cap the result anyway — and the patch is
-/// then marked incomplete. `count` always counts every untracked file.
+/// then marked incomplete. Stopping drops the stream, and with it the diffs
+/// already in flight, whose children are killed rather than left to run.
+/// `count` always counts every untracked file.
 pub(crate) async fn untracked_patch_and_count(
     path: &Path,
     budget: Option<usize>,
@@ -343,6 +345,11 @@ pub(crate) async fn untracked_patch_and_count(
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
+                // Stopping at the budget drops the in-flight `output()`
+                // futures; without this their children would keep running
+                // (a dropped child is not killed by default: tokio-1.52.3
+                // `src/process/mod.rs:199-206`).
+                .kill_on_drop(true)
                 .output()
         })
         .buffered(UNTRACKED_DIFF_CONCURRENCY);
