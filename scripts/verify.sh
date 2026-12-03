@@ -121,7 +121,16 @@ EOF
 # ---------------------------------------------------------------------------
 
 lane_fmt() { cc_run_in_shell "" cargo "cargo fmt --all -- --check"; }
-lane_clippy() { cc_run_in_shell "" cargo "cargo clippy --workspace --all-targets -- -D warnings"; }
+# The second pass lints the server without its default `mcp` feature: no
+# workspace member builds it that way, so `--workspace` alone never compiles the
+# `cfg(not(feature = "mcp"))` code. Mirrors ci.yml's Clippy job.
+lane_clippy() {
+  cc_run_in_shell "" cargo "
+    set -e
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p claude-commander-server --no-default-features --all-targets -- -D warnings
+  "
+}
 lane_build() {
   cc_run_in_shell "" cargo "cargo build --workspace --all-targets" || return $?
   # Core's `test-support` must reach the build over dev edges only; see
@@ -134,7 +143,16 @@ lane_build() {
     return 1
   fi
 }
-lane_test() { cc_run_in_shell "" cargo "cargo test --workspace"; }
+# The server's lib tests again without `mcp`, for the same reason as the
+# clippy lane's second pass: it is the only run that reaches its
+# `cfg(not(feature = "mcp"))` tests. Mirrors ci.yml's Build & Test job.
+lane_test() {
+  cc_run_in_shell "" cargo "
+    set -e
+    cargo test --workspace
+    cargo test -p claude-commander-server --no-default-features --lib
+  "
+}
 
 lane_pub_get() {
   # CI's first client step, and it is load-bearing rather than mere setup.
