@@ -1280,8 +1280,11 @@ mod tests {
     fn the_docs_quote_the_real_refusals() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/mcp.md");
         let Ok(docs) = std::fs::read_to_string(path) else {
-            // Test output, not library logging: a unit test installs no
-            // tracing subscriber, so `tracing::warn!` would print nothing.
+            // Test output, not logging, so `eprintln!`. `tracing::warn!`
+            // would likely print nothing: until a subscriber is installed,
+            // events go to `NoSubscriber`, which discards them
+            // (tracing-core-0.1.36 `src/dispatcher.rs:202-208`), and this
+            // crate's tests appear to install none (only `main.rs` does).
             eprintln!("{path} is not present; skipping");
             return;
         };

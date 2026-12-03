@@ -1487,18 +1487,12 @@ speed = 1.25
     #[cfg(unix)]
     #[test]
     fn test_load_from_path_honours_legacy_default_when_migration_write_fails() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "default_program = \"codex\"\n").unwrap();
-        if std::fs::metadata(&path).unwrap().uid() == 0 {
+        if !crate::test_fs::chmod_denies_access(&path, 0o444) {
             return;
         }
-
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o444);
-        std::fs::set_permissions(&path, permissions).unwrap();
 
         let config = Config::load_from_path(&path).unwrap();
 
@@ -1508,8 +1502,6 @@ speed = 1.25
     #[cfg(unix)]
     #[test]
     fn test_load_from_path_uses_migrated_content_when_migration_write_fails() {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(
@@ -1526,13 +1518,9 @@ command = "codex"
 "#,
         )
         .unwrap();
-        if std::fs::metadata(&path).unwrap().uid() == 0 {
+        if !crate::test_fs::chmod_denies_access(&path, 0o444) {
             return;
         }
-
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o444);
-        std::fs::set_permissions(&path, permissions).unwrap();
 
         let config = Config::load_from_path(&path).unwrap();
 

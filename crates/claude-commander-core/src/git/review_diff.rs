@@ -1438,13 +1438,6 @@ index 0000000..2222222
         );
     }
 
-    /// Root reads a mode-000 file regardless of its permissions
-    /// (`CAP_DAC_OVERRIDE`), so a test that needs git to fail reading one
-    /// cannot set that failure up as root and must skip it.
-    fn running_as_root() -> bool {
-        nix::unistd::geteuid().is_root()
-    }
-
     #[tokio::test]
     async fn untracked_failure_makes_absence_non_authoritative() {
         let tmp = init_repo().await;
@@ -1477,18 +1470,15 @@ index 0000000..2222222
             );
         }
 
-        if running_as_root() {
-            return;
-        }
         // An untracked file git can enumerate but not read is the nastier case:
         // `git diff --no-index` spawns fine and exits 128 ("cannot hash") with an
         // empty stdout, so the file is absent from a patch that otherwise looks
         // perfectly successful.
         let unreadable = p.join("unreadable.txt");
         fs::write(&unreadable, "secret\n").unwrap();
-        let mut perms = fs::metadata(&unreadable).unwrap().permissions();
-        perms.set_mode(0o000);
-        fs::set_permissions(&unreadable, perms).unwrap();
+        if !crate::test_fs::chmod_denies_access(&unreadable, 0o000) {
+            return;
+        }
 
         let patch = crate::git::diff::untracked_patch_and_count(p, None).await;
         let coverage = patch.coverage;
@@ -1517,9 +1507,6 @@ index 0000000..2222222
     /// it was not left out "for length".
     #[tokio::test]
     async fn a_failed_untracked_file_outranks_the_budget() {
-        if running_as_root() {
-            return;
-        }
         let tmp = init_repo().await;
         let p = tmp.path();
         fs::write(p.join("file.txt"), "v1\n").unwrap();
@@ -1531,9 +1518,9 @@ index 0000000..2222222
         fs::write(&unreadable, "secret\n").unwrap();
         fs::write(p.join("b.txt"), "new\n").unwrap();
         fs::write(p.join("c.txt"), "new\n").unwrap();
-        let mut perms = fs::metadata(&unreadable).unwrap().permissions();
-        perms.set_mode(0o000);
-        fs::set_permissions(&unreadable, perms).unwrap();
+        if !crate::test_fs::chmod_denies_access(&unreadable, 0o000) {
+            return;
+        }
 
         let both = crate::git::diff::untracked_patch_and_count(p, Some(1)).await;
         let readable_only = {
