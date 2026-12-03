@@ -702,8 +702,8 @@ impl CommanderService {
     ///
     /// With a `budget`, untracked files stop being diffed once the composition
     /// reaches that many bytes ([`compose_review_diff_within`]), for a caller
-    /// that will cut it there anyway; `untracked_complete` then says whether
-    /// any were left out.
+    /// that will cut it there anyway; [`ComposedDiff::untracked`] then says
+    /// whether any were left out, and whether for length or because git failed.
     pub async fn review_diff(
         &self,
         session_id: &SessionId,

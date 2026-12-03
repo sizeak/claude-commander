@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use claude_commander_core::agent::strip_ansi;
 use claude_commander_core::api::CommanderService;
+use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_protocol::api::SessionInfo;
 use claude_commander_viewmodel::resolve::match_projects;
 use rmcp::{
@@ -261,10 +262,12 @@ impl CommanderMcp {
                     .await;
                 let diff = tool_err(diff, &what)?;
                 // No diff at all is an empty, whole one: "has no changes".
-                let (raw, whole) = diff
+                let (raw, untracked) = diff
                     .as_ref()
-                    .map_or(("", true), |d| (d.raw.as_str(), d.untracked_complete));
-                return Ok(text(format::full_diff(&info.title, raw, whole), None));
+                    .map_or(("", UntrackedCoverage::Complete), |d| {
+                        (d.raw.as_str(), d.untracked)
+                    });
+                return Ok(text(format::full_diff(&info.title, raw, untracked), None));
             }
             let stat = tool_err(self.service.diff_stat(&info.session_id).await, &what)?;
             Ok(match stat.filter(|s| !s.trim().is_empty()) {

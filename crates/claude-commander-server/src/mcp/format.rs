@@ -9,6 +9,7 @@
 
 use std::collections::BTreeMap;
 
+use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
 use claude_commander_protocol::pr::{PrState, ReviewDecision};
 use claude_commander_protocol::session::{AgentState, SessionId};
@@ -354,26 +355,38 @@ pub fn output_lines(requested: Option<u32>) -> usize {
         .clamp(1, MAX_OUTPUT_LINES)
 }
 
-/// The note a full diff carries when some untracked files could not be
-/// diffed (git failed on one, or composition stopped at the byte budget).
+/// The note a full diff carries when git failed on some of its untracked
+/// files ([`UntrackedCoverage::Failed`]).
 pub const UNTRACKED_MISSING: &str = "[some untracked files could not be shown]";
 
+/// The note a full diff carries when composition stopped at the byte budget
+/// before every untracked file was diffed ([`UntrackedCoverage::OverBudget`]).
+pub const UNTRACKED_OMITTED: &str = "[untracked files omitted for length]";
+
 /// The answer to a full-diff request: `diff` capped by [`cap_diff`], or that
-/// `title` has no changes. `whole` is false when the untracked half of `diff`
-/// is incomplete; that is then always said — even when nothing was truncated,
-/// and instead of "no changes" for an empty diff, since the summary counts an
-/// untracked file the diff could not show.
-pub fn full_diff(title: &str, diff: &str, whole: bool) -> String {
-    match (diff.trim().is_empty(), whole) {
-        (true, true) => format!("{title} has no changes."),
-        (true, false) => {
-            format!(
-                "No diff could be shown for {title}: some of its untracked files could not be read."
-            )
+/// `title` has no changes. When the untracked half of `diff` is incomplete
+/// that is always said, with why — even when nothing was truncated, and
+/// instead of "no changes" for an empty diff, since the summary counts an
+/// untracked file the diff does not show.
+pub fn full_diff(title: &str, diff: &str, untracked: UntrackedCoverage) -> String {
+    let empty = diff.trim().is_empty();
+    let note = match untracked {
+        UntrackedCoverage::Complete if empty => return format!("{title} has no changes."),
+        UntrackedCoverage::Complete => return cap_diff(diff, true),
+        UntrackedCoverage::OverBudget if empty => {
+            return format!(
+                "No diff could be shown for {title}: its untracked files were omitted for length."
+            );
         }
-        (false, true) => cap_diff(diff, true),
-        (false, false) => format!("{}{UNTRACKED_MISSING}\n", cap_diff(diff, false)),
-    }
+        UntrackedCoverage::Failed if empty => {
+            return format!(
+                "No diff could be shown for {title}: some of its untracked files could not be read."
+            );
+        }
+        UntrackedCoverage::OverBudget => UNTRACKED_OMITTED,
+        UntrackedCoverage::Failed => UNTRACKED_MISSING,
+    };
+    format!("{}{note}\n", cap_diff(diff, false))
 }
 
 /// Cap a full diff at [`MAX_DIFF_LINES`] lines / [`MAX_DIFF_BYTES`] bytes,
@@ -686,25 +699,35 @@ pub(crate) mod tests {
         assert!(cap_diff(&wide, true).len() <= MAX_DIFF_BYTES + 100);
     }
 
-    /// A diff whose untracked half could not be composed must say so whether
-    /// or not it was truncated, and an empty one must not claim "no changes"
-    /// while the summary counts the untracked file it could not read.
+    /// A diff whose untracked half is incomplete must say so whether or not it
+    /// was truncated, and why: left out for length, or unreadable. An empty one
+    /// must not claim "no changes" while the summary counts the untracked file
+    /// it does not show.
     #[test]
-    fn an_incomplete_full_diff_says_so() {
-        assert_eq!(full_diff("X", "", true), "X has no changes.");
-        assert_eq!(full_diff("X", " \n", true), "X has no changes.");
-        assert_eq!(full_diff("X", "+a\n", true), "+a\n");
+    fn an_incomplete_full_diff_says_so_and_why() {
+        use UntrackedCoverage::{Complete, Failed, OverBudget};
+        assert_eq!(full_diff("X", "", Complete), "X has no changes.");
+        assert_eq!(full_diff("X", " \n", Complete), "X has no changes.");
+        assert_eq!(full_diff("X", "+a\n", Complete), "+a\n");
 
-        let empty = full_diff("X", "", false);
+        let empty = full_diff("X", "", Failed);
         assert!(!empty.contains("no changes"), "{empty}");
-        assert!(empty.contains("untracked files"), "{empty}");
+        assert!(empty.contains("could not be read"), "{empty}");
+        let empty = full_diff("X", "", OverBudget);
+        assert!(!empty.contains("no changes"), "{empty}");
+        assert!(empty.contains("omitted for length"), "{empty}");
 
-        let partial = full_diff("X", "+a\n", false);
-        assert!(partial.starts_with("+a\n"), "{partial}");
+        let failed = full_diff("X", "+a\n", Failed);
+        assert!(failed.starts_with("+a\n"), "{failed}");
         assert!(
-            partial.ends_with(&format!("{UNTRACKED_MISSING}\n")),
-            "{partial}"
+            failed.ends_with(&format!("{UNTRACKED_MISSING}\n")),
+            "{failed}"
         );
+
+        let cut = full_diff("X", "+a\n", OverBudget);
+        assert!(cut.starts_with("+a\n"), "{cut}");
+        assert!(cut.ends_with(&format!("{UNTRACKED_OMITTED}\n")), "{cut}");
+        assert!(!cut.contains(UNTRACKED_MISSING), "{cut}");
     }
 
     /// A first line wider than the whole byte cap (a minified file, a lockfile)
