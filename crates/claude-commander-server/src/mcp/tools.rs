@@ -324,12 +324,12 @@ impl CommanderMcp {
 
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CommanderMcp {
+    /// `serverInfo` is the embedding application's identity (the TUI binary,
+    /// or the standalone server), not this library crate's.
     fn get_info(&self) -> ServerConfig {
+        let app = self.service.frontend();
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
-            .with_server_info(Implementation::new(
-                "claude-commander",
-                env!("CARGO_PKG_VERSION"),
-            ))
+            .with_server_info(Implementation::new(&app.name, &app.version))
             .with_instructions(INSTRUCTIONS)
     }
 }
@@ -473,6 +473,17 @@ mod tests {
         );
         assert!(output.starts_with("Taking \"mcp srvr\""), "{output}");
         assert!(output.ends_with("has no live output."), "{output}");
+    }
+
+    /// `serverInfo` names the application serving MCP (the TUI, or the
+    /// standalone server), not this library crate.
+    #[test]
+    fn server_info_is_the_frontends() {
+        let dir = TempDir::new().unwrap();
+        let mcp = seeded(&dir, &[]);
+        let info = mcp.get_info().server_info;
+        assert_eq!(info.name, "claude-commander-server-test");
+        assert_eq!(info.version, "0.0.0");
     }
 
     #[tokio::test]

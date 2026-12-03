@@ -1049,7 +1049,11 @@ mod tests {
             .json()
             .await
             .unwrap();
-        assert_eq!(init["result"]["serverInfo"]["name"], "claude-commander");
+        // The embedding frontend's identity (the test fixture's), not the crate's.
+        assert_eq!(
+            init["result"]["serverInfo"]["name"],
+            "claude-commander-server-test"
+        );
         assert!(
             init["result"]["instructions"]
                 .as_str()

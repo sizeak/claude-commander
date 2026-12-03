@@ -60,6 +60,8 @@ pub struct CommanderService {
     comments: Arc<CommentStore>,
     reviewed: Arc<ReviewedStore>,
     telemetry: Telemetry,
+    /// The embedding application, as given to [`Self::new`].
+    frontend: Arc<FrontendInfo>,
     /// Bounded in-memory ledger of recent cascade / push-stack operations,
     /// surfaced through [`Self::snapshot`]. Capped at
     /// [`OPERATION_LEDGER_CAP`]; oldest entries are evicted.
@@ -157,6 +159,7 @@ impl CommanderService {
             comments,
             reviewed,
             telemetry,
+            frontend: Arc::new(frontend),
             operations: Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             next_op_id: Arc::new(std::sync::atomic::AtomicU64::new(1)),
             gh_available: Arc::new(tokio::sync::OnceCell::new()),
@@ -202,6 +205,13 @@ impl CommanderService {
     /// telemetry is disabled.
     pub fn telemetry(&self) -> &Telemetry {
         &self.telemetry
+    }
+
+    /// The application embedding this service — its name and version, for
+    /// anything that has to identify the app to a peer (the MCP listener's
+    /// `serverInfo`). Not [`crate::VERSION`], which is this library's.
+    pub fn frontend(&self) -> &FrontendInfo {
+        &self.frontend
     }
 
     pub fn session_manager(&self) -> &SessionManager {
