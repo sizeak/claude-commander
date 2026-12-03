@@ -108,7 +108,19 @@ pub(crate) fn persist_table_token(
     use crate::error::ConfigError;
 
     // A missing file is not an error: the token is simply the first thing in it.
-    let existing = std::fs::read_to_string(config_path).unwrap_or_default();
+    // Any *other* read failure is, since treating it as empty would replace the
+    // whole config with a file holding only the token.
+    let existing = match std::fs::read_to_string(config_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(ConfigError::SaveFailed(format!(
+                "could not read {}: {e}",
+                config_path.display()
+            ))
+            .into());
+        }
+    };
     let mut doc = existing
         .parse::<toml_edit::DocumentMut>()
         .map_err(|e| ConfigError::SaveFailed(format!("config.toml is not valid TOML: {e}")))?;
@@ -150,6 +162,40 @@ pub use storage::*;
 pub use store::StateStore;
 pub use theme::{ColorValue, ThemeOverrides};
 pub use view_mode::ViewMode;
+
+#[cfg(test)]
+mod persist_table_token_tests {
+    use super::persist_table_token;
+
+    #[test]
+    fn a_missing_file_is_created_holding_the_token() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        persist_table_token(&path, "mcp", "t").unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("[mcp]") && after.contains("token = \"t\""),
+            "{after}"
+        );
+    }
+
+    /// A file that exists but cannot be read must not be mistaken for a
+    /// missing one: that would atomically replace the operator's whole config
+    /// with a file holding nothing but the token. Invalid UTF-8 is the portable
+    /// way to make `read_to_string` fail on a file that is there (an
+    /// unreadable-mode file is readable by root, so would not fail everywhere).
+    #[test]
+    fn an_unreadable_file_is_an_error_and_is_left_alone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        let original: &[u8] = b"branch_prefix = \"wt/\"\n# \xff\xfe\n";
+        std::fs::write(&path, original).unwrap();
+
+        let err = persist_table_token(&path, "mcp", "t").expect_err("unreadable config");
+        assert!(err.to_string().contains("could not read"), "{err}");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+}
 
 #[cfg(all(test, unix))]
 mod write_private_file_tests {
