@@ -3,6 +3,7 @@
 use super::colour_picker::PickerOutcome;
 use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
+use claude_commander_core::config::{McpConfig, ServerConfig};
 
 /// Shown in the Server tab's Bearer Token row in place of the token itself, which
 /// is operator-equivalent and must not be on screen during a screen-share. Also
@@ -1675,65 +1676,55 @@ impl App {
 
                 self.config.keybindings.set_keys_for(action, parsed);
             }
-            SettingsTab::Server => match field_key {
-                "server_bind" => match self.parse_bind(value) {
-                    Some(ip) => self.config.server.bind = ip,
-                    None => return,
-                },
-                "server_port" | "mcp_port" => {
-                    let Some(port) = self.parse_port(value) else {
-                        return;
-                    };
-                    let (mut server, mut mcp) =
-                        (self.config.server.clone(), self.config.mcp.clone());
-                    let other_key = if field_key == "server_port" {
-                        server.port = port;
-                        "[mcp] port"
-                    } else {
-                        mcp.port = port;
-                        "[server] port"
-                    };
-                    // The server refuses to start MCP on the API's own port, so
-                    // the modal refuses to save one, by the same rule.
-                    if mcp.port_conflict(&server).is_some() {
-                        self.set_status_message(format!("Port {port} is already {other_key}"), 4);
+            SettingsTab::Server => {
+                // Edit copies of both tables, then save them only if together
+                // they pass the rules the server enforces at start-up.
+                let (mut server, mut mcp) = (self.config.server.clone(), self.config.mcp.clone());
+                match field_key {
+                    "server_bind" => match self.parse_bind(value) {
+                        Some(ip) => server.bind = ip,
+                        None => return,
+                    },
+                    "server_port" => match self.parse_port(value) {
+                        Some(port) => server.port = port,
+                        None => return,
+                    },
+                    "mcp_port" => match self.parse_port(value) {
+                        Some(port) => mcp.port = port,
+                        None => return,
+                    },
+                    "mcp_bind" => match self.parse_bind(value) {
+                        Some(ip) => mcp.bind = ip,
+                        None => return,
+                    },
+                    // An empty list is stored as empty and enforced as the
+                    // loopback default (`McpConfig::effective_allowed_hosts`),
+                    // never as "allow every host".
+                    "mcp_allowed_hosts" => mcp.allowed_hosts = parse_csv_list(value),
+                    "server_token" => {
+                        let trimmed = value.trim();
+                        // The row renders a placeholder instead of the secret,
+                        // so submitting it unchanged has to mean "leave it
+                        // alone" rather than "set the token to the literal text
+                        // `(set)`". Matched exactly, not by a leading `(`, so a
+                        // token that happens to start with one is still settable.
+                        if trimmed == TOKEN_SET_PLACEHOLDER || trimmed == TOKEN_UNSET_PLACEHOLDER {
+                            return;
+                        }
+                        server.token = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                    }
+                    "server_cors_allowed_origins" => {
+                        server.cors_allowed_origins = parse_csv_list(value);
+                    }
+                    _ => {
+                        warn!("Unknown server setting: {}", field_key);
                         return;
                     }
-                    self.config.server = server;
-                    self.config.mcp = mcp;
                 }
-                "mcp_bind" => match self.parse_bind(value) {
-                    Some(ip) => self.config.mcp.bind = ip,
-                    None => return,
-                },
-                // An empty list is stored as empty and enforced as the loopback
-                // default (`McpConfig::effective_allowed_hosts`), never as
-                // "allow every host".
-                "mcp_allowed_hosts" => self.config.mcp.allowed_hosts = parse_csv_list(value),
-                "server_token" => {
-                    let trimmed = value.trim();
-                    // The row renders a placeholder instead of the secret, so
-                    // submitting it unchanged has to mean "leave it alone" rather
-                    // than "set the token to the literal text `(set)`". Matched
-                    // exactly, not by a leading `(`, so a token that happens to
-                    // start with one is still settable.
-                    if trimmed == TOKEN_SET_PLACEHOLDER || trimmed == TOKEN_UNSET_PLACEHOLDER {
-                        return;
-                    }
-                    self.config.server.token = if trimmed.is_empty() {
-                        None
-                    } else {
-                        Some(trimmed.to_string())
-                    };
-                }
-                "server_cors_allowed_origins" => {
-                    self.config.server.cors_allowed_origins = parse_csv_list(value);
-                }
-                _ => {
-                    warn!("Unknown server setting: {}", field_key);
+                if !self.commit_server_tables(server, mcp) {
                     return;
                 }
-            },
+            }
             SettingsTab::Sections => {
                 // Sections tab handles its own persistence via save_sections_config
                 return;
@@ -1804,13 +1795,41 @@ impl App {
             "stt_pause_media" => self.config.stt.pause_media = value,
             "telemetry_enabled" => self.config.telemetry.enabled = value,
             "server_auto_start" => self.config.server.auto_start = value,
-            "mcp_enabled" => self.config.mcp.enabled = value,
+            "mcp_enabled" => {
+                let mcp = McpConfig {
+                    enabled: value,
+                    ..self.config.mcp.clone()
+                };
+                if !self.commit_server_tables(self.config.server.clone(), mcp) {
+                    return;
+                }
+            }
             _ => {
                 warn!("Unknown boolean setting: {}", field_key);
                 return;
             }
         }
         self.persist_config();
+    }
+
+    /// Adopt edited `[server]` and `[mcp]` tables, unless together they break a
+    /// rule the server would refuse MCP for at start-up — in which case flash
+    /// why and keep the current ones. Every edit that can create a conflict
+    /// (either port, either token, enabling MCP) comes through here. Only a
+    /// problem the edit *introduces* refuses it, so a hand-edited config that
+    /// already breaks two rules can still be fixed one edit at a time.
+    fn commit_server_tables(&mut self, server: ServerConfig, mcp: McpConfig) -> bool {
+        let before = server_table_problems(&self.config.server, &self.config.mcp);
+        if let Some(problem) = server_table_problems(&server, &mcp)
+            .into_iter()
+            .find(|p| !before.contains(p))
+        {
+            self.set_status_message(problem, 4);
+            return false;
+        }
+        self.config.server = server;
+        self.config.mcp = mcp;
+        true
     }
 
     /// Persist the current config via the store (updates mtime so hot-reload
@@ -3776,6 +3795,24 @@ fn parse_csv_list(value: &str) -> Vec<String> {
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
         .collect()
+}
+
+/// Why the server would refuse to start MCP from these tables, worded as its
+/// `StartError`s are: the rules themselves are core's
+/// ([`McpConfig::port_conflict`], [`McpConfig::reuses_admin_token`]), shared
+/// with the server's `mcp_preflight`, so the modal and the server cannot
+/// disagree about what is refused.
+fn server_table_problems(server: &ServerConfig, mcp: &McpConfig) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Some(port) = mcp.port_conflict(server) {
+        problems.push(format!(
+            "[mcp] port must differ from [server] port (both are {port})"
+        ));
+    }
+    if mcp.reuses_admin_token(server.token.as_deref()) {
+        problems.push("[mcp] token must differ from [server] token".to_string());
+    }
+    problems
 }
 
 #[cfg(test)]

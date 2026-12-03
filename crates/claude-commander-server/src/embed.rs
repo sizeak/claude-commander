@@ -377,7 +377,11 @@ pub fn mcp_preflight(
     let Some(token) = mcp.token.as_deref().filter(|t| !t.is_empty()) else {
         return Err(StartError::McpTokenMissing);
     };
-    if matches!(admin, AuthConfig::Token(admin) if admin == token) {
+    let admin = match admin {
+        AuthConfig::Token(admin) => Some(admin.as_str()),
+        AuthConfig::Disabled => None,
+    };
+    if mcp.reuses_admin_token(admin) {
         return Err(StartError::McpTokenReusesAdminToken);
     }
     if let Some(port) = mcp.port_conflict(server) {

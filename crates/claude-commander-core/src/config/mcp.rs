@@ -111,6 +111,20 @@ impl McpConfig {
     pub fn port_conflict(&self, server: &super::ServerConfig) -> Option<u16> {
         (self.enabled && self.port != 0 && self.port == server.port).then_some(self.port)
     }
+
+    /// Whether this table, enabled, carries `admin` — the token that unlocks
+    /// the whole API — as its own. The MCP token is handed to third parties, so
+    /// the server refuses to start MCP with the admin token and the settings
+    /// modal refuses to save one. `admin` is the token the API actually
+    /// enforces (`[server] token`, or one given on the command line); an
+    /// absent or empty token on either side is no token and reuses nothing.
+    pub fn reuses_admin_token(&self, admin: Option<&str>) -> bool {
+        self.enabled
+            && matches!(
+                (self.token.as_deref(), admin),
+                (Some(mcp), Some(admin)) if !mcp.is_empty() && mcp == admin
+            )
+    }
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -238,6 +252,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(mcp(true, 0).port_conflict(&ephemeral), None);
+    }
+
+    /// The token rule the server's start-up refusal and the settings modal
+    /// share: an *enabled* `[mcp]` may not carry the admin token. An empty or
+    /// absent token on either side is no token, so it reuses nothing.
+    #[test]
+    fn reuses_admin_token_is_an_enabled_mcp_holding_the_admin_token() {
+        let mcp = |enabled, token: Option<&str>| McpConfig {
+            enabled,
+            token: token.map(String::from),
+            ..Default::default()
+        };
+        assert!(mcp(true, Some("t")).reuses_admin_token(Some("t")));
+        assert!(!mcp(true, Some("t")).reuses_admin_token(Some("u")));
+        assert!(!mcp(true, Some("t")).reuses_admin_token(None));
+        assert!(!mcp(true, None).reuses_admin_token(Some("t")));
+        assert!(!mcp(true, Some("")).reuses_admin_token(Some("")));
+        assert!(
+            !mcp(false, Some("t")).reuses_admin_token(Some("t")),
+            "a disabled [mcp] serves nothing, so its token unlocks nothing"
+        );
     }
 
     #[test]

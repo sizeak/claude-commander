@@ -1188,6 +1188,71 @@ fn mcp_and_server_ports_must_differ() {
     assert!(msg.contains("[mcp] port"), "{msg}");
 }
 
+/// Enabling MCP is an edit that can create the port conflict too: with MCP off
+/// its port may equal the server's, so turning it on must be refused, not
+/// saved as a config the server would then refuse to start MCP from.
+#[test]
+fn enabling_mcp_on_the_server_port_is_refused() {
+    let mut app = make_test_app();
+    app.apply_settings_edit(SettingsTab::Server, "server_port", "7878");
+    app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7878");
+    app.apply_bool_setting("mcp_enabled", true);
+    assert!(!app.config.mcp.enabled, "a conflicting MCP must stay off");
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert!(msg.contains("[server] port"), "{msg}");
+
+    app.ui_state.status_message = None;
+    app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7880");
+    app.apply_bool_setting("mcp_enabled", true);
+    assert!(app.config.mcp.enabled);
+    assert!(app.ui_state.status_message.is_none());
+}
+
+/// The admin token must never be the MCP token (the MCP token is handed to
+/// third parties): the modal refuses a `[server]` token equal to an enabled
+/// `[mcp]`'s, and refuses enabling an `[mcp]` whose token is the admin one.
+#[test]
+fn the_server_token_may_not_be_the_mcp_token() {
+    let mut app = make_test_app();
+    app.config.mcp.token = Some("shared".into());
+    app.apply_bool_setting("mcp_enabled", true);
+    assert!(app.config.mcp.enabled);
+
+    app.apply_settings_edit(SettingsTab::Server, "server_token", "shared");
+    assert_ne!(app.config.server.token.as_deref(), Some("shared"));
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert!(msg.contains("[mcp] token"), "{msg}");
+
+    app.apply_bool_setting("mcp_enabled", false);
+    app.apply_settings_edit(SettingsTab::Server, "server_token", "shared");
+    assert_eq!(app.config.server.token.as_deref(), Some("shared"));
+    app.ui_state.status_message = None;
+    app.apply_bool_setting("mcp_enabled", true);
+    assert!(
+        !app.config.mcp.enabled,
+        "enabling would reuse the admin token"
+    );
+    assert!(app.ui_state.status_message.is_some());
+}
+
+/// A config that already breaks a rule (hand-edited) must stay fixable from the
+/// modal: an edit is refused only for a problem it introduces, so fixing one
+/// of two problems is not blocked by the other.
+#[test]
+fn an_existing_conflict_does_not_block_fixing_another() {
+    let mut app = make_test_app();
+    app.config.server.port = 7878;
+    app.config.server.token = Some("shared".into());
+    app.config.mcp.enabled = true;
+    app.config.mcp.port = 7878;
+    app.config.mcp.token = Some("shared".into());
+
+    app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7880");
+    assert_eq!(app.config.mcp.port, 7880);
+    app.apply_settings_edit(SettingsTab::Server, "server_token", "admin");
+    assert_eq!(app.config.server.token.as_deref(), Some("admin"));
+}
+
 // --- Palette: copy server token -------------------------------------------
 
 #[test]
