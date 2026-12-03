@@ -1438,6 +1438,13 @@ index 0000000..2222222
         );
     }
 
+    /// Root reads a mode-000 file regardless of its permissions
+    /// (`CAP_DAC_OVERRIDE`), so a test that needs git to fail reading one
+    /// cannot set that failure up as root and must skip it.
+    fn running_as_root() -> bool {
+        nix::unistd::geteuid().is_root()
+    }
+
     #[tokio::test]
     async fn untracked_failure_makes_absence_non_authoritative() {
         let tmp = init_repo().await;
@@ -1460,7 +1467,19 @@ index 0000000..2222222
         )
         .await;
         assert_eq!(patch.coverage, UntrackedCoverage::Failed);
+        for untracked in [UntrackedCoverage::Failed, UntrackedCoverage::OverBudget] {
+            assert!(
+                !ComposedDiff {
+                    untracked,
+                    ..Default::default()
+                }
+                .absence_is_authoritative()
+            );
+        }
 
+        if running_as_root() {
+            return;
+        }
         // An untracked file git can enumerate but not read is the nastier case:
         // `git diff --no-index` spawns fine and exits 128 ("cannot hash") with an
         // empty stdout, so the file is absent from a patch that otherwise looks
@@ -1490,15 +1509,6 @@ index 0000000..2222222
             "a file git failed to diff must mark the patch incomplete, or pruning \
              will treat it as reverted and delete its comments"
         );
-        for untracked in [UntrackedCoverage::Failed, UntrackedCoverage::OverBudget] {
-            assert!(
-                !ComposedDiff {
-                    untracked,
-                    ..Default::default()
-                }
-                .absence_is_authoritative()
-            );
-        }
     }
 
     /// A failed file outranks the budget: when one untracked file could not be
@@ -1507,6 +1517,9 @@ index 0000000..2222222
     /// it was not left out "for length".
     #[tokio::test]
     async fn a_failed_untracked_file_outranks_the_budget() {
+        if running_as_root() {
+            return;
+        }
         let tmp = init_repo().await;
         let p = tmp.path();
         fs::write(p.join("file.txt"), "v1\n").unwrap();
