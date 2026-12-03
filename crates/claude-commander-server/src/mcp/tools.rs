@@ -123,7 +123,7 @@ fn no_project_matches(query: &str, projects: &[String]) -> String {
     }
     format!(
         "No project matches \"{query}\". Projects: {}.",
-        format::join_words(projects, "and", None)
+        format::join_words(projects, "and", Some(format::MAX_LIST))
     )
 }
 

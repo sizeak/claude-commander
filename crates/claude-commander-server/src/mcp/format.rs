@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 
 /// How many names a group in a summary lists before "and N more".
 pub const MAX_NAMES: usize = 5;
-/// How many sessions `list_sessions` lists before "and N more".
+/// How many sessions `list_sessions` (and projects `list_projects`) lists
+/// before "and N more".
 pub const MAX_LIST: usize = 50;
 /// Default and maximum pane lines `read_session_output` returns.
 pub const DEFAULT_OUTPUT_LINES: usize = 20;
@@ -382,7 +383,7 @@ fn prefix_within(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// The `list_projects` answer.
+/// The `list_projects` answer: at most [`MAX_LIST`] projects, then "N more".
 pub fn project_list(projects: &[ProjectInfo]) -> (String, Value) {
     if projects.is_empty() {
         return (
@@ -404,13 +405,14 @@ pub fn project_list(projects: &[ProjectInfo]) -> (String, Value) {
     let text = format!(
         "{}: {}.",
         plural(projects.len(), "project", "projects"),
-        join_words(&names, "and", None)
+        join_words(&names, "and", Some(MAX_LIST))
     );
     let items: Vec<Value> = projects
         .iter()
+        .take(MAX_LIST)
         .map(|p| json!({ "id": p.id, "name": p.name, "sessions": p.session_ids.len() }))
         .collect();
-    (text, json!({ "projects": items }))
+    (text, json!({ "projects": items, "total": projects.len() }))
 }
 
 #[cfg(test)]
@@ -656,5 +658,30 @@ pub(crate) mod tests {
         .unwrap();
         let (text, _) = project_list(&projects);
         assert_eq!(text, "2 projects: web (2 sessions) and cli (no sessions).");
+    }
+
+    /// Like `session_list`, a long project list is capped and says how many
+    /// it left out, in both the spoken answer and the structured one.
+    #[test]
+    fn project_list_is_capped() {
+        let projects: Vec<ProjectInfo> = (0..MAX_LIST + 3)
+            .map(|i| {
+                serde_json::from_value(json!({
+                    "id": ProjectId::new(), "name": format!("p{i}"),
+                    "repo_path": format!("/r/p{i}"), "main_branch": "main",
+                    "session_ids": [],
+                }))
+                .unwrap()
+            })
+            .collect();
+        let (text, json) = project_list(&projects);
+        assert!(
+            text.starts_with(&format!("{} projects: ", MAX_LIST + 3)),
+            "{text}"
+        );
+        assert!(text.ends_with(" and 3 more."), "{text}");
+        assert!(!text.contains(&format!("p{MAX_LIST} ")), "{text}");
+        assert_eq!(json["projects"].as_array().unwrap().len(), MAX_LIST);
+        assert_eq!(json["total"], MAX_LIST + 3);
     }
 }
