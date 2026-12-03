@@ -265,9 +265,10 @@ impl App {
                     SettingsRow::header("Text-to-Speech"),
                     SettingsRow::text("Base URL", c.base_url.clone(), "conversation_base_url"),
                     SettingsRow::text("Model", c.model.clone(), "conversation_model"),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Voice",
-                        c.voice.clone().unwrap_or_else(|| "(default)".into()),
+                        c.voice.clone(),
+                        "(default)",
                         "conversation_voice",
                     ),
                     SettingsRow::text(
@@ -1348,14 +1349,14 @@ impl App {
                 "branch_prefix" => self.config.branch_prefix = value.to_string(),
                 "shell_program" => self.config.shell_program = value.to_string(),
                 "worktrees_dir" => {
-                    self.config.worktrees_dir = if value.is_empty() || value == "(default)" {
+                    self.config.worktrees_dir = if value.is_empty() {
                         None
                     } else {
                         Some(PathBuf::from(value))
                     };
                 }
                 "projects_dir" => {
-                    self.config.projects_dir = if value.is_empty() || value == "(default)" {
+                    self.config.projects_dir = if value.is_empty() {
                         None
                     } else {
                         Some(PathBuf::from(value))
@@ -1391,7 +1392,7 @@ impl App {
                     Err(_) => {}
                 },
                 "editor" => {
-                    self.config.editor = if value.is_empty() || value == "(auto)" {
+                    self.config.editor = if value.is_empty() {
                         None
                     } else {
                         Some(value.to_string())
@@ -1495,21 +1496,21 @@ impl App {
                     }
                 }
                 "commander_program" => {
-                    self.config.commander_program = if value.is_empty() || value == "(default)" {
+                    self.config.commander_program = if value.is_empty() {
                         None
                     } else {
                         Some(value.to_string())
                     };
                 }
                 "commander_dir" => {
-                    self.config.commander_dir = if value.is_empty() || value == "(default)" {
+                    self.config.commander_dir = if value.is_empty() {
                         None
                     } else {
                         Some(PathBuf::from(value))
                     };
                 }
                 "in_progress_limit" => {
-                    self.config.in_progress_limit = if value.is_empty() || value == "(unlimited)" {
+                    self.config.in_progress_limit = if value.is_empty() {
                         None
                     } else {
                         value.parse::<u32>().ok().filter(|&n| n > 0)
@@ -1529,7 +1530,7 @@ impl App {
                 "conversation_base_url" => self.config.conversation.base_url = value.to_string(),
                 "conversation_model" => self.config.conversation.model = value.to_string(),
                 "conversation_voice" => {
-                    self.config.conversation.voice = if value.is_empty() || value == "(default)" {
+                    self.config.conversation.voice = if value.is_empty() {
                         None
                     } else {
                         Some(value.to_string())
@@ -1561,14 +1562,14 @@ impl App {
                 "stt_base_url" => self.config.stt.base_url = value.to_string(),
                 "stt_model" => self.config.stt.model = value.to_string(),
                 "stt_language" => {
-                    self.config.stt.language = if value.is_empty() || value == "(auto)" {
+                    self.config.stt.language = if value.is_empty() {
                         None
                     } else {
                         Some(value.to_string())
                     };
                 }
                 "stt_prompt" => {
-                    self.config.stt.prompt = if value.is_empty() || value == "(none)" {
+                    self.config.stt.prompt = if value.is_empty() {
                         None
                     } else {
                         Some(value.to_string())
@@ -1683,7 +1684,21 @@ impl App {
                     // An empty list is stored as empty and enforced as the
                     // loopback default (`McpConfig::effective_allowed_hosts`),
                     // never as "allow every host".
-                    "mcp_allowed_hosts" => mcp.allowed_hosts = parse_csv_list(value),
+                    //
+                    // No Host header value holds whitespace or parentheses, so
+                    // an entry with one (pasted placeholder text, typically)
+                    // could never match: refuse it rather than store it.
+                    "mcp_allowed_hosts" => {
+                        let hosts = parse_csv_list(value);
+                        if let Some(bad) = hosts
+                            .iter()
+                            .find(|h| h.contains(|c: char| c.is_whitespace() || "()".contains(c)))
+                        {
+                            self.set_status_message(format!("Not a host: {bad}"), 4);
+                            return;
+                        }
+                        mcp.allowed_hosts = hosts;
+                    }
                     "server_token" => {
                         let trimmed = value.trim();
                         // The row never shows the secret, so its editor opens

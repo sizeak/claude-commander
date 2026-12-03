@@ -1212,7 +1212,8 @@ async fn typing_over_the_token_placeholder_saves_exactly_the_typed_token() {
 
 /// Whether a row shows a placeholder is the row's own property, set where the
 /// row is built — not guessed from the text. A real value that merely looks
-/// like a placeholder opens the editor pre-filled with itself.
+/// like a placeholder opens the editor pre-filled with itself, and submitting
+/// it unchanged keeps it.
 #[tokio::test]
 async fn a_real_value_shaped_like_a_placeholder_prefills_the_editor() {
     let mut app = make_test_app();
@@ -1220,12 +1221,89 @@ async fn a_real_value_shaped_like_a_placeholder_prefills_the_editor() {
         app.config.stt.prompt = Some(value.into());
         let initial = open_settings_text_editor(&mut app, SettingsTab::Voice, "stt_prompt").await;
         assert_eq!(initial, value);
+        feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
+        assert_eq!(app.config.stt.prompt.as_deref(), Some(value));
         app.ui_state.modal = Modal::None;
     }
     // While unset, the same row shows `(none)` as a placeholder and opens empty.
     app.config.stt.prompt = None;
     let initial = open_settings_text_editor(&mut app, SettingsTab::Voice, "stt_prompt").await;
     assert_eq!(initial, "");
+}
+
+/// Only an empty value unsets an optional free-text row; its placeholder's
+/// spelling is an ordinary value. The editor opens empty over a placeholder, so
+/// matching the literal served nothing but wiping a real value shaped like it.
+#[test]
+fn placeholder_spellings_are_stored_as_values() {
+    let mut app = make_test_app();
+    let cases: [(SettingsTab, &str, &str); 8] = [
+        (SettingsTab::General, "worktrees_dir", "(default)"),
+        (SettingsTab::General, "projects_dir", "(default)"),
+        (SettingsTab::General, "editor", "(auto)"),
+        (SettingsTab::General, "commander_program", "(default)"),
+        (SettingsTab::General, "commander_dir", "(default)"),
+        (SettingsTab::Voice, "conversation_voice", "(default)"),
+        (SettingsTab::Voice, "stt_language", "(auto)"),
+        (SettingsTab::Voice, "stt_prompt", "(none)"),
+    ];
+    for (tab, key, literal) in cases {
+        app.apply_settings_edit(tab, key, literal);
+        let row = app
+            .build_settings_rows(tab)
+            .into_iter()
+            .find(|r| r.field_key == key)
+            .unwrap();
+        assert!(!row.placeholder, "{key}: {literal:?} must be stored");
+        assert_eq!(row.text_value(), literal, "{key}");
+        app.apply_settings_edit(tab, key, "");
+        let row = app
+            .build_settings_rows(tab)
+            .into_iter()
+            .find(|r| r.field_key == key)
+            .unwrap();
+        assert!(row.placeholder, "{key}: empty must unset");
+    }
+}
+
+/// The TTS Voice row is an optional value: unset, it shows `(default)` as a
+/// placeholder, so typing a voice saves exactly that voice rather than
+/// `(default)` with the voice appended.
+#[tokio::test]
+async fn typing_over_the_voice_placeholder_saves_exactly_the_typed_voice() {
+    let mut app = make_test_app();
+    app.config.conversation.voice = None;
+    let initial =
+        open_settings_text_editor(&mut app, SettingsTab::Voice, "conversation_voice").await;
+    assert_eq!(initial, "", "the placeholder must not pre-fill");
+    type_programs(&mut app, "alloy").await;
+    feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
+    assert_eq!(app.config.conversation.voice.as_deref(), Some("alloy"));
+}
+
+/// No valid Host header value holds whitespace or parentheses, so an Allowed
+/// Hosts entry with any of them — pasted placeholder text, say — is refused
+/// with a status message and nothing is saved.
+#[test]
+fn mcp_allowed_hosts_refuses_entries_no_host_can_match() {
+    let mut app = make_test_app();
+    app.config.mcp.allowed_hosts = vec!["cc.example.com".into()];
+    for bad in [
+        "(default: localhost, 127.0.0.1, ::1)",
+        "cc.example.com, bad host",
+        "(x)",
+    ] {
+        app.ui_state.status_message = None;
+        app.apply_settings_edit(SettingsTab::Server, "mcp_allowed_hosts", bad);
+        assert_eq!(app.config.mcp.allowed_hosts, ["cc.example.com"], "{bad}");
+        assert!(app.ui_state.status_message.is_some(), "{bad}: says why");
+    }
+    app.apply_settings_edit(
+        SettingsTab::Server,
+        "mcp_allowed_hosts",
+        "a.example, [::1]:8080",
+    );
+    assert_eq!(app.config.mcp.allowed_hosts, ["a.example", "[::1]:8080"]);
 }
 
 #[test]
@@ -1473,14 +1551,6 @@ fn test_apply_worktrees_dir_empty_clears_to_none() {
 }
 
 #[test]
-fn test_apply_worktrees_dir_default_sentinel_clears_to_none() {
-    let mut app = make_test_app();
-    app.config.worktrees_dir = Some(std::path::PathBuf::from("/custom"));
-    app.apply_settings_edit(SettingsTab::General, "worktrees_dir", "(default)");
-    assert_eq!(app.config.worktrees_dir, None);
-}
-
-#[test]
 fn test_projects_dir_row_shows_default_when_none() {
     let mut app = make_test_app();
     // The fixture pins `projects_dir` into its temp dir so no test can clone
@@ -1502,16 +1572,13 @@ fn test_projects_dir_row_shows_custom_path() {
 }
 
 #[test]
-fn test_apply_projects_dir_round_trips_through_the_default_sentinel() {
+fn test_apply_projects_dir_sets_and_clears() {
     let mut app = make_test_app();
     app.apply_settings_edit(SettingsTab::General, "projects_dir", "/my/projects");
     assert_eq!(
         app.config.projects_dir,
         Some(std::path::PathBuf::from("/my/projects"))
     );
-    app.apply_settings_edit(SettingsTab::General, "projects_dir", "(default)");
-    assert_eq!(app.config.projects_dir, None);
-    app.config.projects_dir = Some(std::path::PathBuf::from("/my/projects"));
     app.apply_settings_edit(SettingsTab::General, "projects_dir", "");
     assert_eq!(app.config.projects_dir, None);
 }
@@ -1754,8 +1821,8 @@ fn test_apply_stt_text_fields() {
     assert_eq!(app.config.stt.model, "large-v3-turbo");
     assert_eq!(app.config.stt.language.as_deref(), Some("en"));
 
-    // Sentinel / empty clears the optional fields back to None.
-    app.apply_settings_edit(SettingsTab::Voice, "stt_language", "(auto)");
+    // Empty clears the optional fields back to None.
+    app.apply_settings_edit(SettingsTab::Voice, "stt_language", "");
     assert_eq!(app.config.stt.language, None);
     app.apply_settings_edit(SettingsTab::Voice, "stt_prompt", "");
     assert_eq!(app.config.stt.prompt, None);
@@ -1895,7 +1962,7 @@ fn test_apply_commander_dir_sets_and_clears() {
         app.config.commander_dir,
         Some(std::path::PathBuf::from("/my/commander"))
     );
-    app.apply_settings_edit(SettingsTab::General, "commander_dir", "(default)");
+    app.apply_settings_edit(SettingsTab::General, "commander_dir", "");
     assert_eq!(app.config.commander_dir, None);
 }
 
