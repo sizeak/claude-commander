@@ -1056,39 +1056,18 @@ fn server_tab_rejects_a_bad_bind_or_port_without_changing_config() {
     }
 }
 
-/// Submitting the `(set)` placeholder unchanged must leave the token alone
-/// rather than setting it to the literal placeholder text.
+/// The token row's editor opens empty (the row never shows the secret), so an
+/// empty submit leaves the token alone rather than clearing it.
 #[test]
-fn submitting_the_token_placeholder_leaves_the_token_alone() {
+fn an_empty_token_submit_leaves_the_token_alone() {
     let mut app = make_test_app();
     app.config.server.token = Some("sekret".into());
-    app.apply_settings_edit(SettingsTab::Server, "server_token", "(set)");
+    app.apply_settings_edit(SettingsTab::Server, "server_token", "");
+    assert_eq!(app.config.server.token.as_deref(), Some("sekret"));
+    app.apply_settings_edit(SettingsTab::Server, "server_token", "  ");
     assert_eq!(app.config.server.token.as_deref(), Some("sekret"));
 
-    // The not-set placeholder is equally inert. Read it off the row rather than
-    // hardcoding it, so this stays true if the wording changes.
-    app.config.server.token = None;
-    let rows = app.build_settings_rows(SettingsTab::Server);
-    let unset_placeholder = rows
-        .iter()
-        .find(|r| r.field_key == "server_token")
-        .map(|r| r.text_value().to_string())
-        .expect("token row");
-    app.config.server.token = Some("sekret".into());
-    app.apply_settings_edit(SettingsTab::Server, "server_token", &unset_placeholder);
-    assert_eq!(
-        app.config.server.token.as_deref(),
-        Some("sekret"),
-        "submitting the not-set placeholder must not clear a real token"
-    );
-
-    // An explicit empty value does clear it.
-    app.config.server.token = Some("sekret".into());
-    app.apply_settings_edit(SettingsTab::Server, "server_token", "");
-    assert!(app.config.server.token.is_none());
-
-    // A token that happens to start with '(' is still settable — the
-    // placeholders are matched exactly, not by their leading paren.
+    // Every value typed is the token, whatever it looks like.
     app.apply_settings_edit(SettingsTab::Server, "server_token", "(unusual-but-legal");
     assert_eq!(
         app.config.server.token.as_deref(),
@@ -1142,42 +1121,38 @@ fn mcp_settings_edits_round_trip_into_config() {
     );
 
     // An empty host list is enforced as the loopback default, so it renders
-    // as that default — and submitting the row unchanged keeps it empty.
+    // as that default — a placeholder, whose editor opens empty, so
+    // submitting it unchanged keeps the list empty.
     app.apply_settings_edit(SettingsTab::Server, "mcp_allowed_hosts", "");
     assert!(app.config.mcp.allowed_hosts.is_empty());
-    let hosts_row = |app: &App| {
-        app.build_settings_rows(SettingsTab::Server)
-            .into_iter()
-            .find(|r| r.field_key == "mcp_allowed_hosts")
-            .unwrap()
-            .text_value()
-            .to_string()
-    };
-    let shown = hosts_row(&app);
-    assert_eq!(shown, "(default: localhost, 127.0.0.1, ::1)");
-    app.apply_settings_edit(SettingsTab::Server, "mcp_allowed_hosts", &shown);
+    let row = app
+        .build_settings_rows(SettingsTab::Server)
+        .into_iter()
+        .find(|r| r.field_key == "mcp_allowed_hosts")
+        .unwrap();
+    assert_eq!(row.text_value(), "(default: localhost, 127.0.0.1, ::1)");
+    assert!(row.placeholder);
+    app.apply_settings_edit(
+        SettingsTab::Server,
+        "mcp_allowed_hosts",
+        row.editor_initial_value(),
+    );
     assert!(app.config.mcp.allowed_hosts.is_empty());
-    assert_eq!(hosts_row(&app), shown);
 }
 
-/// Editing the MCP Allowed Hosts row while it shows the default placeholder
-/// must start from an empty editor, as `(none)` does: pre-filled with
-/// `(default: localhost, 127.0.0.1, ::1)`, typing a host after it saved the
-/// placeholder's fragments as hosts and locked out `localhost` and `::1`.
-#[tokio::test]
-async fn typing_a_host_over_the_allowed_hosts_default_saves_just_that_host() {
+/// Open the settings modal on `tab` with the `field_key` row selected and press
+/// Enter on it, returning what the text editor starts with.
+async fn open_settings_text_editor(app: &mut App, tab: SettingsTab, field_key: &str) -> String {
     use crate::app::SettingsState;
     use crossterm::event::KeyCode;
 
-    let mut app = make_test_app();
-    app.config.mcp.allowed_hosts.clear();
-    let rows = app.build_settings_rows(SettingsTab::Server);
+    let rows = app.build_settings_rows(tab);
     let selected_row = rows
         .iter()
-        .position(|r| r.field_key == "mcp_allowed_hosts")
-        .unwrap();
+        .position(|r| r.field_key == field_key)
+        .unwrap_or_else(|| panic!("no {field_key} row"));
     app.ui_state.modal = Modal::Settings(SettingsState {
-        tab: SettingsTab::Server,
+        tab,
         selected_row,
         editing: None,
         rows,
@@ -1187,22 +1162,70 @@ async fn typing_a_host_over_the_allowed_hosts_default_saves_just_that_host() {
         theme_scope: Default::default(),
         search: None,
     });
-
     // The Programs helpers feed any settings tab; they only name their origin.
-    feed_programs_key(&mut app, KeyCode::Enter).await;
+    feed_programs_key(app, KeyCode::Enter).await;
     match &app.ui_state.modal {
         Modal::Settings(s) => match &s.editing {
-            Some(crate::app::SettingsEditing::TextInput { value }) => {
-                assert_eq!(value.value(), "", "the placeholder must not pre-fill");
-            }
+            Some(crate::app::SettingsEditing::TextInput { value }) => value.value().to_string(),
             other => panic!("expected the text editor, got {other:?}"),
         },
         _ => panic!("expected a settings modal"),
     }
+}
+
+/// Editing the MCP Allowed Hosts row while it shows the default placeholder
+/// must start from an empty editor, as `(none)` does: pre-filled with
+/// `(default: localhost, 127.0.0.1, ::1)`, typing a host after it saved the
+/// placeholder's fragments as hosts and locked out `localhost` and `::1`.
+#[tokio::test]
+async fn typing_a_host_over_the_allowed_hosts_default_saves_just_that_host() {
+    let mut app = make_test_app();
+    app.config.mcp.allowed_hosts.clear();
+    let initial =
+        open_settings_text_editor(&mut app, SettingsTab::Server, "mcp_allowed_hosts").await;
+    assert_eq!(initial, "", "the placeholder must not pre-fill");
     type_programs(&mut app, "cc.example.com").await;
-    feed_programs_key(&mut app, KeyCode::Enter).await;
+    feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
 
     assert_eq!(app.config.mcp.allowed_hosts, ["cc.example.com"]);
+}
+
+/// The token row shows `(set)` in place of the secret. The editor must open
+/// empty on it, so typing a token saves exactly that token rather than
+/// `(set)abc123` — and submitting the empty editor leaves the token alone, since
+/// Enter on a row the operator merely opened must not wipe a credential every
+/// paired client holds.
+#[tokio::test]
+async fn typing_over_the_token_placeholder_saves_exactly_the_typed_token() {
+    let mut app = make_test_app();
+    app.config.server.token = Some("sekret".into());
+    let initial = open_settings_text_editor(&mut app, SettingsTab::Server, "server_token").await;
+    assert_eq!(initial, "", "the placeholder must not pre-fill");
+    feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
+    assert_eq!(app.config.server.token.as_deref(), Some("sekret"));
+
+    open_settings_text_editor(&mut app, SettingsTab::Server, "server_token").await;
+    type_programs(&mut app, "abc123").await;
+    feed_programs_key(&mut app, crossterm::event::KeyCode::Enter).await;
+    assert_eq!(app.config.server.token.as_deref(), Some("abc123"));
+}
+
+/// Whether a row shows a placeholder is the row's own property, set where the
+/// row is built — not guessed from the text. A real value that merely looks
+/// like a placeholder opens the editor pre-filled with itself.
+#[tokio::test]
+async fn a_real_value_shaped_like_a_placeholder_prefills_the_editor() {
+    let mut app = make_test_app();
+    for value in ["(default: friendly)", "(auto)", "(none)"] {
+        app.config.stt.prompt = Some(value.into());
+        let initial = open_settings_text_editor(&mut app, SettingsTab::Voice, "stt_prompt").await;
+        assert_eq!(initial, value);
+        app.ui_state.modal = Modal::None;
+    }
+    // While unset, the same row shows `(none)` as a placeholder and opens empty.
+    app.config.stt.prompt = None;
+    let initial = open_settings_text_editor(&mut app, SettingsTab::Voice, "stt_prompt").await;
+    assert_eq!(initial, "");
 }
 
 #[test]

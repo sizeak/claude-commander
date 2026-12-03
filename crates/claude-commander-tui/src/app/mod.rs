@@ -1039,6 +1039,13 @@ pub struct SettingsRow {
     /// has no value of its own, so it is drawn dim with this note. `None` for
     /// a value set in the scope being edited (Theme tab only).
     pub inherited_from: Option<&'static str>,
+    /// The `Text` value is a placeholder standing in for "nothing set" —
+    /// `(auto)`, `(none)`, `(set)` over a hidden token — rather than a value.
+    /// The editor opens empty on such a row, so typing replaces the
+    /// placeholder instead of appending to it. Set where the row is built
+    /// ([`Self::optional_text`]), never inferred from the text, so a real value
+    /// that happens to look like a placeholder is edited as itself.
+    pub placeholder: bool,
 }
 
 impl SettingsRow {
@@ -1054,6 +1061,36 @@ impl SettingsRow {
             kind: SettingsRowKind::Text(value.into()),
             color_swatch: None,
             inherited_from: None,
+            placeholder: false,
+        }
+    }
+
+    /// A free-text row for an optional value: the value, or `placeholder`
+    /// (flagged as one) when there is none.
+    pub fn optional_text(
+        label: impl Into<String>,
+        value: Option<impl Into<String>>,
+        placeholder: impl Into<String>,
+        field_key: impl Into<String>,
+    ) -> Self {
+        let is_placeholder = value.is_none();
+        Self {
+            placeholder: is_placeholder,
+            ..Self::text(
+                label,
+                value.map_or_else(|| placeholder.into(), Into::into),
+                field_key,
+            )
+        }
+    }
+
+    /// The string the text editor starts with: the value, or nothing over a
+    /// placeholder.
+    pub fn editor_initial_value(&self) -> &str {
+        if self.placeholder {
+            ""
+        } else {
+            self.text_value()
         }
     }
 
@@ -1065,6 +1102,7 @@ impl SettingsRow {
             kind: SettingsRowKind::Toggle(on),
             color_swatch: None,
             inherited_from: None,
+            placeholder: false,
         }
     }
 
@@ -1076,6 +1114,7 @@ impl SettingsRow {
             kind: SettingsRowKind::Header,
             color_swatch: None,
             inherited_from: None,
+            placeholder: false,
         }
     }
 
@@ -1097,6 +1136,7 @@ impl SettingsRow {
             kind: SettingsRowKind::Text(value.into()),
             color_swatch: Some(color),
             inherited_from: None,
+            placeholder: false,
         }
     }
 

@@ -5,13 +5,6 @@ use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
 use claude_commander_core::config::{McpConfig, ServerConfig, default_allowed_hosts};
 
-/// Shown in the Server tab's Bearer Token row in place of the token itself, which
-/// is operator-equivalent and must not be on screen during a screen-share. Also
-/// what `apply_settings_edit` recognises as "submitted unchanged", so the two
-/// cannot drift apart.
-const TOKEN_SET_PLACEHOLDER: &str = "(set)";
-const TOKEN_UNSET_PLACEHOLDER: &str = "(not set \u{2014} generated on first serve)";
-
 impl App {
     /// Refresh the cached input-device list (id + friendly label) backing the
     /// STT Microphone setting. Called when the settings modal or the mic picker
@@ -46,30 +39,23 @@ impl App {
                 let c = &self.config;
                 with_section_spacers(vec![
                     SettingsRow::header("Sessions & Worktrees"),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Branch Prefix",
-                        if c.branch_prefix.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            c.branch_prefix.clone()
-                        },
+                        Some(c.branch_prefix.clone()).filter(|p| !p.is_empty()),
+                        "(none)",
                         "branch_prefix",
                     ),
                     SettingsRow::text("Shell Program", c.shell_program.clone(), "shell_program"),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Worktrees Directory",
-                        c.worktrees_dir
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "(default)".into()),
+                        c.worktrees_dir.as_ref().map(|p| p.display().to_string()),
+                        "(default)",
                         "worktrees_dir",
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Projects Directory",
-                        c.projects_dir
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "(default)".into()),
+                        c.projects_dir.as_ref().map(|p| p.display().to_string()),
+                        "(default)",
                         "projects_dir",
                     ),
                     SettingsRow::text(
@@ -110,26 +96,18 @@ impl App {
                         c.hibernate_check_interval_secs.to_string(),
                         "hibernate_check_interval_secs",
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "In Progress WIP Limit",
-                        c.in_progress_limit
-                            .map(|n| n.to_string())
-                            .unwrap_or_else(|| "(unlimited)".into()),
+                        c.in_progress_limit.map(|n| n.to_string()),
+                        "(unlimited)",
                         "in_progress_limit",
                     ),
                     SettingsRow::header("Editor"),
-                    SettingsRow::text(
-                        "Editor",
-                        c.editor.clone().unwrap_or_else(|| "(auto)".into()),
-                        "editor",
-                    ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text("Editor", c.editor.clone(), "(auto)", "editor"),
+                    SettingsRow::optional_text(
                         "Editor is GUI",
-                        match c.editor_gui {
-                            Some(true) => "true",
-                            Some(false) => "false",
-                            None => "(auto)",
-                        },
+                        c.editor_gui.map(|gui| gui.to_string()),
+                        "(auto)",
                         "editor_gui",
                     ),
                     SettingsRow::header("Pull Requests & Sync"),
@@ -218,19 +196,16 @@ impl App {
                         c.commander_enabled,
                         "commander_enabled",
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Commander Program",
-                        c.commander_program
-                            .clone()
-                            .unwrap_or_else(|| "(default)".into()),
+                        c.commander_program.clone(),
+                        "(default)",
                         "commander_program",
                     ),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Commander Directory",
-                        c.commander_dir
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "(default)".into()),
+                        c.commander_dir.as_ref().map(|p| p.display().to_string()),
+                        "(default)",
                         "commander_dir",
                     ),
                     SettingsRow::header("Privacy"),
@@ -265,16 +240,13 @@ impl App {
                     SettingsRow::toggle("Enable Voice Input (STT)", s.enabled, "stt_enabled"),
                     SettingsRow::text("Base URL", s.base_url.clone(), "stt_base_url"),
                     SettingsRow::text("Model", s.model.clone(), "stt_model"),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "Language",
-                        s.language.clone().unwrap_or_else(|| "(auto)".into()),
+                        s.language.clone(),
+                        "(auto)",
                         "stt_language",
                     ),
-                    SettingsRow::text(
-                        "Prompt",
-                        s.prompt.clone().unwrap_or_else(|| "(none)".into()),
-                        "stt_prompt",
-                    ),
+                    SettingsRow::optional_text("Prompt", s.prompt.clone(), "(none)", "stt_prompt"),
                     SettingsRow::text("Microphone", self.input_device_label(), "stt_input_device"),
                     SettingsRow::toggle(
                         if self.pause_media_needs_restart() {
@@ -321,10 +293,6 @@ impl App {
             }
             SettingsTab::Server => {
                 let s = &self.config.server;
-                let token_display = match &s.token {
-                    Some(_) => TOKEN_SET_PLACEHOLDER,
-                    None => TOKEN_UNSET_PLACEHOLDER,
-                };
                 with_section_spacers(vec![
                     SettingsRow::header("Embedded Server"),
                     SettingsRow::toggle("Auto Start With TUI", s.auto_start, "server_auto_start"),
@@ -336,11 +304,22 @@ impl App {
                     // the same precedent by being absent from this UI entirely.
                     // Use the palette's "Copy server token" to hand it to a
                     // client; typing over this row replaces it.
-                    SettingsRow::text("Bearer Token", token_display.to_string(), "server_token"),
+                    SettingsRow {
+                        placeholder: true,
+                        ..SettingsRow::text(
+                            "Bearer Token",
+                            match &s.token {
+                                Some(_) => "(set)",
+                                None => "(not set \u{2014} generated on first serve)",
+                            },
+                            "server_token",
+                        )
+                    },
                     SettingsRow::header("Browser Access"),
-                    SettingsRow::text(
+                    SettingsRow::optional_text(
                         "CORS Allowed Origins",
-                        csv_list_display(&s.cors_allowed_origins),
+                        csv_list(&s.cors_allowed_origins),
+                        "(none)",
                         "server_cors_allowed_origins",
                     ),
                     // `[mcp]`: the MCP listener runs beside the server, never on
@@ -354,9 +333,13 @@ impl App {
                         "mcp_bind",
                     ),
                     SettingsRow::text("MCP Port", self.config.mcp.port.to_string(), "mcp_port"),
-                    SettingsRow::text(
+                    // An empty list is enforced as the loopback default
+                    // (`McpConfig::effective_allowed_hosts`), not as "none", so
+                    // it is shown as that default.
+                    SettingsRow::optional_text(
                         "MCP Allowed Hosts",
-                        allowed_hosts_display(&self.config.mcp.allowed_hosts),
+                        csv_list(&self.config.mcp.allowed_hosts),
+                        format!("(default: {})", default_allowed_hosts().join(", ")),
                         "mcp_allowed_hosts",
                     ),
                 ])
@@ -1700,18 +1683,17 @@ impl App {
                     // An empty list is stored as empty and enforced as the
                     // loopback default (`McpConfig::effective_allowed_hosts`),
                     // never as "allow every host".
-                    "mcp_allowed_hosts" => mcp.allowed_hosts = parse_allowed_hosts(value),
+                    "mcp_allowed_hosts" => mcp.allowed_hosts = parse_csv_list(value),
                     "server_token" => {
                         let trimmed = value.trim();
-                        // The row renders a placeholder instead of the secret,
-                        // so submitting it unchanged has to mean "leave it
-                        // alone" rather than "set the token to the literal text
-                        // `(set)`". Matched exactly, not by a leading `(`, so a
-                        // token that happens to start with one is still settable.
-                        if trimmed == TOKEN_SET_PLACEHOLDER || trimmed == TOKEN_UNSET_PLACEHOLDER {
+                        // The row never shows the secret, so its editor opens
+                        // empty; submitting that unchanged means "leave it
+                        // alone", not "clear a credential every paired client
+                        // holds".
+                        if trimmed.is_empty() {
                             return;
                         }
-                        server.token = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        server.token = Some(trimmed.to_string());
                     }
                     "server_cors_allowed_origins" => {
                         server.cors_allowed_origins = parse_csv_list(value);
@@ -2148,9 +2130,7 @@ impl App {
                                 state.editing =
                                     Some(SettingsEditing::OptionPicker { options, selected });
                             } else {
-                                let initial = editor_initial_value(
-                                    state.rows[state.selected_row].text_value(),
-                                );
+                                let initial = state.rows[state.selected_row].editor_initial_value();
                                 state.editing = Some(SettingsEditing::TextInput {
                                     value: initial.into(),
                                 });
@@ -3775,83 +3755,20 @@ fn format_color(color: ratatui::style::Color) -> String {
     }
 }
 
-/// A comma-separated list setting as shown in its row: the entries, or
-/// `(none)` when empty.
-fn csv_list_display(items: &[String]) -> String {
-    if items.is_empty() {
-        "(none)".to_string()
-    } else {
-        items.join(", ")
-    }
+/// A comma-separated list setting as shown in its row: the entries, or `None`
+/// for an empty list, which the row shows as its placeholder.
+fn csv_list(items: &[String]) -> Option<String> {
+    (!items.is_empty()).then(|| items.join(", "))
 }
 
 /// Parse a comma-separated list setting as typed into its row. Blank entries
-/// are dropped, and a blank value or the `(none)` placeholder
-/// [`csv_list_display`] renders for an empty list is the empty list.
+/// are dropped, so a blank value is the empty list.
 fn parse_csv_list(value: &str) -> Vec<String> {
-    let trimmed = value.trim();
-    if trimmed == "(none)" {
-        return Vec::new();
-    }
-    trimmed
+    value
         .split(',')
         .map(|item| item.trim().to_string())
         .filter(|item| !item.is_empty())
         .collect()
-}
-
-/// The opening of a `(default: …)` placeholder: a row shown this way holds no
-/// value of its own, and names the default that applies instead.
-const DEFAULT_PLACEHOLDER_OPEN: &str = "(default: ";
-
-/// Whether a text row's displayed value is a placeholder for "nothing set" —
-/// `(auto)`, `(none)` or a `(default: …)` — rather than a value. The editor
-/// starts empty on one ([`editor_initial_value`]), so what is typed replaces
-/// it instead of being appended to it.
-fn is_placeholder(shown: &str) -> bool {
-    matches!(shown, "(auto)" | "(none)")
-        || (shown.starts_with(DEFAULT_PLACEHOLDER_OPEN) && shown.ends_with(')'))
-}
-
-/// What the text editor starts with for a row showing `shown`: the value, or
-/// nothing for a placeholder ([`is_placeholder`]).
-fn editor_initial_value(shown: &str) -> String {
-    if is_placeholder(shown) {
-        String::new()
-    } else {
-        shown.to_string()
-    }
-}
-
-/// The MCP Allowed Hosts row's value. An empty list is enforced as the
-/// loopback default ([`McpConfig::effective_allowed_hosts`]), not as "none",
-/// so it is shown as that default.
-fn allowed_hosts_display(items: &[String]) -> String {
-    if items.is_empty() {
-        format!(
-            "{DEFAULT_PLACEHOLDER_OPEN}{})",
-            default_allowed_hosts().join(", ")
-        )
-    } else {
-        csv_list_display(items)
-    }
-}
-
-/// Parse the MCP Allowed Hosts row as typed. Any `(default: …)` placeholder
-/// [`allowed_hosts_display`] renders is dropped first, so submitting it
-/// unchanged keeps the list empty (the default stays core's rather than being
-/// pinned in the file), and hosts typed beside it are just those hosts — the
-/// placeholder's fragments are never stored as hosts.
-fn parse_allowed_hosts(value: &str) -> Vec<String> {
-    let mut rest = value;
-    let mut kept = String::new();
-    while let Some(start) = rest.find(DEFAULT_PLACEHOLDER_OPEN) {
-        kept.push_str(&rest[..start]);
-        let after = &rest[start..];
-        rest = after.find(')').map_or("", |end| &after[end + 1..]);
-    }
-    kept.push_str(rest);
-    parse_csv_list(&kept)
 }
 
 #[cfg(test)]
@@ -3865,51 +3782,9 @@ mod tests {
             ["a.example", "b.example"]
         );
         assert!(parse_csv_list("").is_empty());
-        assert!(parse_csv_list(" (none) ").is_empty());
-        assert_eq!(csv_list_display(&[]), "(none)");
+        assert_eq!(csv_list(&[]), None);
         let items = vec!["a".to_string(), "b".to_string()];
-        assert_eq!(parse_csv_list(&csv_list_display(&items)), items);
-        assert!(parse_csv_list(&csv_list_display(&[])).is_empty());
-    }
-
-    /// An empty `[mcp] allowed_hosts` is not "none": the listener falls back
-    /// to the loopback default, so the row says so — and reading that
-    /// placeholder back leaves the list empty rather than pinning the default.
-    #[test]
-    fn an_empty_allowed_hosts_row_shows_the_default_and_reads_back_empty() {
-        let shown = allowed_hosts_display(&[]);
-        assert_eq!(shown, "(default: localhost, 127.0.0.1, ::1)");
-        assert!(parse_allowed_hosts(&shown).is_empty());
-        assert!(parse_allowed_hosts(&format!("  {shown} ")).is_empty());
-        let items = vec!["a.example".to_string(), "::1".to_string()];
-        assert_eq!(parse_allowed_hosts(&allowed_hosts_display(&items)), items);
-    }
-
-    /// Hosts typed beside the default placeholder (kept by a paste, or by an
-    /// editor that was not cleared) are the hosts; the placeholder's own
-    /// fragments are never stored as hosts.
-    #[test]
-    fn allowed_hosts_typed_beside_the_default_placeholder_drop_it() {
-        let shown = allowed_hosts_display(&[]);
-        assert_eq!(
-            parse_allowed_hosts(&format!("{shown}, cc.example.com")),
-            ["cc.example.com"]
-        );
-        assert_eq!(
-            parse_allowed_hosts(&format!("cc.example.com,{shown}")),
-            ["cc.example.com"]
-        );
-    }
-
-    /// One predicate decides which row values are placeholders, so the
-    /// editor clears every one of them — including the Allowed Hosts default.
-    #[test]
-    fn the_editor_starts_empty_on_every_placeholder() {
-        for shown in ["(auto)", "(none)", &allowed_hosts_display(&[])] {
-            assert_eq!(editor_initial_value(shown), "", "{shown}");
-        }
-        assert_eq!(editor_initial_value("cc.example.com"), "cc.example.com");
-        assert_eq!(editor_initial_value("(unusual"), "(unusual");
+        assert_eq!(parse_csv_list(&csv_list(&items).unwrap()), items);
     }
 
     fn rows_with_labels(labels: &[&str]) -> Vec<SettingsRow> {
