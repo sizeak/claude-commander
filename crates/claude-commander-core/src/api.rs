@@ -4072,14 +4072,15 @@ mod tests {
     async fn diff_stat_matches_the_session_detail() {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = service(&dir);
-        let (sid, repo) = seed_review_repo(&svc, &dir).await;
-        // An untracked file too: the seed's tracked change alone is a file
-        // named `changed.txt`, whose stat line `parse_diff_stat` mistakes for
-        // the summary line (it keys on the word "changed").
-        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+        // The seed's only change is a file named `changed.txt`, whose stat
+        // line must not be mistaken for the summary line.
+        let (sid, _repo) = seed_review_repo(&svc, &dir).await;
 
         let stat = svc.diff_stat(&sid).await.unwrap();
-        assert!(stat.is_some(), "a changed worktree has a diffstat");
+        assert_eq!(
+            stat.as_deref(),
+            Some("1 file changed, 1 insertion(+), 1 deletion(-)")
+        );
         let detail = svc
             .get_session_detail(&sid.as_uuid().to_string(), None)
             .await

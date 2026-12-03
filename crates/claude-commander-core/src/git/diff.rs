@@ -362,37 +362,37 @@ pub(crate) async fn untracked_patch_and_count(path: &Path) -> UntrackedPatch {
     }
 }
 
-/// Parse git diff --stat output to extract statistics
+/// Parse `git diff --stat` output into `(files, insertions, deletions)`.
+///
+/// Only the summary line counts — the *last* non-blank line, and only when it
+/// has the exact shape `N file(s) changed[, N insertion(s)(+)][, N
+/// deletion(s)(-)]`. Keying on the word "changed" anywhere would misread a file
+/// line for a path such as `changed.txt`.
 fn parse_diff_stat(output: &str) -> (usize, usize, usize) {
-    let mut files_changed = 0;
-    let mut lines_added = 0;
-    let mut lines_removed = 0;
+    output
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .and_then(parse_diff_stat_summary)
+        .unwrap_or((0, 0, 0))
+}
 
-    for line in output.lines() {
-        // Look for summary line like: "3 files changed, 10 insertions(+), 5 deletions(-)"
-        if line.contains("changed") {
-            // Parse the summary line
-            for part in line.split(',') {
-                let part = part.trim();
-                if part.contains("file") {
-                    if let Some(num) = part.split_whitespace().next() {
-                        files_changed = num.parse().unwrap_or(0);
-                    }
-                } else if part.contains("insertion") {
-                    if let Some(num) = part.split_whitespace().next() {
-                        lines_added = num.parse().unwrap_or(0);
-                    }
-                } else if part.contains("deletion")
-                    && let Some(num) = part.split_whitespace().next()
-                {
-                    lines_removed = num.parse().unwrap_or(0);
-                }
-            }
-            break;
+/// Parse one `N file(s) changed, …` summary line, or `None` if it is not one.
+fn parse_diff_stat_summary(line: &str) -> Option<(usize, usize, usize)> {
+    let mut parts = line.split(',').map(str::trim);
+    let count = |part: &str, units: [&str; 2]| -> Option<usize> {
+        let (n, rest) = part.split_once(' ')?;
+        units.contains(&rest).then(|| n.parse().ok())?
+    };
+    let files = count(parts.next()?, ["file changed", "files changed"])?;
+    let (mut added, mut removed) = (0, 0);
+    for part in parts {
+        if let Some(n) = count(part, ["insertion(+)", "insertions(+)"]) {
+            added = n;
+        } else {
+            removed = count(part, ["deletion(-)", "deletions(-)"])?;
         }
     }
-
-    (files_changed, lines_added, lines_removed)
+    Some((files, added, removed))
 }
 
 /// Render parsed diff counts as a git-style one-line summary, e.g.
@@ -599,6 +599,16 @@ mod tests {
         assert_eq!(files, 1);
         assert_eq!(added, 3);
         assert_eq!(removed, 0);
+    }
+
+    /// A path containing the word "changed" is a file line, not the summary:
+    /// only the trailing `N file(s) changed` line is.
+    #[test]
+    fn a_path_named_changed_is_not_the_summary_line() {
+        let output = " changed.txt | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)";
+        assert_eq!(parse_diff_stat(output), (1, 1, 1));
+        let output = " 3 files changed.txt | 1 +\n src/x.rs | 2 --\n 2 files changed, 1 insertion(+), 2 deletions(-)\n";
+        assert_eq!(parse_diff_stat(output), (2, 1, 2));
     }
 
     #[test]
