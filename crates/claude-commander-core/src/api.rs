@@ -689,6 +689,20 @@ impl CommanderService {
         Ok(session_diff_stat(&session).await)
     }
 
+    /// A session's full unified diff against the same review base
+    /// [`Self::diff_stat`] summarises, untracked files included — the review
+    /// view's composition ([`compose_review_diff`]), so the summary and the
+    /// diff cannot disagree about what changed. `None` when the session has no
+    /// worktree on disk; an empty string when nothing changed.
+    pub async fn review_diff(&self, session_id: &SessionId) -> Result<Option<String>> {
+        let (worktree_path, review_base) = self.review_target(session_id).await?;
+        if !worktree_path.exists() {
+            return Ok(None);
+        }
+        let base = review_base.git_ref(&worktree_path).await;
+        Ok(Some(compose_review_diff(&worktree_path, &base).await?.raw))
+    }
+
     pub async fn get_pane_content(
         &self,
         query: &str,
@@ -1482,8 +1496,8 @@ impl CommanderService {
     }
 
     /// Resolve the worktree path and review base for a session under a brief
-    /// read lock. Shared by `open_review`, `refresh_review_if_changed` and
-    /// `fetch_diff_blob`.
+    /// read lock. Shared by `open_review`, `refresh_review_if_changed`,
+    /// `review_diff` and `fetch_diff_blob`.
     async fn review_target(&self, session_id: &SessionId) -> Result<(PathBuf, ReviewBase)> {
         let state = self.store.read().await;
         let session = state

@@ -239,12 +239,14 @@ impl CommanderMcp {
         answer(async {
             let info = self.session(&name).await?;
             let what = format!("diff {}", info.title);
+            // Both forms read the review base and count untracked files, so
+            // "1 file changed" and the diff itself always describe one change.
             if full {
-                let diff = tool_err(self.service.branch_diff(&info.session_id).await, &what)?;
-                if diff.trim().is_empty() {
-                    return Ok(text(format!("{} has no changes.", info.title), None));
-                }
-                return Ok(text(format::cap_diff(&diff), None));
+                let diff = tool_err(self.service.review_diff(&info.session_id).await, &what)?;
+                return Ok(match diff.filter(|d| !d.trim().is_empty()) {
+                    Some(diff) => text(format::cap_diff(&diff), None),
+                    None => text(format!("{} has no changes.", info.title), None),
+                });
             }
             let stat = tool_err(self.service.diff_stat(&info.session_id).await, &what)?;
             Ok(match stat.filter(|s| !s.trim().is_empty()) {
@@ -477,6 +479,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body(&result), "MCP server has no changes.");
+    }
+
+    /// The summary and the full diff are one view of the same change: a
+    /// session whose only change is an untracked new file must not be "1 file
+    /// changed" in one and "no changes" in the other.
+    #[tokio::test]
+    async fn diff_summary_and_full_diff_agree_on_an_untracked_file() {
+        use claude_commander_test_support::run_git;
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_git(&repo, &["init", "-q", "-b", "main"]).await;
+        run_git(&repo, &["config", "user.email", "t@example.com"]).await;
+        run_git(&repo, &["config", "user.name", "T"]).await;
+        std::fs::write(repo.join("tracked.txt"), "one\n").unwrap();
+        run_git(&repo, &["add", "."]).await;
+        run_git(&repo, &["commit", "-q", "-m", "base"]).await;
+        std::fs::write(repo.join("new.txt"), "brand new\n").unwrap();
+
+        let mut core = CoreState::default();
+        let mut project = Project::new("commander", repo.clone(), "main");
+        let mut s = WorktreeSession::new(project.id, "Fresh", "fresh", repo.clone(), "claude");
+        s.base_branch = Some("main".into());
+        s.status = SessionStatus::Stopped;
+        project.add_worktree(s.id);
+        core.sessions.insert(s.id, s);
+        core.projects.insert(project.id, project);
+        let state = crate::handlers::test_support::test_state_with(&dir, core);
+        let mcp = CommanderMcp::new(state.service);
+        let diff = |full| {
+            let mcp = mcp.clone();
+            async move {
+                body(
+                    &mcp.get_session_diff(Parameters(DiffArgs {
+                        name: "Fresh".into(),
+                        full,
+                    }))
+                    .await
+                    .unwrap(),
+                )
+            }
+        };
+
+        let summary = diff(false).await;
+        assert!(summary.contains("1 file changed"), "{summary}");
+        let full = diff(true).await;
+        assert!(full.contains("+++ b/new.txt"), "{full}");
+        assert!(full.contains("+brand new"), "{full}");
     }
 
     #[tokio::test]
