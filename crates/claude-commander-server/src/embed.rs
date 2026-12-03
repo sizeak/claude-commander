@@ -1280,7 +1280,7 @@ mod tests {
     fn the_docs_quote_the_real_refusals() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/mcp.md");
         let Ok(docs) = std::fs::read_to_string(path) else {
-            eprintln!("{path} is not present; skipping");
+            tracing::warn!("{path} is not present; skipping");
             return;
         };
         for quoted in [
