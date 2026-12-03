@@ -16,12 +16,17 @@
 //! Nothing about the *server* moved: the router, auth middleware, handlers and
 //! the `check_no_auth_bind` policy all stay in `claude-commander-server`, and the
 //! dependency direction is still server → core. What core owns is the persisted
-//! data and its defaults. The server crate layers `CC_SERVER_*` environment
-//! overrides and its own CLI flags on top (see `ServerConfig::resolve` there).
+//! data, its defaults and the `CC_SERVER_*` environment layer over them
+//! ([`ServerConfig::with_env_overrides`]); the server binary layers its own CLI
+//! flags on top.
 
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
+use figment::{
+    Figment, Provider,
+    providers::{Env, Serialized},
+};
 use serde::{Deserialize, Serialize};
 
 /// The default loopback bind address.
@@ -91,6 +96,31 @@ impl Default for ServerConfig {
             tls_key_path: None,
             cors_allowed_origins: Vec::new(),
         }
+    }
+}
+
+impl ServerConfig {
+    /// This table as a server started now would run it: the `CC_SERVER_*`
+    /// environment overrides layered over the file's values.
+    ///
+    /// Core's own loader is file-only (no env provider), so this is the one
+    /// place the environment gets a say. It lives here rather than in the
+    /// server crate so that everything that must agree with the server about
+    /// what it will run with — the standalone binary, the TUI's embedded
+    /// server, and the settings modal's MCP conflict check — applies one rule.
+    /// The server binary's CLI flags layer on top of this, in that crate.
+    pub fn with_env_overrides(self) -> Result<Self, Box<figment::Error>> {
+        self.overlaid(Env::prefixed("CC_SERVER_"))
+    }
+
+    /// `self` with `overrides` merged over it — the seam
+    /// [`Self::with_env_overrides`] is tested through, since `Env` reads the
+    /// process-global environment.
+    fn overlaid(self, overrides: impl Provider) -> Result<Self, Box<figment::Error>> {
+        Figment::from(Serialized::defaults(self))
+            .merge(overrides)
+            .extract()
+            .map_err(Box::new)
     }
 }
 
@@ -193,6 +223,48 @@ port = 7878
         assert_eq!(cfg.server.bind.to_string(), "0.0.0.0");
         assert_eq!(cfg.branch_prefix, "wt/");
         assert_eq!(cfg.server.token.as_deref(), Some("generated-token"));
+    }
+
+    /// With no `CC_SERVER_*` variables set, the env layer is the identity —
+    /// including an absent token, which must stay absent. It is deliberately
+    /// not tested *with* them set: `Env` reads the real process environment,
+    /// which is global to the test binary, so a mutating test would make its
+    /// neighbours order-dependent. [`ServerConfig::overlaid`] is tested instead.
+    #[test]
+    fn env_overrides_pass_the_file_values_through_untouched() {
+        let base = ServerConfig {
+            auto_start: true,
+            port: 9999,
+            token: Some("sekret".into()),
+            ..Default::default()
+        };
+        assert_eq!(base.clone().with_env_overrides().unwrap(), base);
+        let bare = ServerConfig::default();
+        assert_eq!(bare.clone().with_env_overrides().unwrap(), bare);
+    }
+
+    /// An override replaces exactly the keys it names, in the flat shape
+    /// `Env::prefixed("CC_SERVER_")` produces (`CC_SERVER_PORT` → `port`).
+    #[test]
+    fn overrides_replace_only_the_keys_they_name() {
+        use figment::providers::{Format, Toml};
+        let base = ServerConfig {
+            bind: "0.0.0.0".parse().unwrap(),
+            token: Some("file".into()),
+            ..Default::default()
+        };
+        let overlaid = base
+            .clone()
+            .overlaid(Toml::string("port = 9001\ntoken = \"env\""))
+            .unwrap();
+        assert_eq!(
+            overlaid,
+            ServerConfig {
+                port: 9001,
+                token: Some("env".into()),
+                ..base
+            }
+        );
     }
 
     /// A config file with no `[server]` table yet gains one.

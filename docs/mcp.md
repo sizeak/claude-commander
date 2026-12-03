@@ -58,7 +58,10 @@ instead, so a supervisor sees the failure.
 | `token` | generated | Bearer token clients must send. Must differ from `[server] token`: MCP is not started if they match, and the settings modal will not save a `[server] token` equal to it. |
 | `allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | `Host` header values accepted (DNS-rebinding protection). An entry without a port matches any port. An empty list means the loopback default, never "any host". |
 
-The settings modal's **Server** tab edits everything except the token.
+The settings modal's **Server** tab edits everything except the token. Its
+port and token checks compare against `[server]` as the server would run it, so
+a `CC_SERVER_PORT` or `CC_SERVER_TOKEN` in the TUI's environment counts rather
+than the file's value it replaces.
 
 Builds that don't want MCP at all can drop it (and its `rmcp` dependency) with
 the server crate's `mcp` feature: `default-features = false`.

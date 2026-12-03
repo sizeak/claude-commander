@@ -891,7 +891,6 @@ dependencies = [
  "claude-commander-protocol",
  "claude-commander-test-support",
  "claude-commander-viewmodel",
- "figment",
  "futures",
  "http-body-util",
  "mime_guess",

@@ -104,7 +104,7 @@ pub fn prepare(
     // cheap (figment over one small struct), and the only way it says anything
     // is a genuinely malformed `CC_SERVER_*`, which is worth a log line whether
     // or not this particular run was going to serve.
-    let cfg = match claude_commander_server::config::resolve(config.server.clone()) {
+    let cfg = match config.server.clone().with_env_overrides() {
         Ok(cfg) => cfg,
         Err(e) => {
             warn!("[server] config could not be resolved, so not serving: {e}");
@@ -197,7 +197,7 @@ fn listening_status(
 mod tests {
     use super::*;
 
-    // `prepare` goes through `claude_commander_server::config::resolve`, which
+    // `prepare` goes through `ServerConfig::with_env_overrides`, which
     // reads `CC_SERVER_*` from the real process environment. These tests
     // therefore assume none are set — true in CI and under `verify.sh` — and is
     // why none of them try to *exercise* the env layer, which would make its

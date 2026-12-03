@@ -14,7 +14,7 @@ use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use claude_commander_server::auth::AuthConfig;
-use claude_commander_server::config::{check_no_auth_bind, resolve};
+use claude_commander_server::config::check_no_auth_bind;
 use claude_commander_server::embed::{self, McpTokenOutcome, TokenDecision};
 
 /// Identify this binary to the telemetry layer (required by `CommanderService`).
@@ -66,12 +66,13 @@ fn setup_logging(debug: bool) {
 }
 
 /// Layer this binary's CLI flags over the `[server]` table core loaded from
-/// `config.toml` (and the `CC_SERVER_*` environment overrides [`resolve`] adds).
+/// `config.toml` (and the `CC_SERVER_*` environment overrides
+/// [`ServerConfig::with_env_overrides`] adds).
 fn resolve_config(
     base: ServerConfig,
     cli: &Cli,
 ) -> Result<ServerConfig, Box<dyn std::error::Error>> {
-    let mut cfg = resolve(base)?;
+    let mut cfg = base.with_env_overrides()?;
     if let Some(bind) = cli.bind {
         cfg.bind = bind;
     }

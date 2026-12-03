@@ -43,9 +43,6 @@ axum-server = { version = "0.8", features = ["tls-rustls"], optional = true }
 rust-embed = "8"
 mime_guess = "2"
 
-# Configuration (layered: defaults -> [server] table -> CLI flags)
-figment = { version = "0.10", features = ["toml", "env"] }
-
 # Serialization
 serde = { workspace = true }
 serde_json = { workspace = true }

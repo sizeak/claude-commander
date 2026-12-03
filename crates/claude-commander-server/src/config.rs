@@ -1,4 +1,4 @@
-//! Server configuration *policy*: environment layering and the no-auth bind guard.
+//! Server configuration *policy*: the no-auth bind guard.
 //!
 //! The persisted shape — the `[server]` table of `config.toml` — is
 //! [`claude_commander_core::config::ServerConfig`], not a type of this crate's.
@@ -7,44 +7,16 @@
 //! settings UI can edit it without depending on this crate. See that type's
 //! module docs for the full reasoning.
 //!
-//! The dependency direction is unchanged (server → core, never the reverse), and
-//! what stays here is everything that is about *serving*: the `CC_SERVER_*`
-//! environment overrides layered on top of the file ([`resolve`]) and the refusal
-//! to run unauthenticated on a routable address ([`check_no_auth_bind`]).
+//! The dependency direction is unchanged (server → core, never the reverse).
+//! The `CC_SERVER_*` environment layer is core's too
+//! ([`ServerConfig::with_env_overrides`]), since the TUI's settings modal must
+//! check MCP conflicts against what the server will actually run with. What
+//! stays here is the refusal to run unauthenticated on a routable address
+//! ([`check_no_auth_bind`]).
+//!
+//! [`ServerConfig::with_env_overrides`]: claude_commander_core::config::ServerConfig::with_env_overrides
 
 use std::net::IpAddr;
-
-use claude_commander_core::config::ServerConfig;
-use figment::{
-    Figment,
-    providers::{Env, Serialized},
-};
-use serde::{Deserialize, Serialize};
-
-/// Layer `CC_SERVER_*` environment overrides over the `[server]` table core
-/// loaded from `config.toml`.
-///
-/// Core's own loader is file-only (no env provider), so this is the one place
-/// the environment gets a say. Both frontends call it — the standalone binary
-/// before applying its CLI flags, and the TUI's embedded server — so an operator
-/// who sets `CC_SERVER_PORT` sees the same effect either way.
-pub fn resolve(base: ServerConfig) -> Result<ServerConfig, Box<figment::Error>> {
-    // The env keys are namespaced under `server.` so they land inside the
-    // wrapper's field (e.g. `CC_SERVER_TOKEN` → `server.token`), which is the
-    // shape figment needs to merge them onto the struct.
-    #[derive(Serialize, Deserialize)]
-    struct Wrapper {
-        #[serde(default)]
-        server: ServerConfig,
-    }
-
-    let wrapper: Wrapper = Figment::from(Serialized::defaults(Wrapper { server: base }))
-        .merge(Env::prefixed("CC_SERVER_").map(|k| format!("server.{k}").into()))
-        .extract()
-        .map_err(Box::new)?;
-
-    Ok(wrapper.server)
-}
 
 /// Reject the dangerous `--allow-no-auth` on a non-loopback bind.
 ///
@@ -90,21 +62,5 @@ mod tests {
     fn token_on_non_loopback_is_ok() {
         // No `--allow-no-auth` → a token is in force, so any bind is allowed.
         assert!(check_no_auth_bind(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), false).is_ok());
-    }
-
-    /// With no `CC_SERVER_*` variables set, `resolve` is the identity. It is
-    /// deliberately not tested *with* them set: `Env` reads the real process
-    /// environment, which is global to the test binary, so a mutating test would
-    /// make its neighbours order-dependent.
-    #[test]
-    fn resolve_passes_the_file_values_through_untouched() {
-        let base = ServerConfig {
-            auto_start: true,
-            port: 9999,
-            token: Some("sekret".into()),
-            ..Default::default()
-        };
-        let resolved = resolve(base.clone()).unwrap();
-        assert_eq!(resolved, base);
     }
 }

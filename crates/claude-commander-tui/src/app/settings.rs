@@ -3800,9 +3800,17 @@ fn parse_csv_list(value: &str) -> Vec<String> {
 /// Why the server would refuse to start MCP from these tables. The rule and
 /// its wording are core's ([`McpConfig::conflicts`]), shared with the server's
 /// `mcp_preflight`, so the modal and the server cannot disagree about what is
-/// refused.
+/// refused. It is checked against `[server]` as the server would run it — with
+/// the `CC_SERVER_*` overrides applied ([`ServerConfig::with_env_overrides`]) —
+/// so a port or token the environment replaces is judged by its replacement.
+/// A malformed override stops the server starting at all, so the file's values
+/// are all there is to check then.
 fn server_table_problems(server: &ServerConfig, mcp: &McpConfig) -> Vec<McpConflict> {
-    mcp.conflicts(server, server.token.as_deref())
+    let served = server
+        .clone()
+        .with_env_overrides()
+        .unwrap_or_else(|_| server.clone());
+    mcp.conflicts(&served, served.token.as_deref())
 }
 
 #[cfg(test)]
