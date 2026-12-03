@@ -54,8 +54,8 @@ instead, so a supervisor sees the failure.
 |---|---|---|
 | `enabled` | `false` | Run the MCP listener beside the server. |
 | `bind` | `127.0.0.1` | Interface to listen on. |
-| `port` | `7880` | Its own port — never the API's: MCP is not started on `[server] port`, and the settings modal will not save one. |
-| `token` | generated | Bearer token clients must send. Must differ from `[server] token`: MCP is not started if they match, and the settings modal will not save a `[server] token` equal to it. |
+| `port` | `7880` | Its own port — never the API's: MCP is not started on `[server] port`, and while MCP is enabled the settings modal will not save one. |
+| `token` | generated | Bearer token clients must send. Must differ from `[server] token`: MCP is not started if they match, and while MCP is enabled the settings modal will not save a `[server] token` equal to it. |
 | `allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | `Host` header values accepted (DNS-rebinding protection). An entry without a port matches any port. An empty list means the loopback default, never "any host". |
 
 The settings modal's **Server** tab edits everything except the token. Its
@@ -183,8 +183,8 @@ it off mid-session.
 | 401 | Missing or wrong token — or the `[server]` token was sent instead of `[mcp] token`. |
 | 403 `Forbidden: Host header is not allowed` | The request's `Host` (a tunnel hostname, or the LAN address a client dialled) is not in `allowed_hosts`. The server logs a warning starting `MCP request refused: Host` that names the refused host and the `allowed_hosts` it was checked against. |
 | MCP not started: "[mcp] is enabled but [mcp] token is not set, so the MCP listener was not started" | No token: one was generated but could not be saved (an earlier log line says why — usually an unwritable `config.toml`). Set one, or fix the file and restart so one is generated and saved. |
-| MCP not started: "[mcp] token must differ from [server] token" | Set a different `[mcp] token`, or delete it to have one generated. |
-| MCP not started: "[mcp] port must differ from [server] port" | Give `[mcp] port` its own port (the default is 7880). |
+| MCP not started: "[mcp] token must differ from [server] token" | Set a different `[mcp] token`, or delete it to have one generated. While MCP is enabled, the settings modal refuses an edit that would cause this. |
+| MCP not started: "[mcp] port must differ from [server] port" | Give `[mcp] port` its own port (the default is 7880). While MCP is enabled, the settings modal refuses an edit that would cause this. |
 | MCP not started: "could not bind …" | Something else holds the MCP port — often another Commander server already running. |
 
 In the TUI "MCP not started" is a status message, and the API keeps serving; the
