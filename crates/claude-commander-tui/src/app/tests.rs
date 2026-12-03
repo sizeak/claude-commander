@@ -1163,12 +1163,17 @@ fn mcp_settings_reject_bad_values_without_changing_config() {
     assert_eq!(app.config.mcp, before);
 }
 
-/// The MCP listener must have its own port: the modal refuses an MCP port
-/// equal to the server's, and a server port equal to the MCP one, saying why.
+/// An enabled MCP listener must have its own port: the modal refuses an MCP
+/// port equal to the server's, and a server port equal to the MCP one, saying
+/// why. A disabled `[mcp]` binds nothing, so it conflicts with nothing.
 #[test]
 fn mcp_and_server_ports_must_differ() {
     let mut app = make_test_app();
     app.apply_settings_edit(SettingsTab::Server, "server_port", "7878");
+    app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7878");
+    assert_eq!(app.config.mcp.port, 7878, "disabled MCP takes any port");
+
+    app.config.mcp.enabled = true;
     app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7880");
 
     app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7878");

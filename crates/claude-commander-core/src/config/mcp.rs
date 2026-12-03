@@ -102,6 +102,15 @@ impl McpConfig {
             self.allowed_hosts.clone()
         }
     }
+
+    /// The port this table shares with `server`, when it is enabled and asks
+    /// for the API's own port. The MCP listener exists to be a separate port,
+    /// one a tunnel can be pointed at without reaching the API, so the server
+    /// refuses to start MCP on it and the settings modal refuses to save it.
+    /// Port 0 (ephemeral) on both sides binds two different ports.
+    pub fn port_conflict(&self, server: &super::ServerConfig) -> Option<u16> {
+        (self.enabled && self.port != 0 && self.port == server.port).then_some(self.port)
+    }
 }
 
 impl std::fmt::Debug for McpConfig {
@@ -201,6 +210,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(custom.effective_allowed_hosts(), ["cc.example.com"]);
+    }
+
+    /// The one rule the server's start-up refusal and the settings modal share:
+    /// an *enabled* `[mcp]` may not take the API's port, and port 0 (an
+    /// ephemeral bind on each side) never collides.
+    #[test]
+    fn port_conflict_is_an_enabled_mcp_on_the_server_port() {
+        let server = super::super::ServerConfig {
+            port: 7878,
+            ..Default::default()
+        };
+        let mcp = |enabled, port| McpConfig {
+            enabled,
+            port,
+            ..Default::default()
+        };
+        assert_eq!(mcp(true, 7878).port_conflict(&server), Some(7878));
+        assert_eq!(mcp(true, 7880).port_conflict(&server), None);
+        assert_eq!(
+            mcp(false, 7878).port_conflict(&server),
+            None,
+            "a disabled [mcp] binds nothing, so it conflicts with nothing"
+        );
+        let ephemeral = super::super::ServerConfig {
+            port: 0,
+            ..Default::default()
+        };
+        assert_eq!(mcp(true, 0).port_conflict(&ephemeral), None);
     }
 
     #[test]
