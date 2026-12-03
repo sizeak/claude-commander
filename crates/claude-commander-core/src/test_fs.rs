@@ -19,8 +19,7 @@ pub(crate) fn chmod_denies_access(path: &Path, mode: u32) -> bool {
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     // Probe each withheld access on its own: a combined read+write open fails
     // when either is denied, so it would report both denied when only one is.
-    // Opening for write without truncate/create leaves the file
-    // as it was.
+    // Opening for write without truncate/create leaves the file as it was.
     let refused = |r: bool, w: bool| OpenOptions::new().read(r).write(w).open(path).is_err();
     let denied = (!read || refused(true, false)) && (!write || refused(false, true));
     if !denied {
