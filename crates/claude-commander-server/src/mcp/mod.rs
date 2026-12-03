@@ -11,8 +11,9 @@
 //! `/api` ([`crate::auth::require_bearer`]) in front of the rmcp service.
 //!
 //! The transport is rmcp's Streamable HTTP in stateless JSON mode: no session
-//! ids, no SSE keep-alive, one JSON response per POST. That survives a proxy's
-//! idle-connection cut (Cloudflare's is ~100 s) and needs no sticky routing.
+//! ids, no SSE keep-alive, one JSON response per POST. Nothing is held open
+//! between requests, so a proxy's idle-connection timeout has nothing to cut,
+//! and no sticky routing is needed.
 //!
 //! Started and stopped by [`crate::embed::start`] alongside the API, never on
 //! its own: with no server running, nothing listens.
@@ -75,11 +76,20 @@ pub fn router(service: CommanderService, cfg: &McpConfig, auth: AuthConfig) -> R
 
 /// Warn, in Commander's own words, when rmcp refuses a request for its `Host`.
 ///
-/// rmcp logs the rejection too, but as a DNS-rebinding event that names no
-/// config key. Behind a tunnel or reverse proxy the overwhelmingly likely cause
-/// is an `allowed_hosts` that lacks the forwarded hostname, so say exactly
-/// that. rmcp answers a refused Host with 403 and no other 403 reaches here
-/// (auth failures are 401, answered before this layer).
+/// rmcp logs the rejection too (rmcp-3.12.1 `tower.rs:1347-1350`), but as a
+/// DNS-rebinding event that names no config key. Behind a tunnel or reverse
+/// proxy the overwhelmingly likely cause is an `allowed_hosts` that lacks the
+/// forwarded hostname, so say exactly that.
+///
+/// Keying on 403 alone is sound for this configuration. rmcp-3.12.1 builds a
+/// 403 in exactly one helper (`forbidden_response`,
+/// `src/transport/streamable_http_server/tower.rs:1061-1066`), used by the Host
+/// check (`:1346-1351`) and the Origin check (`:1372-1385`); the Origin check
+/// is skipped outright when `allowed_origins` is empty and
+/// `validate_empty_origin_allowlist` is false (`:1361-1363`), which is the
+/// default (`:345-346`) and this router never changes either. Auth failures
+/// are 401s answered by the outer layer, before this one runs. Pinned end to
+/// end by `embed::tests::mcp_checks_the_host_header`.
 async fn log_host_rejection(req: Request, next: Next, allowed_hosts: Arc<Vec<String>>) -> Response {
     let host = req
         .headers()

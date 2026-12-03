@@ -368,6 +368,16 @@ pub fn cap_diff(diff: &str) -> String {
     let mut shown = 0;
     for line in diff.lines() {
         if shown == MAX_DIFF_LINES || out.len() + line.len() + 1 > MAX_DIFF_BYTES {
+            if shown == 0 {
+                // The first line alone is over the cap: show what fits of it
+                // rather than an answer with no diff in it at all.
+                out.push_str(prefix_within(line, MAX_DIFF_BYTES - 1));
+                out.push('\n');
+                out.push_str(&format!(
+                    "[diff truncated: showing part of the first of {total} lines]\n"
+                ));
+                return out;
+            }
             break;
         }
         out.push_str(line);
@@ -380,6 +390,19 @@ pub fn cap_diff(diff: &str) -> String {
         ));
     }
     out
+}
+
+/// The longest prefix of `s` that is at most `max` bytes and ends on a char
+/// boundary.
+fn prefix_within(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let end = (0..=max)
+        .rev()
+        .find(|&i| s.is_char_boundary(i))
+        .unwrap_or(0);
+    &s[..end]
 }
 
 /// The `list_projects` answer.
@@ -634,6 +657,22 @@ pub(crate) mod tests {
             .map(|_| format!("+{}\n", "x".repeat(500)))
             .collect();
         assert!(cap_diff(&wide).len() <= MAX_DIFF_BYTES + 100);
+    }
+
+    /// A first line wider than the whole byte cap (a minified file, a lockfile)
+    /// must still show *something* of the diff, cut on a char boundary.
+    #[test]
+    fn cap_diff_shows_part_of_an_oversized_first_line() {
+        let huge = format!("+{}\n+next\n", "é".repeat(MAX_DIFF_BYTES));
+        let capped = cap_diff(&huge);
+        let first = capped.lines().next().unwrap();
+        assert!(first.starts_with("+éé"), "{first:.40}");
+        assert!(capped.len() <= MAX_DIFF_BYTES + 100, "{}", capped.len());
+        assert!(
+            capped.ends_with("[diff truncated: showing part of the first of 2 lines]\n"),
+            "{}",
+            capped.lines().last().unwrap()
+        );
     }
 
     #[test]

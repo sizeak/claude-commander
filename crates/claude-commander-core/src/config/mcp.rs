@@ -27,8 +27,10 @@ fn default_port() -> u16 {
     7880
 }
 
-/// The loopback `Host` values a local MCP client sends. A host without a port
-/// matches any port.
+/// The loopback `Host` values a local MCP client sends. An entry without a
+/// port matches any port (rmcp-3.12.1 `host_is_allowed`,
+/// `src/transport/streamable_http_server/tower.rs:1100-1113`: a `None` port
+/// matches unconditionally).
 pub fn default_allowed_hosts() -> Vec<String> {
     ["localhost", "127.0.0.1", "::1"]
         .into_iter()
@@ -127,7 +129,9 @@ impl Default for McpConfig {
 impl McpConfig {
     /// The `Host` allow-list to enforce: the configured one, or the loopback
     /// default when it is empty. Never "allow every host", which is what an
-    /// empty list means to the MCP transport.
+    /// empty list means to the MCP transport (rmcp-3.12.1 `host_is_allowed`,
+    /// `src/transport/streamable_http_server/tower.rs:1101-1104`, returns `true`
+    /// for an empty list).
     pub fn effective_allowed_hosts(&self) -> Vec<String> {
         if self.allowed_hosts.is_empty() {
             default_allowed_hosts()
@@ -216,8 +220,8 @@ mod tests {
         assert_eq!(" Create ".parse::<McpAccess>(), Ok(McpAccess::Create));
     }
 
-    /// An empty list means "allow every Host" to the transport; ours must fail
-    /// closed instead.
+    /// An empty list means "allow every Host" to the transport (rmcp-3.12.1
+    /// `tower.rs:1101-1104`); ours must fail closed instead.
     #[test]
     fn an_empty_host_list_falls_back_to_loopback() {
         let cfg = McpConfig {

@@ -105,6 +105,18 @@ fn failure(message: &str) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message.to_string())])
 }
 
+/// The answer when a `project` filter matches no project: the projects there
+/// are, or that there are none.
+fn no_project_matches(query: &str, projects: &[String]) -> String {
+    if projects.is_empty() {
+        return format!("No project matches \"{query}\". There are no projects.");
+    }
+    format!(
+        "No project matches \"{query}\". Projects: {}.",
+        format::join_capped(projects, usize::MAX)
+    )
+}
+
 /// Unwrap a step's `Result<T, CallToolResult>` inside a handler, returning the
 /// answer early on the error side.
 macro_rules! answer_or_return {
@@ -147,15 +159,26 @@ impl CommanderMcp {
                 .map_err(|e| failure(&format!("Could not list sessions: {e}")))
         );
         if let Some(project) = project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            // Match against the projects themselves, not the sessions, so a
+            // project with no sessions is told apart from no project at all.
             let needle = project.to_lowercase();
-            sessions.retain(|s| s.project_name.to_lowercase().contains(&needle));
+            let (matched, unmatched): (Vec<String>, Vec<String>) = self
+                .service
+                .list_projects()
+                .await
+                .into_iter()
+                .map(|p| p.name)
+                .partition(|name| name.to_lowercase().contains(&needle));
+            if matched.is_empty() {
+                return Ok(text(no_project_matches(project, &unmatched), None));
+            }
+            sessions.retain(|s| matched.contains(&s.project_name));
             if sessions.is_empty() {
-                let projects = self.service.list_projects().await;
-                let names: Vec<String> = projects.into_iter().map(|p| p.name).collect();
+                let verb = if matched.len() == 1 { "has" } else { "have" };
                 return Ok(text(
                     format!(
-                        "No project matches \"{project}\". Projects: {}.",
-                        format::join_capped(&names, usize::MAX)
+                        "{} {verb} no sessions.",
+                        format::join_capped(&matched, usize::MAX)
                     ),
                     None,
                 ));
@@ -293,10 +316,16 @@ mod tests {
 
     /// A service seeded with stopped sessions (so no handler reaches tmux).
     fn seeded(dir: &TempDir, titles: &[&str]) -> CommanderMcp {
+        let with_ids: Vec<(&str, Option<&str>)> = titles.iter().map(|t| (*t, None)).collect();
+        seeded_with_ids(dir, &with_ids)
+    }
+
+    /// [`seeded`], with a chosen id for any session that names one.
+    fn seeded_with_ids(dir: &TempDir, sessions: &[(&str, Option<&str>)]) -> CommanderMcp {
         let mut core = CoreState::default();
         let mut project = Project::new("commander", dir.path().join("repo"), "main");
         let pid = project.id;
-        for title in titles {
+        for (title, id) in sessions {
             let mut s = WorktreeSession::new(
                 pid,
                 *title,
@@ -304,6 +333,11 @@ mod tests {
                 dir.path().join("wt").join(title),
                 "claude",
             );
+            if let Some(id) = id {
+                s.id = claude_commander_protocol::session::SessionId::from_uuid(
+                    uuid::Uuid::parse_str(id).unwrap(),
+                );
+            }
             s.status = SessionStatus::Stopped;
             project.add_worktree(s.id);
             core.sessions.insert(s.id, s);
@@ -376,6 +410,31 @@ mod tests {
         assert!(body(&result).starts_with("MCP server"), "{}", body(&result));
     }
 
+    /// End to end through the service: a shared id prefix and Unicode
+    /// case-equal titles are both answered with "did you mean", never with an
+    /// arbitrary one of the matches.
+    #[tokio::test]
+    async fn get_session_reports_ambiguous_ids_and_unicode_titles() {
+        let dir = TempDir::new().unwrap();
+        let mcp = seeded_with_ids(
+            &dir,
+            &[
+                ("One", Some("3fa91111-0000-4000-8000-000000000000")),
+                ("Two", Some("3fa92222-0000-4000-8000-000000000000")),
+                ("Über fix", None),
+                ("über fix", None),
+            ],
+        );
+        for name in ["3fa9", "Über fix"] {
+            let answer = body(
+                &mcp.get_session(Parameters(SessionArgs { name: name.into() }))
+                    .await
+                    .unwrap(),
+            );
+            assert!(answer.contains("Did you mean"), "{name}: {answer}");
+        }
+    }
+
     #[tokio::test]
     async fn read_output_of_a_stopped_session_says_so() {
         let dir = TempDir::new().unwrap();
@@ -427,6 +486,39 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(none, "No project matches \"webapp\". Projects: commander.");
+    }
+
+    /// A project that exists but has no sessions is not "no project matches".
+    #[tokio::test]
+    async fn list_sessions_of_an_empty_project_says_it_has_none() {
+        let dir = TempDir::new().unwrap();
+        let mcp = seeded(&dir, &[]);
+        let result = mcp
+            .list_sessions(Parameters(ListSessionsArgs {
+                project: Some("Commander".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(body(&result), "commander has no sessions.");
+    }
+
+    /// With no projects at all there is no list to offer, so do not render an
+    /// empty "Projects: ." one.
+    #[tokio::test]
+    async fn list_sessions_with_no_projects_says_so() {
+        let dir = TempDir::new().unwrap();
+        let state = crate::handlers::test_support::test_state(&dir);
+        let mcp = CommanderMcp::new(state.service);
+        let result = mcp
+            .list_sessions(Parameters(ListSessionsArgs {
+                project: Some("webapp".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(
+            body(&result),
+            "No project matches \"webapp\". There are no projects."
+        );
     }
 
     #[tokio::test]
