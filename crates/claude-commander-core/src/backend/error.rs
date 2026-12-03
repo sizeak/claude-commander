@@ -74,8 +74,13 @@ impl From<CoreError> for BackendError {
                 | SessionError::FileNotInDiff(_),
             ) => BackendError::NotFound,
 
+            // An ambiguous session query joins bad input: the server answers it
+            // with a 409, which a remote client also reads as `InvalidRequest`,
+            // so both transports surface the candidate list the same way.
             CoreError::Session(
-                SessionError::InvalidName { .. } | SessionError::InvalidProgram(_),
+                SessionError::InvalidName { .. }
+                | SessionError::InvalidProgram(_)
+                | SessionError::Ambiguous { .. },
             ) => BackendError::InvalidRequest(err.to_string()),
 
             // A refused clone source/destination name: nothing failed, the
@@ -131,6 +136,30 @@ mod tests {
                 matches!(BackendError::from(e), BackendError::NotFound),
                 "expected NotFound"
             );
+        }
+    }
+
+    #[test]
+    fn ambiguous_session_maps_to_invalid_request_naming_candidates() {
+        let id = SessionId::new();
+        let e = CoreError::Session(SessionError::Ambiguous {
+            query: "ab".into(),
+            candidates: vec![
+                crate::error::SessionCandidate {
+                    id,
+                    title: "fix auth".into(),
+                },
+                crate::error::SessionCandidate {
+                    id: SessionId::new(),
+                    title: "login".into(),
+                },
+            ],
+        });
+        match BackendError::from(e) {
+            BackendError::InvalidRequest(msg) => {
+                assert!(msg.contains(&format!("{id} (fix auth)")), "{msg}")
+            }
+            other => panic!("expected InvalidRequest, got {other:?}"),
         }
     }
 

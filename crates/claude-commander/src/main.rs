@@ -33,6 +33,21 @@ fn frontend() -> claude_commander_core::telemetry::FrontendInfo {
     claude_commander_core::telemetry::FrontendInfo::new(NAME, VERSION)
 }
 
+/// Unwrap a session lookup for a one-shot command. A miss, or a query that
+/// matches several sessions, prints why (naming the candidates) and exits 1;
+/// any other failure propagates.
+fn session_or_exit<T>(lookup: claude_commander_core::Result<Option<T>>, query: &str) -> Result<T> {
+    use claude_commander_core::{Error, error::SessionError};
+    match lookup {
+        Ok(Some(found)) => return Ok(found),
+        Ok(None) => eprintln!("Session not found: {query}"),
+        Err(Error::Session(e @ SessionError::Ambiguous { .. })) => eprintln!("{e}"),
+        Err(e) => return Err(e.into()),
+    }
+    eprintln!("Use 'claude-commander list' to see available sessions.");
+    std::process::exit(1);
+}
+
 /// The remote-backend factory injected into the TUI. Keeps core free of a
 /// dependency on the HTTP client crate: core hands each `[[remote_servers]]`
 /// config entry to this closure, which maps it to a `RemoteServerSpec` and
@@ -241,7 +256,12 @@ async fn execute_remote_attach(
             AttachResult::SessionEnded => info!("Remote session ended"),
             AttachResult::Error(e) => eprintln!("Attach error: {e}"),
         },
-        Err(e) => eprintln!("Failed to attach: {e}"),
+        // A miss or an ambiguous query (the server's 409, naming the
+        // candidates) never reached a session, so the command failed.
+        Err(e) => {
+            eprintln!("Failed to attach: {e}");
+            std::process::exit(1);
+        }
     }
 }
 
@@ -432,14 +452,8 @@ async fn main() -> Result<()> {
 
             let service =
                 claude_commander_core::api::CommanderService::for_cli(config, frontend())?;
-            let detail = match service.get_session_detail(&session, None).await? {
-                Some(d) => d,
-                None => {
-                    eprintln!("Session not found: {}", session);
-                    eprintln!("Use 'claude-commander list' to see available sessions.");
-                    std::process::exit(1);
-                }
-            };
+            let detail =
+                session_or_exit(service.get_session_detail(&session, None).await, &session)?;
 
             let entry = claude_commander_core::cli::StatusJsonEntry::from_detail(&detail);
 
@@ -459,22 +473,7 @@ async fn main() -> Result<()> {
             let service =
                 claude_commander_core::api::CommanderService::for_cli(config, frontend())?;
 
-            let info = match service.find_session_exact(&session).await? {
-                claude_commander_core::session::SessionLookup::Found(i) => i,
-                claude_commander_core::session::SessionLookup::NotFound => {
-                    eprintln!("Session not found: {}", session);
-                    eprintln!("Use 'claude-commander list' to see available sessions.");
-                    std::process::exit(1);
-                }
-                claude_commander_core::session::SessionLookup::Ambiguous(n) => {
-                    eprintln!(
-                        "\"{}\" matches {} sessions. Use the exact title or full ID to delete.",
-                        session, n
-                    );
-                    eprintln!("Use 'claude-commander list' to see available sessions.");
-                    std::process::exit(1);
-                }
-            };
+            let info = session_or_exit(service.find_session_exact(&session).await, &session)?;
 
             match claude_commander_core::cli::delete_guard(force, std::io::stdin().is_terminal()) {
                 claude_commander_core::cli::DeleteGuard::RequireForce => {
@@ -510,21 +509,7 @@ async fn main() -> Result<()> {
             let service =
                 claude_commander_core::api::CommanderService::for_cli(config, frontend())?;
 
-            let info = match service.find_session_exact(&session).await? {
-                claude_commander_core::session::SessionLookup::Found(i) => i,
-                claude_commander_core::session::SessionLookup::NotFound => {
-                    eprintln!("Session not found: {}", session);
-                    eprintln!("Use 'claude-commander list' to see available sessions.");
-                    std::process::exit(1);
-                }
-                claude_commander_core::session::SessionLookup::Ambiguous(n) => {
-                    eprintln!(
-                        "\"{}\" matches {} sessions. Use the exact title or full ID.",
-                        session, n
-                    );
-                    std::process::exit(1);
-                }
-            };
+            let info = session_or_exit(service.find_session_exact(&session).await, &session)?;
 
             // `on`/`off` set explicitly; with neither flag, toggle.
             let keep_alive = if on {
@@ -686,16 +671,12 @@ async fn main() -> Result<()> {
                 None => {
                     let app_state = AppState::load_or_exit();
 
-                    match claude_commander_core::session::find_session(&app_state, &session) {
-                        Some(s) => {
-                            let tmux_name = s.tmux_session_name.clone();
-                            execute_attach(&tmux_name, triggers).await;
-                        }
-                        None => {
-                            eprintln!("Session not found: {}", session);
-                            eprintln!("Use 'claude-commander list' to see available sessions.");
-                        }
-                    }
+                    let found = session_or_exit(
+                        claude_commander_core::session::find_session(&app_state, &session),
+                        &session,
+                    )?;
+                    let tmux_name = found.tmux_session_name.clone();
+                    execute_attach(&tmux_name, triggers).await;
                 }
             }
         }

@@ -20,9 +20,9 @@
 //!    are ambiguous.
 //!
 //! Every tier runs over one session list rather than through core's lookups,
-//! because core's answer an id prefix with the first match in `HashMap` order
-//! and report an ambiguous title only as a count; a tier here has to know
-//! *every* match to say "did you mean".
+//! because core's stop at the id-prefix tier (the CLI and HTTP API stay
+//! exact/prefix-only on purpose) and hold `AppState`, which a client of the
+//! wire types never sees.
 //!
 //! A tier that matches more than one session is *ambiguous*, and the caller is
 //! expected to offer the candidates rather than guess.

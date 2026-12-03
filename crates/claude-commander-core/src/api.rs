@@ -37,9 +37,9 @@ use crate::git::{
 use crate::reviewed::ReviewedStore;
 use crate::session::workspace;
 use crate::session::{
-    AgentState, CascadeOutcome, ProjectId, ScanResult, SessionId, SessionLookup, SessionManager,
-    SessionStatus, WorktreeSession, apply_assignment, clear_override_and_reassign,
-    decide_branch_reconcile, find_session, find_session_exact, program_with_agent_flags,
+    AgentState, CascadeOutcome, ProjectId, ScanResult, SessionId, SessionManager, SessionStatus,
+    WorktreeSession, apply_assignment, clear_override_and_reassign, decide_branch_reconcile,
+    find_session, find_session_exact, program_with_agent_flags,
 };
 use crate::telemetry::{ConfigSnapshot, EnvFingerprint, FrontendInfo, Telemetry};
 use crate::term_caps::ColorMode;
@@ -614,28 +614,22 @@ impl CommanderService {
         Ok(build_session_info_list(&state, include_stopped))
     }
 
+    /// Resolve a session by title, full ID or ID prefix ([`find_session`]).
+    /// A query matching several sessions is a
+    /// [`SessionError::Ambiguous`](crate::error::SessionError::Ambiguous).
     pub async fn find_session(&self, query: &str) -> Result<Option<SessionInfo>> {
         let state = self.store.read().await;
-        Ok(find_session_info(&state, query))
+        let found = find_session(&state, query)?;
+        Ok(found.map(|session| session_info_in(&state, session)))
     }
 
     /// Resolve a session by an *exact* title or full ID, surfacing ambiguity
     /// rather than picking arbitrarily. Used by destructive commands where a
     /// loose prefix match could act on the wrong session.
-    pub async fn find_session_exact(&self, query: &str) -> Result<SessionLookup<SessionInfo>> {
+    pub async fn find_session_exact(&self, query: &str) -> Result<Option<SessionInfo>> {
         let state = self.store.read().await;
-        Ok(match find_session_exact(&state, query) {
-            SessionLookup::Found(session) => {
-                let project_name = state
-                    .projects
-                    .get(&session.project_id)
-                    .map(|p| p.name.as_str())
-                    .unwrap_or("unknown");
-                SessionLookup::Found(session_info_from_session(session, project_name))
-            }
-            SessionLookup::NotFound => SessionLookup::NotFound,
-            SessionLookup::Ambiguous(n) => SessionLookup::Ambiguous(n),
-        })
+        let found = find_session_exact(&state, query)?;
+        Ok(found.map(|session| session_info_in(&state, session)))
     }
 
     pub async fn get_session_detail(
@@ -645,7 +639,7 @@ impl CommanderService {
     ) -> Result<Option<SessionDetail>> {
         let (found, project_name) = {
             let state = self.store.read().await;
-            let Some(session) = find_session(&state, query) else {
+            let Some(session) = find_session(&state, query)? else {
                 return Ok(None);
             };
             let pname = state
@@ -726,7 +720,7 @@ impl CommanderService {
         lines: Option<usize>,
     ) -> Result<Option<String>> {
         let state = self.store.read().await;
-        let Some(session) = find_session(&state, query) else {
+        let Some(session) = find_session(&state, query)? else {
             return Ok(None);
         };
         let tmux_name = session.tmux_session_name.clone();
@@ -742,7 +736,7 @@ impl CommanderService {
     /// session, reusing the same `find_session` matching the CLI/HTTP API use.
     pub async fn resolve_tmux_session(&self, query: &str) -> Result<Option<String>> {
         let state = self.store.read().await;
-        Ok(find_session(&state, query).map(|s| s.tmux_session_name.clone()))
+        Ok(find_session(&state, query)?.map(|s| s.tmux_session_name.clone()))
     }
 
     /// Resolve a session query to its **shell** pane's tmux session name,
@@ -755,7 +749,7 @@ impl CommanderService {
     pub async fn resolve_shell_tmux_session(&self, query: &str) -> Result<Option<String>> {
         let session_id = {
             let state = self.store.read().await;
-            find_session(&state, query).map(|s| s.id)
+            find_session(&state, query)?.map(|s| s.id)
         };
         match session_id {
             Some(id) => Ok(Some(self.manager.ensure_shell_session(&id).await?)),
@@ -778,7 +772,7 @@ impl CommanderService {
     ) -> Result<Option<String>> {
         let session_id = {
             let state = self.store.read().await;
-            find_session(&state, query).map(|s| s.id)
+            find_session(&state, query)?.map(|s| s.id)
         };
         let Some(id) = session_id else {
             return Ok(None);
@@ -3294,14 +3288,14 @@ pub fn snapshot_from_state(state: &AppState) -> Snapshot {
     }
 }
 
-fn find_session_info(state: &AppState, query: &str) -> Option<SessionInfo> {
-    let session = find_session(state, query)?;
+/// A session's [`SessionInfo`], with its project's name looked up in `state`.
+fn session_info_in(state: &AppState, session: &WorktreeSession) -> SessionInfo {
     let project_name = state
         .projects
         .get(&session.project_id)
         .map(|p| p.name.as_str())
         .unwrap_or("unknown");
-    Some(session_info_from_session(session, project_name))
+    session_info_from_session(session, project_name)
 }
 
 async fn capture_pane(
@@ -3681,21 +3675,16 @@ mod tests {
     }
 
     #[test]
-    fn find_session_info_by_title() {
+    fn session_info_in_names_the_project() {
         let project = make_project("repo");
         let s = make_session_for_project("fix-auth", project.id);
         let expected_id = s.id;
         let state = make_state_with_project(&project, vec![s]);
 
-        let info = find_session_info(&state, "fix-auth").unwrap();
+        let session = find_session(&state, "fix-auth").unwrap().unwrap();
+        let info = session_info_in(&state, session);
         assert_eq!(info.session_id, expected_id);
         assert_eq!(info.project_name, "repo");
-    }
-
-    #[test]
-    fn find_session_info_returns_none_for_missing() {
-        let state = AppState::new();
-        assert!(find_session_info(&state, "nope").is_none());
     }
 
     #[test]
