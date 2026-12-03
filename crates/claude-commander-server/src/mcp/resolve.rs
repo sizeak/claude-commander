@@ -28,7 +28,10 @@ pub struct Resolved {
 
 /// Resolve `query` against `sessions`: the one session it names, or the tool
 /// answer for a name that matched none or several.
+/// The query is trimmed once here, so every answer quotes the name as the
+/// matcher saw it rather than with a transcription's padding.
 pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<Resolved, String> {
+    let query = query.trim();
     match resolve_session(sessions, query) {
         Resolution::Found(info) => Ok(Resolved {
             info: info.clone(),
@@ -36,11 +39,7 @@ pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<Resolved, String
         }),
         Resolution::Guessed(info) => Ok(Resolved {
             info: info.clone(),
-            note: Some(format!(
-                "Taking \"{}\" to mean {}.",
-                query.trim(),
-                info.title
-            )),
+            note: Some(format!("Taking \"{query}\" to mean {}.", info.title)),
         }),
         Resolution::NotFound => Err(format!(
             "No session matches \"{query}\". Use list_sessions to see what is running."
@@ -109,6 +108,18 @@ mod tests {
             Some("Taking \"mcp srvr\" to mean MCP server.")
         );
         assert!(resolve(&fixture(), "mcp server").unwrap().note.is_none());
+    }
+
+    /// A spoken name arrives padded; every answer quotes it trimmed.
+    #[test]
+    fn every_answer_quotes_the_name_trimmed() {
+        let missing = resolve(&fixture(), "  zzzz qqqq \n").unwrap_err();
+        assert!(
+            missing.starts_with("No session matches \"zzzz qqqq\""),
+            "{missing}"
+        );
+        let ambiguous = resolve(&fixture(), " login ").unwrap_err();
+        assert!(ambiguous.starts_with("\"login\" matches"), "{ambiguous}");
     }
 
     #[test]
