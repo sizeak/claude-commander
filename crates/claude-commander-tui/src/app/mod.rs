@@ -2329,7 +2329,7 @@ impl App {
             crate::EmbeddedServerStatus::Listening { .. } => None,
         };
         if let Some(toast) = toast {
-            self.ui_state.status_message = Some((toast, Instant::now() + Duration::from_secs(10)));
+            self.set_status_message(toast, 10);
         }
         self.ui_state.embedded_server = Some(status);
     }

@@ -19,7 +19,7 @@ use claude_commander_core::config::{McpConfig, ServerConfig};
 use claude_commander_server::auth::AuthConfig;
 use claude_commander_server::embed::{self, EmbeddedServer, McpTokenOutcome, TokenDecision};
 use claude_commander_tui::EmbeddedServerStatus;
-use tracing::{info, warn};
+use tracing::warn;
 
 /// Whether this run should serve.
 ///
@@ -163,9 +163,7 @@ pub async fn start(
     } = plan;
     match embed::start(service, &cfg, auth, &mcp).await {
         Ok(server) => {
-            let url = server.url();
-            info!("serving the commander API on {url}");
-            let status = listening_status(url, token, server.mcp_error());
+            let status = listening_status(server.url(), token, server.mcp_error());
             (Some(server), status)
         }
         Err(e) => {

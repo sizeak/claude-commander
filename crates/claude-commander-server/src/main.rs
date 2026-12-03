@@ -155,6 +155,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let auth = resolve_auth(&cfg, cli.allow_no_auth);
 
+    // An operator who enabled MCP here wants it, so a misconfigured `[mcp]`
+    // stops the binary before anything binds (the TUI instead serves the API
+    // without it). `embed::start` repeats this check and records, rather than
+    // fails on, what it finds.
+    embed::mcp_preflight(&config.mcp, &auth, &cfg)?;
+
     if cli.tls {
         warn!("--tls requested; TLS support requires the `tls` build feature (not yet wired)");
     }
@@ -174,13 +180,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // sessions case hibernation targets — would never hibernate.
     service.start_hibernation_loop();
 
-    // An operator who enabled MCP here wants it, so an MCP refusal is fatal
-    // (the TUI instead serves the API without it). `embed::start` logs the
-    // `serving MCP on …` line.
-    let server = embed::start(service, &cfg, auth, &mcp)
-        .await?
-        .require_mcp()?;
-    info!("claude-commander-server listening on {}", server.url());
+    // `embed::start` logs the line each listener serves on. Past the
+    // pre-flight, what is left to fail is the MCP bind (a taken port), and
+    // that is fatal here for the same reason; returning drops, so aborts, the
+    // API.
+    let server = embed::start(service, &cfg, auth, &mcp).await?;
+    if let Some(e) = server.mcp_error() {
+        return Err(format!("MCP not started: {e}").into());
+    }
 
     // Serving is meant to last forever, so `join` returning means a listener
     // stopped; exit non-zero so a supervisor sees a failure, not a clean exit.

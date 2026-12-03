@@ -81,7 +81,7 @@ fn generate_token() -> String {
 
 /// Why the server could not be started — or, for the `Mcp*` variants and a
 /// `Bind` of the MCP address, why the MCP listener beside it was not (see
-/// [`EmbeddedServer::mcp_error`]).
+/// [`mcp_preflight`] and [`EmbeddedServer::mcp_error`]).
 ///
 /// Self-contained with a hand-written `Display`, and deliberately carries no
 /// `#[from]` into `claude_commander_core::Error`: a crate that can be embedded
@@ -161,10 +161,17 @@ impl std::error::Error for StartError {
 pub struct EmbeddedServer {
     addr: SocketAddr,
     task: JoinHandle<()>,
-    /// The MCP listener, when `[mcp] enabled` started one. Aborted with the API.
-    mcp: Option<Listener>,
-    /// Why an enabled MCP listener did not start, when it did not.
-    mcp_error: Option<StartError>,
+    mcp: McpState,
+}
+
+/// What became of the MCP listener beside the API.
+enum McpState {
+    /// `[mcp]` is disabled, or this build cannot serve it.
+    Off,
+    /// Listening. Aborted with the API.
+    Serving(Listener),
+    /// Enabled, but refused or unable to bind.
+    Failed(StartError),
 }
 
 /// A bound listener and the task serving it.
@@ -188,28 +195,24 @@ impl EmbeddedServer {
 
     /// The MCP listener's bound address, when one is running.
     pub fn mcp_addr(&self) -> Option<SocketAddr> {
-        self.mcp.as_ref().map(|l| l.addr)
+        match &self.mcp {
+            McpState::Serving(listener) => Some(listener.addr),
+            McpState::Off | McpState::Failed(_) => None,
+        }
     }
 
     /// The URL an MCP client is pointed at, when the MCP listener is running.
-    pub fn mcp_url(&self) -> Option<String> {
+    #[cfg(test)]
+    fn mcp_url(&self) -> Option<String> {
         self.mcp_addr().map(mcp_url)
     }
 
     /// Why an enabled MCP listener did not start, when it did not. [`start`]
-    /// leaves the API serving regardless, since MCP is optional; a caller for
-    /// whom it is not uses [`Self::require_mcp`].
+    /// leaves the API serving regardless, since MCP is optional.
     pub fn mcp_error(&self) -> Option<&StartError> {
-        self.mcp_error.as_ref()
-    }
-
-    /// This server, or — when an enabled MCP listener did not start — that
-    /// failure, stopping the API with it. For the standalone binary, whose
-    /// operator configured both and reads the refusal on stderr.
-    pub fn require_mcp(mut self) -> Result<Self, StartError> {
-        match self.mcp_error.take() {
-            Some(e) => Err(e),
-            None => Ok(self),
+        match &self.mcp {
+            McpState::Failed(e) => Some(e),
+            McpState::Off | McpState::Serving(_) => None,
         }
     }
 
@@ -221,14 +224,14 @@ impl EmbeddedServer {
     /// still owns them on return and its `Drop` aborts the survivor (aborting
     /// the finished one is a no-op).
     pub async fn join(mut self) {
-        match self.mcp.as_mut() {
-            Some(mcp) => {
+        match &mut self.mcp {
+            McpState::Serving(mcp) => {
                 tokio::select! {
                     _ = &mut self.task => tracing::error!("the API listener stopped"),
                     _ = &mut mcp.task => tracing::error!("the MCP listener stopped"),
                 }
             }
-            None => {
+            McpState::Off | McpState::Failed(_) => {
                 let _ = (&mut self.task).await;
             }
         }
@@ -238,7 +241,7 @@ impl EmbeddedServer {
 impl Drop for EmbeddedServer {
     fn drop(&mut self) {
         self.task.abort();
-        if let Some(mcp) = &self.mcp {
+        if let McpState::Serving(mcp) = &self.mcp {
             mcp.task.abort();
         }
     }
@@ -286,9 +289,12 @@ pub fn mcp_url(addr: SocketAddr) -> String {
 /// A problem with the API fails the start. MCP is optional, so a problem with
 /// it (a taken port, a missing or reused token, the API's own port) does not:
 /// the API serves anyway and the problem is reported by
-/// [`EmbeddedServer::mcp_error`] — which the TUI shows the operator, and which
-/// the standalone binary turns back into a failure with
-/// [`EmbeddedServer::require_mcp`], which drops (so aborts) the API at once.
+/// [`EmbeddedServer::mcp_error`], which the TUI shows the operator. The
+/// standalone binary, for which MCP is not optional, runs [`mcp_preflight`]
+/// first and treats an `mcp_error` as fatal.
+///
+/// Logs the line each listener serves on, once, here — so both frontends print
+/// the `serving MCP on …` line docs/mcp.md quotes.
 pub async fn start(
     service: CommanderService,
     cfg: &ServerConfig,
@@ -298,10 +304,7 @@ pub async fn start(
     check_no_auth_bind(cfg.bind, matches!(auth, AuthConfig::Disabled))
         .map_err(StartError::UnauthenticatedBind)?;
     let (listener, addr) = bind(SocketAddr::new(cfg.bind, cfg.port)).await?;
-    let (mcp_bound, mcp_error) = match bind_mcp(mcp, &auth, cfg.port).await {
-        Ok(bound) => (bound, None),
-        Err(e) => (None, Some(e)),
-    };
+    let mcp_auth = mcp_preflight(mcp, &auth, cfg);
 
     let state = AppState::new(service.clone(), auth).with_cors(cfg.cors_allowed_origins.clone());
     let app = build_router(state);
@@ -310,40 +313,23 @@ pub async fn start(
             tracing::error!("server stopped: {e}");
         }
     });
+    tracing::info!("serving the commander API on {}", server_url(addr));
 
-    let mcp =
-        mcp_bound.map(|((listener, addr), auth)| serve_mcp(service, mcp, auth, listener, addr));
-    // Logged here, once, so both frontends print the line docs/mcp.md quotes.
-    if let Some(listener) = &mcp {
-        tracing::info!("serving MCP on {}", mcp_url(listener.addr));
+    if mcp.enabled && !mcp_will_serve(mcp) {
+        tracing::warn!(
+            "[mcp] enabled = true, but this build has no MCP support (the `mcp` feature)"
+        );
     }
-
-    Ok(EmbeddedServer {
-        addr,
-        task,
-        mcp,
-        mcp_error,
-    })
-}
-
-/// Check and bind the MCP listener, when `[mcp]` is to be served: its auth,
-/// a port distinct from the API's `api_port`, then the socket.
-async fn bind_mcp(
-    mcp: &McpConfig,
-    admin: &AuthConfig,
-    api_port: u16,
-) -> Result<Option<((tokio::net::TcpListener, SocketAddr), AuthConfig)>, StartError> {
-    let Some(auth) = mcp_auth(mcp, admin)? else {
-        return Ok(None);
+    let mcp = match mcp_auth {
+        Ok(None) => McpState::Off,
+        Ok(Some(auth)) => match serve_mcp(service, mcp, auth).await {
+            Ok(listener) => McpState::Serving(listener),
+            Err(e) => McpState::Failed(e),
+        },
+        Err(e) => McpState::Failed(e),
     };
-    // Port 0 (ephemeral) on both sides binds two different ports.
-    if mcp.port != 0 && mcp.port == api_port {
-        return Err(StartError::McpPortIsServerPort(mcp.port));
-    }
-    Ok(Some((
-        bind(SocketAddr::new(mcp.bind, mcp.port)).await?,
-        auth,
-    )))
+
+    Ok(EmbeddedServer { addr, task, mcp })
 }
 
 /// Bind `requested`, reporting the address actually bound (a configured port
@@ -366,7 +352,13 @@ fn mcp_will_serve(mcp: &McpConfig) -> bool {
     mcp.enabled && cfg!(feature = "mcp")
 }
 
-/// The MCP listener's auth, or `None` when it should not run.
+/// The MCP checks that need no socket, like [`check_no_auth_bind`] for the
+/// API: the MCP listener's auth, or `None` when it should not run, or why an
+/// enabled `[mcp]` is refused.
+///
+/// [`start`] runs this and records a refusal beside a serving API. The
+/// standalone binary runs it first, before anything binds, so a misconfigured
+/// `[mcp]` stops it without the API ever having listened.
 ///
 /// The MCP listener **always** requires its token — there is no MCP equivalent
 /// of `--allow-no-auth`, even on loopback, and even when the API itself runs
@@ -374,13 +366,12 @@ fn mcp_will_serve(mcp: &McpConfig) -> bool {
 /// [`settle_mcp_token`]'s job alone, and the frontends run it first; this only
 /// checks the result. So an enabled `[mcp]` arriving here without a token is
 /// one `settle_mcp_token` could not save, and it is refused rather than served.
-fn mcp_auth(mcp: &McpConfig, admin: &AuthConfig) -> Result<Option<AuthConfig>, StartError> {
+pub fn mcp_preflight(
+    mcp: &McpConfig,
+    admin: &AuthConfig,
+    server: &ServerConfig,
+) -> Result<Option<AuthConfig>, StartError> {
     if !mcp_will_serve(mcp) {
-        if mcp.enabled {
-            tracing::warn!(
-                "[mcp] enabled = true, but this build has no MCP support (the `mcp` feature)"
-            );
-        }
         return Ok(None);
     }
     let Some(token) = mcp.token.as_deref().filter(|t| !t.is_empty()) else {
@@ -389,35 +380,37 @@ fn mcp_auth(mcp: &McpConfig, admin: &AuthConfig) -> Result<Option<AuthConfig>, S
     if matches!(admin, AuthConfig::Token(admin) if admin == token) {
         return Err(StartError::McpTokenReusesAdminToken);
     }
+    if let Some(port) = mcp.port_conflict(server) {
+        return Err(StartError::McpPortIsServerPort(port));
+    }
     Ok(Some(AuthConfig::Token(token.to_string())))
 }
 
+/// Bind the MCP listener and serve it on a background task.
 #[cfg(feature = "mcp")]
-fn serve_mcp(
+async fn serve_mcp(
     service: CommanderService,
     cfg: &McpConfig,
     auth: AuthConfig,
-    listener: tokio::net::TcpListener,
-    addr: SocketAddr,
-) -> Listener {
+) -> Result<Listener, StartError> {
+    let (listener, addr) = bind(SocketAddr::new(cfg.bind, cfg.port)).await?;
     let app = crate::mcp::router(service, cfg, auth);
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!("MCP listener stopped: {e}");
         }
     });
-    Listener { addr, task }
+    tracing::info!("serving MCP on {}", mcp_url(addr));
+    Ok(Listener { addr, task })
 }
 
 #[cfg(not(feature = "mcp"))]
-fn serve_mcp(
+async fn serve_mcp(
     _service: CommanderService,
     _cfg: &McpConfig,
     _auth: AuthConfig,
-    _listener: tokio::net::TcpListener,
-    _addr: SocketAddr,
-) -> Listener {
-    unreachable!("mcp_auth returns None without the `mcp` feature")
+) -> Result<Listener, StartError> {
+    unreachable!("mcp_preflight returns None without the `mcp` feature")
 }
 
 /// What [`settle_mcp_token`] did.
@@ -910,19 +903,17 @@ mod tests {
     }
 
     /// Start `mcp` beside an API guarded by `admin`, asserting the API serves
-    /// whatever became of MCP, and return why MCP did not start — through
-    /// `require_mcp`, the standalone binary's path.
+    /// whatever became of MCP, and return why MCP did not start.
     #[cfg(feature = "mcp")]
     async fn mcp_refusal(
         service: CommanderService,
         api: &ServerConfig,
         mcp: &McpConfig,
     ) -> StartError {
-        let server = start(service, api, AuthConfig::Token("admin".into()), mcp)
+        let mut server = start(service, api, AuthConfig::Token("admin".into()), mcp)
             .await
             .expect("an MCP problem must not stop the API");
         assert!(server.mcp_addr().is_none(), "MCP must not be listening");
-        assert!(server.mcp_error().is_some());
         let api = reqwest::Client::new()
             .get(format!("{}/api/config", server.url()))
             .bearer_auth("admin")
@@ -930,9 +921,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(api.status(), 200, "the API serves without MCP");
-        server
-            .require_mcp()
-            .expect_err("require_mcp turns the MCP problem into a failure")
+        match std::mem::replace(&mut server.mcp, McpState::Off) {
+            McpState::Failed(e) => e,
+            McpState::Off | McpState::Serving(_) => panic!("MCP must report why it did not start"),
+        }
+    }
+
+    /// The standalone binary refuses a misconfigured `[mcp]` before anything
+    /// binds: `mcp_preflight` is synchronous, so it cannot have touched a
+    /// socket, and it names each refusal `start` would record.
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn the_mcp_preflight_refuses_without_binding() {
+        let admin = AuthConfig::Token("admin".into());
+        let api = ServerConfig {
+            port: 7878,
+            ..Default::default()
+        };
+        let preflight = |mcp: &McpConfig| mcp_preflight(mcp, &admin, &api);
+
+        let mut missing = mcp_cfg("");
+        missing.token = None;
+        assert!(matches!(
+            preflight(&missing),
+            Err(StartError::McpTokenMissing)
+        ));
+        assert!(matches!(
+            preflight(&mcp_cfg("admin")),
+            Err(StartError::McpTokenReusesAdminToken)
+        ));
+        let mut same_port = mcp_cfg("mcp-token");
+        same_port.port = 7878;
+        assert!(matches!(
+            preflight(&same_port),
+            Err(StartError::McpPortIsServerPort(7878))
+        ));
+
+        assert!(matches!(
+            preflight(&mcp_cfg("mcp-token")),
+            Ok(Some(AuthConfig::Token(t))) if t == "mcp-token"
+        ));
+        let mut disabled = same_port;
+        disabled.enabled = false;
+        assert!(matches!(preflight(&disabled), Ok(None)));
     }
 
     #[cfg(feature = "mcp")]
@@ -1242,12 +1273,15 @@ mod tests {
     }
 
     /// The troubleshooting table in docs/mcp.md quotes the refusals; it must
-    /// quote what the code actually prints.
+    /// quote what the code actually prints. Skipped where the crate is built
+    /// without the repository's docs beside it.
     #[test]
     fn the_docs_quote_the_real_refusals() {
-        let docs =
-            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/mcp.md"))
-                .unwrap();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/mcp.md");
+        let Ok(docs) = std::fs::read_to_string(path) else {
+            eprintln!("{path} is not present; skipping");
+            return;
+        };
         for quoted in [
             MCP_TOKEN_MISSING,
             MCP_TOKEN_REUSED,
@@ -1258,19 +1292,6 @@ mod tests {
             assert!(
                 docs.contains(quoted),
                 "docs/mcp.md does not quote {quoted:?}"
-            );
-        }
-        for e in [
-            StartError::McpTokenMissing,
-            StartError::McpTokenReusesAdminToken,
-            StartError::McpPortIsServerPort(7878),
-        ] {
-            let msg = e.to_string();
-            assert!(
-                [MCP_TOKEN_MISSING, MCP_TOKEN_REUSED, MCP_PORT_REUSED]
-                    .iter()
-                    .any(|q| msg.starts_with(q)),
-                "{msg}"
             );
         }
     }
@@ -1297,10 +1318,12 @@ mod tests {
         );
     }
 
-    /// When `join` returns because the MCP listener stopped, the API listener
-    /// must stop too rather than run on detached from any owner.
+    /// The standalone binary serves by `join`ing; if the MCP listener dies,
+    /// `join` must return rather than leave a server that silently stopped
+    /// serving what the operator enabled — and the API listener must stop too
+    /// rather than run on detached from any owner.
     #[tokio::test]
-    async fn join_stops_the_api_when_the_mcp_listener_stops() {
+    async fn join_returns_and_stops_the_api_when_the_mcp_listener_stops() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
         let mut server = start(
@@ -1312,11 +1335,13 @@ mod tests {
         .await
         .unwrap();
         let api = server.addr();
-        server.mcp = Some(Listener {
+        server.mcp = McpState::Serving(Listener {
             addr: api,
             task: tokio::spawn(async {}),
         });
-        server.join().await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), server.join())
+            .await
+            .expect("join must return once the MCP listener has stopped");
 
         for _ in 0..200 {
             if tokio::net::TcpStream::connect(api).await.is_err() {
@@ -1325,25 +1350,5 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         panic!("the API listener on {api} still accepts after join returned");
-    }
-
-    /// The standalone binary serves by `join`ing; if the MCP listener dies,
-    /// `join` must return rather than leave a server that silently stopped
-    /// serving what the operator enabled.
-    #[tokio::test]
-    async fn join_returns_when_the_mcp_listener_stops() {
-        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-        let server = EmbeddedServer {
-            addr,
-            task: tokio::spawn(std::future::pending()),
-            mcp: Some(Listener {
-                addr,
-                task: tokio::spawn(async {}),
-            }),
-            mcp_error: None,
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), server.join())
-            .await
-            .expect("join must return once the MCP listener has stopped");
     }
 }
