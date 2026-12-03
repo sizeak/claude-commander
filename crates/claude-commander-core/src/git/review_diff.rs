@@ -9,7 +9,7 @@
 //! resolution, the untracked-file half), reading blobs, git-LFS pointer
 //! reclassification, and image MIME sniffing.
 
-use crate::git::git_command;
+use crate::git::{git_command, git_command_c_locale};
 use std::path::Path;
 use std::process::Stdio;
 
@@ -118,8 +118,10 @@ pub(crate) async fn diff_against_base(
     args: &[&str],
 ) -> Result<(String, bool)> {
     let target = diff_target(worktree, base).await;
+    // The C locale because `--stat`'s summary line is parsed as English text
+    // (`super::diff_stat_summary`).
     let git_diff = async |rev: &str| {
-        git_command()
+        git_command_c_locale()
             .current_dir(worktree)
             .arg("diff")
             .args(args)

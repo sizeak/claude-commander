@@ -5,7 +5,7 @@
 //! - Background refresh for active sessions
 //! - Incremental updates when possible
 
-use crate::git::git_command;
+use crate::git::{git_command, git_command_c_locale};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Stdio;
@@ -185,7 +185,8 @@ pub async fn compute_diff_for_path(path: &Path) -> Result<DiffInfo> {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .output(),
-        git_command()
+        // The C locale, because `parse_diff_stat` reads English.
+        git_command_c_locale()
             .current_dir(path)
             .args(["diff", "--stat", "HEAD"])
             .stdin(Stdio::null())
