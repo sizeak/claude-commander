@@ -829,6 +829,7 @@ dependencies = [
  "futures",
  "gix",
  "hound",
+ "http",
  "image",
  "nix 0.31.3",
  "pretty_assertions",

@@ -3,7 +3,9 @@
 use super::colour_picker::PickerOutcome;
 use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
-use claude_commander_core::config::{McpConfig, ServerConfig, default_allowed_hosts};
+use claude_commander_core::config::{
+    McpConfig, ServerConfig, default_allowed_hosts, invalid_allowed_host,
+};
 
 impl App {
     /// Refresh the cached input-device list (id + friendly label) backing the
@@ -1688,15 +1690,12 @@ impl App {
                     // loopback default (`McpConfig::effective_allowed_hosts`),
                     // never as "allow every host".
                     //
-                    // No Host header value holds whitespace or parentheses, so
-                    // an entry with one (pasted placeholder text, typically)
-                    // could never match: refuse it rather than store it.
+                    // An entry no Host header can match (placeholder text, a
+                    // URL) is refused rather than stored — core's
+                    // `invalid_allowed_host` owns that rule.
                     "mcp_allowed_hosts" => {
                         let hosts = parse_csv_list(value);
-                        if let Some(bad) = hosts
-                            .iter()
-                            .find(|h| h.contains(|c: char| c.is_whitespace() || "()".contains(c)))
-                        {
+                        if let Some(bad) = hosts.iter().find(|h| invalid_allowed_host(h)) {
                             self.set_status_message(format!("Not a host: {bad}"), 4);
                             return;
                         }

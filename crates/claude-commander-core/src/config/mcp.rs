@@ -38,6 +38,58 @@ pub fn default_allowed_hosts() -> Vec<String> {
         .collect()
 }
 
+/// Whether an Allowed Hosts entry can never match a request's `Host`.
+///
+/// rmcp parses each entry with `http::uri::Authority::try_from` and, when that
+/// fails, falls back to comparing the raw (lower-cased, bracket-trimmed) string
+/// against the request's host (rmcp-3.12.1 `parse_allowed_authority`,
+/// `src/transport/streamable_http_server/tower.rs:1087-1098`). So a URL-shaped
+/// entry — `https://cc.example.com`, `cc.example.com/mcp` — is not refused
+/// there; it is kept as a literal that no `Host` header ever equals, and the
+/// operator's intended host is rejected with no hint why.
+///
+/// Valid here: a bare IP literal (`::1`, which `Authority` cannot parse but
+/// the raw fallback matches), or an authority with no userinfo whose host is an
+/// IP literal or a DNS-shaped name, with an optional numeric port.
+pub fn invalid_allowed_host(entry: &str) -> bool {
+    let entry = entry.trim();
+    if entry.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let Ok(authority) = http::uri::Authority::try_from(entry) else {
+        return true;
+    };
+    if authority.as_str().contains('@') {
+        return true;
+    }
+    let host = authority.host();
+    // `Authority` admits an empty or non-numeric port, which `port_u16` then
+    // reads as no port at all (http-1.4.2 `Authority::port`,
+    // `src/uri/authority.rs:180-185`, drops one that fails to parse) — so rmcp
+    // would match the host on *any* port. Whatever follows the host must be
+    // nothing or `:` and a real port.
+    let port_ok = match &authority.as_str()[host.len()..] {
+        "" => true,
+        rest => rest
+            .strip_prefix(':')
+            .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()),
+    };
+    if !port_ok {
+        return true;
+    }
+    let ip_literal = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<IpAddr>()
+        .is_ok();
+    let dns_name = !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_'));
+    !(ip_literal || dns_name)
+}
+
 /// MCP settings, persisted as the `[mcp]` table of `config.toml`:
 ///
 /// ```toml
@@ -101,6 +153,15 @@ impl McpConfig {
         } else {
             self.allowed_hosts.clone()
         }
+    }
+
+    /// The configured Allowed Hosts entries that can never match a request
+    /// (see [`invalid_allowed_host`]), in order.
+    pub fn invalid_allowed_hosts(&self) -> impl Iterator<Item = &str> {
+        self.allowed_hosts
+            .iter()
+            .map(String::as_str)
+            .filter(|h| invalid_allowed_host(h))
     }
 
     /// Every way this table, enabled, conflicts with the server beside it —
@@ -261,6 +322,53 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(custom.effective_allowed_hosts(), ["cc.example.com"]);
+    }
+
+    /// Allowed Hosts entries are matched against a request's `Host`, which is
+    /// a bare authority: a URL-shaped entry (scheme, path) or placeholder text
+    /// can never match, so it is refused rather than silently ignored.
+    #[test]
+    fn allowed_host_entries_must_be_authorities() {
+        for ok in [
+            "cc.example.com",
+            "localhost",
+            "127.0.0.1",
+            "::1",
+            "[::1]:8080",
+            "a.example:7880",
+            "CC.Example.Com",
+        ] {
+            assert!(!invalid_allowed_host(ok), "{ok} should be accepted");
+        }
+        for bad in [
+            "https://cc.example.com",
+            "cc.example.com/mcp",
+            "(none)",
+            "a b",
+            "",
+            "user@cc.example.com",
+            "cc.example.com:notaport",
+            "cc.example.com:",
+        ] {
+            assert!(invalid_allowed_host(bad), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn invalid_allowed_hosts_names_each_bad_entry() {
+        let cfg = McpConfig {
+            allowed_hosts: vec![
+                "cc.example.com".into(),
+                "https://cc.example.com".into(),
+                "cc.example.com/mcp".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.invalid_allowed_hosts().collect::<Vec<_>>(),
+            ["https://cc.example.com", "cc.example.com/mcp"]
+        );
+        assert_eq!(McpConfig::default().invalid_allowed_hosts().count(), 0);
     }
 
     /// The rule the server's start-up refusal and the settings modal share: an

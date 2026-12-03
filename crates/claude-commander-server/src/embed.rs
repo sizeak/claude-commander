@@ -388,6 +388,12 @@ async fn serve_mcp(
     auth: AuthConfig,
 ) -> Result<Listener, StartError> {
     let (listener, addr) = bind(SocketAddr::new(cfg.bind, cfg.port)).await?;
+    for bad in cfg.invalid_allowed_hosts() {
+        tracing::warn!(
+            "[mcp] allowed_hosts entry {bad:?} is not a host (no scheme or path) \
+             and will never match a request"
+        );
+    }
     let app = crate::mcp::router(service, cfg, auth);
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
