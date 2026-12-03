@@ -22,11 +22,14 @@ pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<SessionInfo, Str
         Resolution::NotFound => Err(format!(
             "No session matches \"{query}\". Use list_sessions to see what is running."
         )),
-        Resolution::Ambiguous(candidates) => {
-            let names: Vec<String> = candidates
+        Resolution::Ambiguous { candidates, total } => {
+            let mut names: Vec<String> = candidates
                 .iter()
                 .map(|s| format!("{} ({})", s.title, s.project_name))
                 .collect();
+            if total > names.len() {
+                names.push(format!("{} more", total - names.len()));
+            }
             Err(format!(
                 "\"{query}\" matches more than one session. Did you mean {}? Ask again with the exact title.",
                 join_words(&names, "or", None)
@@ -61,6 +64,18 @@ mod tests {
         assert!(msg.contains("Did you mean"), "{msg}");
         assert!(msg.contains("Login bug (webapp)"), "{msg}");
         assert!(msg.contains(" or "), "{msg}");
+    }
+
+    /// Past the cap the answer still says how many more matched, so a long
+    /// list is not mistaken for the whole of it.
+    #[test]
+    fn a_capped_ambiguity_says_how_many_more() {
+        let many: Vec<SessionInfo> = (0..9)
+            .map(|i| info(&format!("thing {i}"), "p", SessionStatus::Stopped))
+            .collect();
+        let msg = resolve(&many, "thing").unwrap_err();
+        assert!(msg.contains("thing 3 (p), thing 4 (p) or 4 more?"), "{msg}");
+        assert!(!msg.contains("thing 5"), "{msg}");
     }
 
     #[test]

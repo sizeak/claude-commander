@@ -11,8 +11,10 @@
 //! 3. **Normalised equality** — title or branch equal once case and
 //!    punctuation are ignored ("mcp-server" ≡ "MCP server").
 //! 4. **All words** — every word of the query appears in the title or branch.
-//! 5. **Fuzzy** — [`session_score`](crate::query::session_score), the scorer
-//!    the TUI palette and the Flutter client rank sessions with, best first.
+//! 5. **Fuzzy** — [`fuzzy_score`](crate::query::fuzzy_score), the scorer the
+//!    TUI palette and the Flutter client rank sessions with, over the title and
+//!    branch (not the program, which names the agent rather than the session).
+//!    The best score wins; only matches tied with it are ambiguous.
 //!
 //! Every tier runs over one session list rather than through core's lookups,
 //! because core's answer an id prefix with the first match in `HashMap` order
@@ -25,7 +27,7 @@
 use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
 use claude_commander_protocol::session::ProjectId;
 
-use crate::query::session_score;
+use crate::query::fuzzy_score;
 
 /// How many candidates an ambiguous resolution offers.
 pub const MAX_CANDIDATES: usize = 5;
@@ -34,9 +36,14 @@ pub const MAX_CANDIDATES: usize = 5;
 #[derive(Debug)]
 pub enum Resolution<'a> {
     Found(&'a SessionInfo),
-    /// Several sessions match equally well; best first, at most
-    /// [`MAX_CANDIDATES`].
-    Ambiguous(Vec<&'a SessionInfo>),
+    /// Several sessions match equally well — in the fuzzy tier, several tie
+    /// for the best score.
+    Ambiguous {
+        /// The first [`MAX_CANDIDATES`] of them, in session-list order.
+        candidates: Vec<&'a SessionInfo>,
+        /// How many matched in all, so a caller can say "or N more".
+        total: usize,
+    },
     NotFound,
 }
 
@@ -45,9 +52,12 @@ impl<'a> Resolution<'a> {
         match matches.len() {
             0 => None,
             1 => Some(Self::Found(matches[0])),
-            _ => {
+            total => {
                 matches.truncate(MAX_CANDIDATES);
-                Some(Self::Ambiguous(matches))
+                Some(Self::Ambiguous {
+                    candidates: matches,
+                    total,
+                })
             }
         }
     }
@@ -129,16 +139,32 @@ fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a>
 
     // The fields are normalised like the query, so a spoken "web terminal"
     // scores against a branch's `web-terminal` as it would against a title.
-    let mut scored: Vec<(i64, &SessionInfo)> = sessions
+    //
+    // Title and branch only — deliberately *not* `session_score`, which the
+    // palette uses and which also scores the program. A program names the
+    // agent, not the session, and nearly every session runs the same one, so
+    // scoring it made "claud" or "cld" match every session at once.
+    let scored: Vec<(i64, &SessionInfo)> = sessions
         .iter()
         .filter_map(|s| {
-            let [title, branch] = fields(s);
-            session_score(&title, &branch, &normalise(&s.program), &q).map(|score| (score, s))
+            let best = fields(s)
+                .iter()
+                .filter_map(|field| fuzzy_score(field, &q))
+                .max()?;
+            Some((best, s))
         })
         .collect();
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    Resolution::from_matches(scored.into_iter().map(|(_, s)| s).collect())
-        .unwrap_or(Resolution::NotFound)
+    // Only the matches tied with the best score are candidates: a fuzzy match
+    // that clearly beats the rest is the answer, not one option among many.
+    let Some(best) = scored.iter().map(|(score, _)| *score).max() else {
+        return Resolution::NotFound;
+    };
+    let tied = scored
+        .into_iter()
+        .filter(|(score, _)| *score == best)
+        .map(|(_, s)| s)
+        .collect();
+    Resolution::from_matches(tied).unwrap_or(Resolution::NotFound)
 }
 
 /// The projects whose name contains `query`, case-insensitively, in the order
@@ -200,7 +226,9 @@ mod tests {
     fn titles(r: &Resolution) -> Vec<String> {
         match r {
             Resolution::Found(s) => vec![s.title.clone()],
-            Resolution::Ambiguous(v) => v.iter().map(|s| s.title.clone()).collect(),
+            Resolution::Ambiguous { candidates, .. } => {
+                candidates.iter().map(|s| s.title.clone()).collect()
+            }
             Resolution::NotFound => vec![],
         }
     }
@@ -242,7 +270,7 @@ mod tests {
     fn a_word_shared_by_several_sessions_is_ambiguous() {
         let sessions = fixture();
         let r = resolve_session(&sessions, "login");
-        assert!(matches!(r, Resolution::Ambiguous(_)), "{r:?}");
+        assert!(matches!(r, Resolution::Ambiguous { .. }), "{r:?}");
         let mut t = titles(&r);
         t.sort();
         assert_eq!(t, ["Login bug", "Login page styling"]);
@@ -256,15 +284,45 @@ mod tests {
         assert_eq!(titles(&r), ["Fix web terminal resize"], "{r:?}");
     }
 
-    /// The fuzzy tier scores the program too, as the palette does, so a
-    /// session can be named by the agent it runs.
+    /// The program is not part of a session's name: every session usually
+    /// runs the same agent, so scoring it would make "claud" or "cld" match
+    /// every session at once.
     #[test]
-    fn fuzzy_matching_includes_the_program() {
+    fn the_program_does_not_name_a_session() {
         let sessions = [
             info_with("Alpha", "alpha", "claude", SessionId::new()),
-            info_with("Beta", "beta", "opencode", SessionId::new()),
+            info_with("Beta", "beta", "claude", SessionId::new()),
         ];
-        assert_eq!(titles(&resolve_session(&sessions, "opencd")), ["Beta"]);
+        for query in ["claud", "cld"] {
+            let r = resolve_session(&sessions, query);
+            assert!(matches!(r, Resolution::NotFound), "{query}: {r:?}");
+        }
+    }
+
+    /// A fuzzy match that scores better than every other wins outright, rather
+    /// than being offered alongside weaker ones.
+    #[test]
+    fn a_unique_best_fuzzy_score_wins() {
+        let (a, b) = ("MCP server", "Startup recovery verifier");
+        let sessions = [info(a), info(b)];
+        let score = |t: &str| fuzzy_score(&normalise(t), "srvr").unwrap();
+        // The precondition the test rests on: both match, and not equally.
+        assert_ne!(score(a), score(b));
+        let best = if score(a) > score(b) { a } else { b };
+        let r = resolve_session(&sessions, "srvr");
+        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert_eq!(titles(&r), [best]);
+    }
+
+    /// Fuzzy matches tied with the best score are ambiguous.
+    #[test]
+    fn tied_fuzzy_scores_are_ambiguous() {
+        let sessions = [info("alpha one"), info("alpha two"), info("Zebra")];
+        let r = resolve_session(&sessions, "alpa");
+        assert!(matches!(r, Resolution::Ambiguous { .. }), "{r:?}");
+        let mut t = titles(&r);
+        t.sort();
+        assert_eq!(t, ["alpha one", "alpha two"]);
     }
 
     #[test]
@@ -288,7 +346,10 @@ mod tests {
     fn ambiguity_is_capped() {
         let many: Vec<SessionInfo> = (0..9).map(|i| info(&format!("thing {i}"))).collect();
         match resolve_session(&many, "thing") {
-            Resolution::Ambiguous(v) => assert_eq!(v.len(), MAX_CANDIDATES),
+            Resolution::Ambiguous { candidates, total } => {
+                assert_eq!(candidates.len(), MAX_CANDIDATES);
+                assert_eq!(total, 9, "the count of every match survives the cap");
+            }
             other => panic!("{other:?}"),
         }
     }
@@ -356,7 +417,7 @@ mod tests {
     fn unicode_case_equal_titles_are_ambiguous() {
         let sessions = [info("Über fix"), info("über fix")];
         let r = resolve_session(&sessions, "ÜBER FIX");
-        assert!(matches!(r, Resolution::Ambiguous(_)), "{r:?}");
+        assert!(matches!(r, Resolution::Ambiguous { .. }), "{r:?}");
         assert_eq!(titles(&r).len(), 2);
     }
 
