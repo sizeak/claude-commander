@@ -209,7 +209,7 @@ pub async fn compute_diff_for_path(path: &Path) -> Result<DiffInfo> {
         // Stats/preview only: a missing untracked file understates the counts,
         // which is not worth failing this call over (nothing is pruned here).
         complete: _,
-    } = untracked_patch_and_count(path).await;
+    } = untracked_patch_and_count(path, None).await;
     if !untracked_diff.is_empty() {
         // Ensure a blank-line separator between the tracked and untracked diffs.
         if !diff.is_empty() && !diff.ends_with("\n\n") {
@@ -266,17 +266,11 @@ impl UntrackedPatch {
     }
 }
 
-/// Build the untracked-file half of a worktree's diff.
-///
-/// Each untracked file is diffed against `/dev/null` via `git diff --no-index`
-/// (which exits 1 when files differ — expected), capped at
-/// [`UNTRACKED_DIFF_CONCURRENCY`] concurrent subprocesses to avoid EMFILE on
-/// noisy worktrees. A git failure yields an empty patch flagged
-/// [`UntrackedPatch::complete`]`= false` rather than an error, so a stats/preview
-/// caller still gets the tracked half. Shared by [`compute_diff_for_path`] and
-/// the review-diff composition in [`super::review_diff`].
-pub(crate) async fn untracked_patch_and_count(path: &Path) -> UntrackedPatch {
-    let ls = match git_command()
+/// The worktree's untracked (and not ignored) files, or `None` when git cannot
+/// enumerate them. Shared by the untracked patch and the diffstat summary, so
+/// the two count the same files.
+async fn list_untracked(path: &Path) -> Option<Vec<String>> {
+    let out = git_command()
         .current_dir(path)
         .args(["ls-files", "--others", "--exclude-standard"])
         .stdin(Stdio::null())
@@ -284,23 +278,56 @@ pub(crate) async fn untracked_patch_and_count(path: &Path) -> UntrackedPatch {
         .stderr(Stdio::piped())
         .output()
         .await
-    {
-        Ok(out) if out.status.success() => out,
-        // Can't even enumerate: report incompleteness, since untracked files
-        // may well exist and would look "absent" to a pruning caller.
-        _ => return UntrackedPatch::default(),
-    };
+        .ok()
+        .filter(|out| out.status.success())?;
+    Some(
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect(),
+    )
+}
 
-    let stdout = String::from_utf8_lossy(&ls.stdout);
-    let files: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
+/// Build the untracked-file half of a worktree's diff.
+///
+/// Each untracked file is diffed against `/dev/null` via `git diff --no-index`
+/// (which exits 1 when files differ — expected), at most
+/// [`UNTRACKED_DIFF_CONCURRENCY`] subprocesses at a time to avoid EMFILE on
+/// noisy worktrees. A git failure yields an empty patch flagged
+/// [`UntrackedPatch::complete`]`= false` rather than an error, so a stats/preview
+/// caller still gets the tracked half. Shared by [`compute_diff_for_path`] and
+/// the review-diff composition in [`super::review_diff`].
+///
+/// With a `budget`, no further file is diffed once the patch has reached that
+/// many bytes — for a caller that will cap the result anyway — and the patch is
+/// then marked incomplete. `count` always counts every untracked file.
+pub(crate) async fn untracked_patch_and_count(
+    path: &Path,
+    budget: Option<usize>,
+) -> UntrackedPatch {
+    // Can't even enumerate: report incompleteness, since untracked files may
+    // well exist and would look "absent" to a pruning caller.
+    let Some(files) = list_untracked(path).await else {
+        return UntrackedPatch::default();
+    };
     let count = files.len();
     if count == 0 {
         return UntrackedPatch::none();
     }
+    if budget == Some(0) {
+        return UntrackedPatch {
+            count,
+            ..Default::default()
+        };
+    }
 
-    let mut diff_futures = Vec::with_capacity(count);
-    for file in &files {
-        diff_futures.push(
+    // Spawned from inside the stream, so `buffered` decides when: tokio's
+    // `Command::output` spawns the child as soon as it is called, not when the
+    // future is first polled (tokio-1.52.3 `src/process/mod.rs:1065-1072`), so
+    // building every future up front would start every subprocess at once.
+    let mut outputs = futures::stream::iter(files)
+        .map(|file| {
             git_command()
                 .current_dir(path)
                 .args([
@@ -310,19 +337,14 @@ pub(crate) async fn untracked_patch_and_count(path: &Path) -> UntrackedPatch {
                     "--dst-prefix=b/",
                     "--",
                     "/dev/null",
-                    file,
+                    &file,
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .output(),
-        );
-    }
-
-    let outputs: Vec<_> = futures::stream::iter(diff_futures)
-        .buffered(UNTRACKED_DIFF_CONCURRENCY)
-        .collect()
-        .await;
+                .output()
+        })
+        .buffered(UNTRACKED_DIFF_CONCURRENCY);
 
     let mut patch = String::new();
     // A file missing from an otherwise successful composition is exactly the
@@ -334,9 +356,12 @@ pub(crate) async fn untracked_patch_and_count(path: &Path) -> UntrackedPatch {
     //   the expected success here, and 0 when they don't; anything else is a
     //   real failure (e.g. exit 128 `cannot hash` for a file whose mode denies
     //   read), and it writes nothing to stdout, so it would slip through
-    //   unnoticed as an empty patch.
+    //   unnoticed as an empty patch;
+    // - the budget ran out before it was diffed.
     let mut complete = true;
-    for output in outputs {
+    let mut diffed = 0;
+    while let Some(output) = outputs.next().await {
+        diffed += 1;
         let Ok(output) = output else {
             complete = false;
             continue;
@@ -346,13 +371,18 @@ pub(crate) async fn untracked_patch_and_count(path: &Path) -> UntrackedPatch {
             continue;
         }
         let file_diff = String::from_utf8_lossy(&output.stdout);
-        if file_diff.is_empty() {
-            continue;
+        if !file_diff.is_empty() {
+            if !patch.is_empty() && !patch.ends_with('\n') {
+                patch.push('\n');
+            }
+            patch.push_str(&file_diff);
         }
-        if !patch.is_empty() && !patch.ends_with('\n') {
-            patch.push('\n');
+        if budget.is_some_and(|budget| patch.len() >= budget) {
+            break;
         }
-        patch.push_str(&file_diff);
+    }
+    if diffed < count {
+        complete = false;
     }
 
     UntrackedPatch {
@@ -427,42 +457,22 @@ fn format_diff_stat_summary(files: usize, added: usize, removed: usize) -> Strin
 }
 
 /// Compute a one-line diff-stat summary for the worktree at `path` relative to
-/// `base` (a commit-ish such as a session's fork-point commit, or `HEAD`).
+/// the review base `base` (a commit-ish such as a session's fork-point commit,
+/// a branch, or `HEAD`).
 ///
-/// Untracked files are counted toward the file total so the figure matches the
-/// diff view rendered in the TUI (see [`compute_diff_for_path`]). Returns `None` when
-/// there are no changes, or when git cannot be run.
+/// The base is resolved exactly as the review diff resolves it — through the
+/// merge-base, degrading to `HEAD` when it cannot be (see
+/// [`super::review_diff::diff_against_base`]) — and untracked files are counted
+/// toward the file total, so the figure describes the diff the review view
+/// renders. Returns `None` when there are no changes, or when git cannot be run.
 pub async fn diff_stat_summary(path: &Path, base: &str) -> Option<String> {
-    let (stat_output, untracked_output) = tokio::join!(
-        git_command()
-            .current_dir(path)
-            .args(["diff", "--stat", base])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output(),
-        git_command()
-            .current_dir(path)
-            .args(["ls-files", "--others", "--exclude-standard"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output(),
+    let (stat, untracked) = tokio::join!(
+        super::review_diff::diff_against_base(path, base, &["--stat"]),
+        list_untracked(path),
     );
-
-    let stat_output = stat_output.ok().filter(|o| o.status.success())?;
-    let (mut files, added, removed) =
-        parse_diff_stat(&String::from_utf8_lossy(&stat_output.stdout));
-
-    // Count untracked files into the total, mirroring `compute_diff`.
-    if let Ok(out) = untracked_output
-        && out.status.success()
-    {
-        files += String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .filter(|l| !l.is_empty())
-            .count();
-    }
+    let (stat, _degraded) = stat.ok()?;
+    let (mut files, added, removed) = parse_diff_stat(&stat);
+    files += untracked.map_or(0, |u| u.len());
 
     if files == 0 {
         return None;

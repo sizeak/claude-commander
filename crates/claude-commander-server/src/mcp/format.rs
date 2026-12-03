@@ -339,9 +339,16 @@ pub fn output_lines(requested: Option<u32>) -> usize {
 }
 
 /// Cap a full diff at [`MAX_DIFF_LINES`] lines / [`MAX_DIFF_BYTES`] bytes,
-/// noting the truncation so the model knows the diff is partial.
-pub fn cap_diff(diff: &str) -> String {
-    let total = diff.lines().count();
+/// noting the truncation so the model knows the diff is partial. `whole` is
+/// false when `diff` itself was composed only in part (untracked files left
+/// out), so its line count is a lower bound.
+pub fn cap_diff(diff: &str, whole: bool) -> String {
+    let lines = diff.lines().count();
+    let total = if whole {
+        lines.to_string()
+    } else {
+        format!("at least {lines}")
+    };
     let mut out = String::new();
     let mut shown = 0;
     for line in diff.lines() {
@@ -362,7 +369,7 @@ pub fn cap_diff(diff: &str) -> String {
         out.push('\n');
         shown += 1;
     }
-    if shown < total {
+    if shown < lines {
         out.push_str(&format!(
             "[diff truncated: showing the first {shown} of {total} lines]\n"
         ));
@@ -615,20 +622,25 @@ pub(crate) mod tests {
     #[test]
     fn cap_diff_truncates_long_diffs_and_says_so() {
         let short = "a\nb\n";
-        assert_eq!(cap_diff(short), short);
+        assert_eq!(cap_diff(short, true), short);
         let long: String = (0..1000).map(|i| format!("+line {i}\n")).collect();
-        let capped = cap_diff(&long);
+        let capped = cap_diff(&long, true);
         assert_eq!(capped.lines().count(), MAX_DIFF_LINES + 1);
         assert!(
             capped.ends_with("[diff truncated: showing the first 400 of 1000 lines]\n"),
             "{}",
             capped.lines().last().unwrap()
         );
+        // A composition that stopped early only knows a lower bound.
+        assert!(
+            cap_diff(&long, false)
+                .ends_with("[diff truncated: showing the first 400 of at least 1000 lines]\n")
+        );
         // The byte cap bites before the line cap on wide lines.
         let wide: String = (0..300)
             .map(|_| format!("+{}\n", "x".repeat(500)))
             .collect();
-        assert!(cap_diff(&wide).len() <= MAX_DIFF_BYTES + 100);
+        assert!(cap_diff(&wide, true).len() <= MAX_DIFF_BYTES + 100);
     }
 
     /// A first line wider than the whole byte cap (a minified file, a lockfile)
@@ -636,7 +648,7 @@ pub(crate) mod tests {
     #[test]
     fn cap_diff_shows_part_of_an_oversized_first_line() {
         let huge = format!("+{}\n+next\n", "é".repeat(MAX_DIFF_BYTES));
-        let capped = cap_diff(&huge);
+        let capped = cap_diff(&huge, true);
         let first = capped.lines().next().unwrap();
         assert!(first.starts_with("+éé"), "{first:.40}");
         assert!(capped.len() <= MAX_DIFF_BYTES + 100, "{}", capped.len());

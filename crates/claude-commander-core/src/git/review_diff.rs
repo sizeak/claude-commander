@@ -68,40 +68,29 @@ impl ComposedDiff {
 /// reviewed marks) against it, so a swallowed git failure would silently delete
 /// the user's review feedback.
 pub async fn compose_review_diff(worktree: &Path, base: &str) -> Result<ComposedDiff> {
-    let target = diff_target(worktree, base).await;
+    compose(worktree, base, None).await
+}
 
+/// [`compose_review_diff`] for a caller that will cut the result to `budget`
+/// bytes anyway: once the composition reaches that size, no further untracked
+/// file is diffed (the tracked half is always whole). The result is then marked
+/// incomplete, so it must never be used to prune per-file review state.
+pub async fn compose_review_diff_within(
+    worktree: &Path,
+    base: &str,
+    budget: usize,
+) -> Result<ComposedDiff> {
+    compose(worktree, base, Some(budget)).await
+}
+
+async fn compose(worktree: &Path, base: &str, budget: Option<usize>) -> Result<ComposedDiff> {
     // Force standard `a/`/`b/` prefixes so the parser is independent of the
     // user's `diff.mnemonicPrefix` config (which would emit `i/`/`w/`/`c/`).
-    let git_diff = async |rev: &str| {
-        git_command()
-            .current_dir(worktree)
-            .args(["diff", "--src-prefix=a/", "--dst-prefix=b/", rev])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await
-            .map_err(|e| GitError::DiffFailed(e.to_string()))
-    };
+    let (mut diff, degraded_to_head) =
+        diff_against_base(worktree, base, &["--src-prefix=a/", "--dst-prefix=b/"]).await?;
 
-    let diff_out = git_diff(&target).await?;
-    let (mut diff, degraded_to_head) = if diff_out.status.success() {
-        (String::from_utf8_lossy(&diff_out.stdout).to_string(), false)
-    } else {
-        // `base`/`target` unresolvable — degrade to working-tree-vs-HEAD.
-        let head = git_diff("HEAD").await?;
-        if !head.status.success() {
-            // Not a resolvable-base problem: git itself can't diff this
-            // worktree. Fail loudly rather than reporting "no changes".
-            return Err(GitError::DiffFailed(
-                String::from_utf8_lossy(&head.stderr).trim().to_string(),
-            )
-            .into());
-        }
-        (String::from_utf8_lossy(&head.stdout).to_string(), true)
-    };
-
-    let untracked = untracked_patch_and_count(worktree).await;
+    let untracked =
+        untracked_patch_and_count(worktree, budget.map(|b| b.saturating_sub(diff.len()))).await;
     if !untracked.patch.is_empty() {
         if !diff.is_empty() && !diff.ends_with('\n') {
             diff.push('\n');
@@ -114,6 +103,49 @@ pub async fn compose_review_diff(worktree: &Path, base: &str) -> Result<Composed
         degraded_to_head,
         untracked_complete: untracked.complete,
     })
+}
+
+/// `git diff <args> <target>`, where `target` is [`diff_target`] of `base`,
+/// degrading to `HEAD` when that fails (`base` unresolvable): its stdout, and
+/// whether it degraded. Errors when the `HEAD` fallback fails too, since git
+/// itself cannot diff this worktree.
+///
+/// The one place a review diff's base is resolved, so the composition and the
+/// diffstat summary ([`super::diff_stat_summary`]) cannot pick different ones.
+pub(crate) async fn diff_against_base(
+    worktree: &Path,
+    base: &str,
+    args: &[&str],
+) -> Result<(String, bool)> {
+    let target = diff_target(worktree, base).await;
+    let git_diff = async |rev: &str| {
+        git_command()
+            .current_dir(worktree)
+            .arg("diff")
+            .args(args)
+            .arg(rev)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(|e| GitError::DiffFailed(e.to_string()))
+    };
+
+    let out = git_diff(&target).await?;
+    if out.status.success() {
+        return Ok((String::from_utf8_lossy(&out.stdout).to_string(), false));
+    }
+    // `base`/`target` unresolvable — degrade to working-tree-vs-HEAD.
+    let head = git_diff("HEAD").await?;
+    if !head.status.success() {
+        // Not a resolvable-base problem: git itself can't diff this
+        // worktree. Fail loudly rather than reporting "no changes".
+        return Err(
+            GitError::DiffFailed(String::from_utf8_lossy(&head.stderr).trim().to_string()).into(),
+        );
+    }
+    Ok((String::from_utf8_lossy(&head.stdout).to_string(), true))
 }
 
 /// Resolve the diff base for a PR target branch, preferring the
@@ -1312,6 +1344,44 @@ index 0000000..2222222
         assert!(composed.degraded_to_head);
     }
 
+    /// A budgeted composition stops diffing untracked files once it is full —
+    /// so a capped reader does not spawn a git process per file it will throw
+    /// away — and says it is incomplete, so it can never drive pruning.
+    #[tokio::test]
+    async fn a_budgeted_composition_stops_diffing_untracked_files_once_full() {
+        let tmp = init_repo().await;
+        let p = tmp.path();
+        fs::write(p.join("file.txt"), "v1\n").unwrap();
+        git(p, &["add", "."]).await;
+        git(p, &["commit", "-q", "-m", "A"]).await;
+        fs::write(p.join("file.txt"), "v2\n").unwrap();
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            fs::write(p.join(name), "new\n").unwrap();
+        }
+
+        let whole = compose_review_diff(p, "HEAD").await.unwrap();
+        assert_eq!(whole.raw.matches("new file mode").count(), 3);
+        assert!(whole.untracked_complete);
+
+        // The tracked half alone fills the budget: no untracked file is diffed.
+        let tracked_only = compose_review_diff_within(p, "HEAD", 1).await.unwrap();
+        assert!(tracked_only.raw.contains("+v2"), "{}", tracked_only.raw);
+        assert!(!tracked_only.raw.contains("new file mode"));
+        assert!(!tracked_only.untracked_complete);
+
+        // Room for the tracked half and a little more: one untracked file, then stop.
+        let budget = tracked_only.raw.len() + 1;
+        let partial = compose_review_diff_within(p, "HEAD", budget).await.unwrap();
+        assert_eq!(partial.raw.matches("new file mode").count(), 1);
+        assert!(!partial.untracked_complete);
+
+        // A budget the whole composition fits in changes nothing.
+        let roomy = compose_review_diff_within(p, "HEAD", 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(roomy, whole);
+    }
+
     #[tokio::test]
     async fn resolvable_base_is_not_marked_degraded() {
         let tmp = init_repo().await;
@@ -1362,9 +1432,10 @@ index 0000000..2222222
         // ...but an untracked half that couldn't even be enumerated cannot: the
         // files it would have contributed are missing from `raw` yet present on
         // disk, which is indistinguishable from "reverted" to a pruning caller.
-        let patch = crate::git::diff::untracked_patch_and_count(Path::new(
-            "/definitely/not/a/worktree/anywhere",
-        ))
+        let patch = crate::git::diff::untracked_patch_and_count(
+            Path::new("/definitely/not/a/worktree/anywhere"),
+            None,
+        )
         .await;
         assert!(!patch.complete);
 
@@ -1378,7 +1449,7 @@ index 0000000..2222222
         perms.set_mode(0o000);
         fs::set_permissions(&unreadable, perms).unwrap();
 
-        let patch = crate::git::diff::untracked_patch_and_count(p).await;
+        let patch = crate::git::diff::untracked_patch_and_count(p, None).await;
         let complete = patch.complete;
         let patch_text = patch.patch.clone();
         // Restore before asserting so a failure can't leave the TempDir
@@ -1559,24 +1630,15 @@ index 0000000..2222222
         git(p, &["commit", "-q", "-m", "C"]).await;
         git(p, &["checkout", "-q", "feature"]).await;
 
-        // Through the merge-base the stat counts only feature's own change.
-        let target = diff_target(p, "main").await;
-        let stat = crate::git::diff_stat_summary(p, &target)
+        // Given the branch, the stat goes through the merge-base itself and
+        // counts only feature's own change — not main's diverging commit as
+        // well, which diffing the raw branch tip would add as a deletion.
+        let stat = crate::git::diff_stat_summary(p, "main")
             .await
             .expect("non-empty stat");
         assert!(
             stat.contains("1 file changed"),
             "merge-base stat should count only feature's change: {stat}"
-        );
-
-        // Diffing the raw (diverged) branch tip also counts main's commit as a
-        // deletion — the inflated count the merge-base routing avoids.
-        let raw = crate::git::diff_stat_summary(p, "main")
-            .await
-            .expect("non-empty stat");
-        assert!(
-            raw.contains("2 files changed"),
-            "raw-base stat should be inflated by main's divergence: {raw}"
         );
     }
 

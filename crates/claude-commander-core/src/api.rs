@@ -29,10 +29,10 @@ use crate::config::{AppState, Config, ConfigStore, ProgramEntry, StateStore};
 use crate::error::{GitError, Result, SessionError};
 use crate::git::{
     CloneJobs, CloneOutcome, ComposedDiff, FileDiff, GitBackend, PrCheckResult,
-    clone_source_rejected, compose_review_diff, compute_branch_diff, diff_stat_summary,
-    effective_pr_state, enrich_binary_sizes, is_gh_available, list_repos, list_worktrees_at,
-    parse_unified_diff, prefer_remote_branch, read_base_blob, read_worktree_file, ref_exists_cli,
-    run_clone,
+    clone_source_rejected, compose_review_diff, compose_review_diff_within, compute_branch_diff,
+    diff_stat_summary, effective_pr_state, enrich_binary_sizes, is_gh_available, list_repos,
+    list_worktrees_at, parse_unified_diff, prefer_remote_branch, read_base_blob,
+    read_worktree_file, ref_exists_cli, run_clone,
 };
 use crate::reviewed::ReviewedStore;
 use crate::session::workspace;
@@ -679,28 +679,35 @@ impl CommanderService {
     /// base — the same figure [`Self::get_session_detail`] reports, without its
     /// agent-state capture. `None` when the session has no worktree on disk.
     pub async fn diff_stat(&self, session_id: &SessionId) -> Result<Option<String>> {
-        let session = {
-            let state = self.store.read().await;
-            state
-                .get_session(session_id)
-                .cloned()
-                .ok_or(SessionError::NotFound(*session_id))?
-        };
-        Ok(session_diff_stat(&session).await)
+        let (worktree, base) = self.review_target(session_id).await?;
+        Ok(diff_stat_at(&worktree, base).await)
     }
 
     /// A session's full unified diff against the same review base
     /// [`Self::diff_stat`] summarises, untracked files included — the review
-    /// view's composition ([`compose_review_diff`]), so the summary and the
-    /// diff cannot disagree about what changed. `None` when the session has no
-    /// worktree on disk; an empty string when nothing changed.
-    pub async fn review_diff(&self, session_id: &SessionId) -> Result<Option<String>> {
-        let (worktree_path, review_base) = self.review_target(session_id).await?;
-        if !worktree_path.exists() {
+    /// view's composition, with the base resolved by the same code
+    /// ([`review_ref_at`], then one shared `HEAD` fallback), so the summary and
+    /// the diff cannot disagree about what changed. `None` when the session has
+    /// no worktree on disk; an empty `raw` when nothing changed.
+    ///
+    /// With a `budget`, untracked files stop being diffed once the composition
+    /// reaches that many bytes ([`compose_review_diff_within`]), for a caller
+    /// that will cut it there anyway; `untracked_complete` then says whether
+    /// any were left out.
+    pub async fn review_diff(
+        &self,
+        session_id: &SessionId,
+        budget: Option<usize>,
+    ) -> Result<Option<ComposedDiff>> {
+        let (worktree, base) = self.review_target(session_id).await?;
+        let Some(base) = review_ref_at(&worktree, base).await else {
             return Ok(None);
-        }
-        let base = review_base.git_ref(&worktree_path).await;
-        Ok(Some(compose_review_diff(&worktree_path, &base).await?.raw))
+        };
+        let composed = match budget {
+            Some(budget) => compose_review_diff_within(&worktree, &base, budget).await?,
+            None => compose_review_diff(&worktree, &base).await?,
+        };
+        Ok(Some(composed))
     }
 
     pub async fn get_pane_content(
@@ -3312,14 +3319,25 @@ async fn capture_pane(
 /// base accrued since the fork). Keeps the CLI diffstat consistent with the
 /// review diff.
 async fn session_diff_stat(session: &WorktreeSession) -> Option<String> {
-    if !session.worktree_path.exists() {
+    diff_stat_at(&session.worktree_path, ReviewBase::of(session)).await
+}
+
+/// The git ref a session's diff is taken against, or `None` when its worktree
+/// is not on disk. Shared by every per-session diff reader
+/// ([`CommanderService::diff_stat`], [`CommanderService::review_diff`]) so
+/// none of them resolves the base differently.
+async fn review_ref_at(worktree: &Path, base: ReviewBase) -> Option<String> {
+    if !worktree.exists() {
         return None;
     }
-    let base = ReviewBase::of(session)
-        .git_ref(&session.worktree_path)
-        .await;
-    let target = crate::git::diff_target(&session.worktree_path, &base).await;
-    diff_stat_summary(&session.worktree_path, &target).await
+    Some(base.git_ref(worktree).await)
+}
+
+/// The diffstat summary of `worktree` against `base`, resolved by
+/// [`review_ref_at`].
+async fn diff_stat_at(worktree: &Path, base: ReviewBase) -> Option<String> {
+    let base = review_ref_at(worktree, base).await?;
+    diff_stat_summary(worktree, &base).await
 }
 
 /// Maximum lines allowed for a pane-capture line count (the CLI `log` command's
@@ -4102,6 +4120,31 @@ mod tests {
             .unwrap();
         assert_eq!(detail.diff_stat, stat);
         assert!(svc.diff_stat(&SessionId::new()).await.is_err());
+    }
+
+    /// A review base that resolves to nothing (a deleted branch, no frozen
+    /// fallback) degrades to `HEAD` for the summary exactly as for the full
+    /// diff: the summary must not say "no changes" beside a diff showing one.
+    #[tokio::test]
+    async fn diff_stat_and_review_diff_agree_on_an_unresolvable_base() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (sid, _repo) = seed_review_repo(&svc, &dir).await;
+        svc.store()
+            .mutate(move |state| {
+                let session = state.sessions.get_mut(&sid).unwrap();
+                session.base_branch = Some("no-such-branch".into());
+                session.base_commit = None;
+            })
+            .await
+            .unwrap();
+
+        let diff = svc.review_diff(&sid, None).await.unwrap().unwrap().raw;
+        assert!(diff.contains("+++ b/changed.txt"), "{diff}");
+        assert_eq!(
+            svc.diff_stat(&sid).await.unwrap().as_deref(),
+            Some("1 file changed, 1 insertion(+), 1 deletion(-)")
+        );
     }
 
     /// A snapshot carries the composition it was parsed from, so a remote
