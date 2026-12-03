@@ -658,18 +658,7 @@ impl CommanderService {
             AgentState::Unknown
         };
 
-        let diff_stat = if found.worktree_path.exists() {
-            // Resolve the base exactly as the review view does — prefer the PR
-            // target branch, then the captured fork point, then HEAD — and pass
-            // it through the merge-base so the stat counts only this branch's
-            // changes (not changes the base accrued since the fork). Keeps the
-            // CLI diffstat consistent with the review diff.
-            let base = ReviewBase::of(&found).git_ref(&found.worktree_path).await;
-            let target = crate::git::diff_target(&found.worktree_path, &base).await;
-            diff_stat_summary(&found.worktree_path, &target).await
-        } else {
-            None
-        };
+        let diff_stat = session_diff_stat(&found).await;
 
         let pane_content = if found.status.is_active() && lines.is_some() {
             let n = lines.map(clamp_log_lines);
@@ -684,6 +673,20 @@ impl CommanderService {
             diff_stat,
             pane_content,
         }))
+    }
+
+    /// A session's diffstat summary ("3 files changed, …") against its review
+    /// base — the same figure [`Self::get_session_detail`] reports, without its
+    /// agent-state capture. `None` when the session has no worktree on disk.
+    pub async fn diff_stat(&self, session_id: &SessionId) -> Result<Option<String>> {
+        let session = {
+            let state = self.store.read().await;
+            state
+                .get_session(session_id)
+                .cloned()
+                .ok_or(SessionError::NotFound(*session_id))?
+        };
+        Ok(session_diff_stat(&session).await)
     }
 
     pub async fn get_pane_content(
@@ -1836,6 +1839,17 @@ impl CommanderService {
     pub async fn list_projects(&self) -> Vec<ProjectInfo> {
         let state = self.store.read().await;
         build_project_info_list(&state)
+    }
+
+    /// Projects and sessions (stopped included) read under one lock, so the
+    /// two agree — a caller filtering sessions by project never sees a session
+    /// whose project the other read had not.
+    pub async fn projects_and_sessions(&self) -> (Vec<ProjectInfo>, Vec<SessionInfo>) {
+        let state = self.store.read().await;
+        (
+            build_project_info_list(&state),
+            build_session_info_list(&state, true),
+        )
     }
 
     /// Remove a project and all its sessions (kills their tmux sessions first).
@@ -3276,6 +3290,24 @@ async fn capture_pane(
     Ok(Some(executor.execute(&args).await?))
 }
 
+/// A session's diffstat summary, or `None` when its worktree is not on disk.
+///
+/// Resolves the base exactly as the review view does — prefer the PR target
+/// branch, then the captured fork point, then HEAD — and passes it through the
+/// merge-base so the stat counts only this branch's changes (not changes the
+/// base accrued since the fork). Keeps the CLI diffstat consistent with the
+/// review diff.
+async fn session_diff_stat(session: &WorktreeSession) -> Option<String> {
+    if !session.worktree_path.exists() {
+        return None;
+    }
+    let base = ReviewBase::of(session)
+        .git_ref(&session.worktree_path)
+        .await;
+    let target = crate::git::diff_target(&session.worktree_path, &base).await;
+    diff_stat_summary(&session.worktree_path, &target).await
+}
+
 /// Maximum lines allowed for a pane-capture line count (the CLI `log` command's
 /// `--lines` flag, and the HTTP API's equivalent query parameter).
 pub(crate) const LOG_MAX_LINES: usize = 10_000;
@@ -4032,6 +4064,29 @@ mod tests {
             ApplyOutcome::Deferred { count, .. } => assert_eq!(count, 1),
             other => panic!("expected Deferred, got {other:?}"),
         }
+    }
+
+    /// `diff_stat` is the figure `get_session_detail` reports, reached by id
+    /// and without the detail's agent-state capture; an unknown id is an error.
+    #[tokio::test]
+    async fn diff_stat_matches_the_session_detail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (sid, repo) = seed_review_repo(&svc, &dir).await;
+        // An untracked file too: the seed's tracked change alone is a file
+        // named `changed.txt`, whose stat line `parse_diff_stat` mistakes for
+        // the summary line (it keys on the word "changed").
+        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+
+        let stat = svc.diff_stat(&sid).await.unwrap();
+        assert!(stat.is_some(), "a changed worktree has a diffstat");
+        let detail = svc
+            .get_session_detail(&sid.as_uuid().to_string(), None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.diff_stat, stat);
+        assert!(svc.diff_stat(&SessionId::new()).await.is_err());
     }
 
     /// A snapshot carries the composition it was parsed from, so a remote

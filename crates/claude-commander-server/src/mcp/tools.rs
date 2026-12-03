@@ -5,10 +5,13 @@
 //! name, an ambiguous one, a stopped session) are ordinary tool *results* with
 //! helpful text, not protocol errors, so the model can relay or retry them.
 
+use std::future::Future;
+use std::sync::Arc;
+
 use claude_commander_core::agent::strip_ansi;
 use claude_commander_core::api::CommanderService;
 use claude_commander_protocol::api::SessionInfo;
-use claude_commander_protocol::session::AgentState;
+use claude_commander_viewmodel::resolve::match_projects;
 use rmcp::{
     ErrorData, ServerHandler,
     handler::server::{router::tool::ToolRouter, wrapper::Parameters},
@@ -19,7 +22,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::format;
-use super::resolve::{Resolution, resolve, unresolved_message};
+use super::resolve::resolve;
 
 /// What the server tells a connecting model about itself.
 const INSTRUCTIONS: &str = "\
@@ -63,34 +66,38 @@ pub struct DiffArgs {
     pub full: bool,
 }
 
-/// The MCP server handler. Cheap to clone: the service is `Arc`-backed.
+/// The MCP server handler. Cheap to clone — the service is `Arc`-backed and
+/// the router is shared — which matters because the stateless transport clones
+/// one per request.
 #[derive(Clone)]
 pub struct CommanderMcp {
     service: CommanderService,
-    tool_router: ToolRouter<Self>,
+    tool_router: Arc<ToolRouter<Self>>,
 }
 
 impl CommanderMcp {
     pub fn new(service: CommanderService) -> Self {
         Self {
             service,
-            tool_router: Self::tool_router(),
+            tool_router: Arc::new(Self::tool_router()),
         }
     }
 
     /// Resolve a name, or the tool answer explaining why it did not resolve.
-    async fn session(&self, name: &str) -> Result<SessionInfo, CallToolResult> {
-        let resolution = resolve(&self.service, name)
-            .await
-            .map_err(|e| failure(&format!("Could not look up sessions: {e}")))?;
-        match resolution {
-            Resolution::Found(info) => Ok(*info),
-            other => Err(text(
-                unresolved_message(name, &other).unwrap_or_default(),
-                None,
-            )),
-        }
+    async fn session(&self, name: &str) -> Answer<SessionInfo> {
+        let sessions = tool_err(self.service.list_sessions(true).await, "look up sessions")?;
+        resolve(&sessions, name).map_err(|message| text(message, None))
     }
+}
+
+/// A step of a tool handler: its value, or the answer to give instead.
+type Answer<T = CallToolResult> = Result<T, CallToolResult>;
+
+/// Run a handler body written with `?` over [`Answer`]s: an early answer and a
+/// final one are both the tool's result. Never a protocol error, so the model
+/// relays or retries what it is told.
+async fn answer(body: impl Future<Output = Answer>) -> Result<CallToolResult, ErrorData> {
+    Ok(body.await.unwrap_or_else(|early| early))
 }
 
 /// A successful answer: `body` for the listener, `structured` for the model.
@@ -100,9 +107,12 @@ fn text(body: impl Into<String>, structured: Option<Value>) -> CallToolResult {
     result
 }
 
-/// A tool-level failure the model should relay rather than retry blindly.
-fn failure(message: &str) -> CallToolResult {
-    CallToolResult::error(vec![ContentBlock::text(message.to_string())])
+/// A service failure as a tool-level error the model should relay rather than
+/// retry blindly: "Could not {what}: {error}".
+fn tool_err<T>(result: claude_commander_core::Result<T>, what: &str) -> Answer<T> {
+    result.map_err(|e| {
+        CallToolResult::error(vec![ContentBlock::text(format!("Could not {what}: {e}"))])
+    })
 }
 
 /// The answer when a `project` filter matches no project: the projects there
@@ -113,19 +123,8 @@ fn no_project_matches(query: &str, projects: &[String]) -> String {
     }
     format!(
         "No project matches \"{query}\". Projects: {}.",
-        format::join_capped(projects, usize::MAX)
+        format::join_words(projects, "and", None)
     )
-}
-
-/// Unwrap a step's `Result<T, CallToolResult>` inside a handler, returning the
-/// answer early on the error side.
-macro_rules! answer_or_return {
-    ($e:expr) => {
-        match $e {
-            Ok(v) => v,
-            Err(answer) => return Ok(answer),
-        }
-    };
 }
 
 #[tool_router]
@@ -134,15 +133,13 @@ impl CommanderMcp {
         description = "Summary of every session: how many need input, are working, are idle or are stopped, which ones need the user, and open pull requests. Use this first for any general status question."
     )]
     async fn overview(&self) -> Result<CallToolResult, ErrorData> {
-        let sessions = answer_or_return!(
-            self.service
-                .list_sessions(true)
-                .await
-                .map_err(|e| failure(&format!("Could not list sessions: {e}")))
-        );
-        let states = self.service.agent_states(false).await.states;
-        let (body, json) = format::overview(&sessions, &states);
-        Ok(text(body, Some(json)))
+        answer(async {
+            let sessions = tool_err(self.service.list_sessions(true).await, "list sessions")?;
+            let states = self.service.agent_states(false).await.states;
+            let (body, json) = format::overview(&sessions, &states);
+            Ok(text(body, Some(json)))
+        })
+        .await
     }
 
     #[tool(
@@ -152,41 +149,17 @@ impl CommanderMcp {
         &self,
         Parameters(ListSessionsArgs { project }): Parameters<ListSessionsArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let mut sessions = answer_or_return!(
-            self.service
-                .list_sessions(true)
-                .await
-                .map_err(|e| failure(&format!("Could not list sessions: {e}")))
-        );
-        if let Some(project) = project.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
-            // Match against the projects themselves, not the sessions, so a
-            // project with no sessions is told apart from no project at all.
-            let needle = project.to_lowercase();
-            let (matched, unmatched): (Vec<String>, Vec<String>) = self
-                .service
-                .list_projects()
-                .await
-                .into_iter()
-                .map(|p| p.name)
-                .partition(|name| name.to_lowercase().contains(&needle));
-            if matched.is_empty() {
-                return Ok(text(no_project_matches(project, &unmatched), None));
-            }
-            sessions.retain(|s| matched.contains(&s.project_name));
-            if sessions.is_empty() {
-                let verb = if matched.len() == 1 { "has" } else { "have" };
-                return Ok(text(
-                    format!(
-                        "{} {verb} no sessions.",
-                        format::join_capped(&matched, usize::MAX)
-                    ),
-                    None,
-                ));
-            }
-        }
-        let states = self.service.agent_states(false).await.states;
-        let (body, json) = format::session_list(&sessions, &states);
-        Ok(text(body, Some(json)))
+        answer(async {
+            let project = project.as_deref().map(str::trim).filter(|p| !p.is_empty());
+            let sessions = match project {
+                None => tool_err(self.service.list_sessions(true).await, "list sessions")?,
+                Some(project) => self.sessions_in_project(project).await?,
+            };
+            let states = self.service.agent_states(false).await.states;
+            let (body, json) = format::session_list(&sessions, &states);
+            Ok(text(body, Some(json)))
+        })
+        .await
     }
 
     #[tool(
@@ -196,20 +169,20 @@ impl CommanderMcp {
         &self,
         Parameters(SessionArgs { name }): Parameters<SessionArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let info = answer_or_return!(self.session(&name).await);
-        let id = info.session_id.as_uuid().to_string();
-        let detail = answer_or_return!(
-            self.service
-                .get_session_detail(&id, None)
-                .await
-                .map_err(|e| failure(&format!("Could not read {}: {e}", info.title)))
-        );
-        let (agent, stat) = match &detail {
-            Some(d) => (d.agent_state, d.diff_stat.as_deref()),
-            None => (AgentState::Unknown, None),
-        };
-        let (body, json) = format::session_detail(&info, agent, stat);
-        Ok(text(body, Some(json)))
+        answer(async {
+            let info = self.session(&name).await?;
+            // The agent state is the cached one `overview` and `list_sessions`
+            // report, so the three tools agree about the same session.
+            let (states, stat) = tokio::join!(
+                self.service.agent_states(false),
+                self.service.diff_stat(&info.session_id),
+            );
+            let stat = tool_err(stat, &format!("read {}", info.title))?;
+            let agent = states.states.get(&info.session_id).copied();
+            let (body, json) = format::session_detail(&info, agent, stat.as_deref());
+            Ok(text(body, Some(json)))
+        })
+        .await
     }
 
     #[tool(
@@ -219,33 +192,41 @@ impl CommanderMcp {
         &self,
         Parameters(OutputArgs { name, lines }): Parameters<OutputArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let info = answer_or_return!(self.session(&name).await);
-        if !info.status.is_active() {
-            return Ok(text(
-                format!("{} is stopped, so it has no live output.", info.title),
-                None,
-            ));
-        }
-        let n = format::output_lines(lines);
-        let id = info.session_id.as_uuid().to_string();
-        // Capture a little more than asked: trailing blank rows are dropped
-        // before the tail is taken.
-        let pane = answer_or_return!(
-            self.service
-                .get_pane_content(&id, Some(format::MAX_OUTPUT_LINES))
-                .await
-                .map_err(|e| failure(&format!("Could not read {}'s output: {e}", info.title)))
-        );
-        let tail = pane
-            .map(|p| format::pane_tail(&strip_ansi(&p), n))
-            .unwrap_or_default();
-        if tail.is_empty() {
-            return Ok(text(format!("{} has no output yet.", info.title), None));
-        }
-        Ok(text(
-            format!("Last lines of {}:\n{tail}", info.title),
-            Some(serde_json::json!({ "id": info.session_id, "title": info.title, "output": tail })),
-        ))
+        answer(async {
+            let info = self.session(&name).await?;
+            if !info.status.is_active() {
+                return Ok(text(
+                    format!("{} is stopped, so it has no live output.", info.title),
+                    None,
+                ));
+            }
+            let n = format::output_lines(lines);
+            // `capture-pane -S -n` with no `-E` captures n history lines *plus
+            // the whole visible pane*: tmux(1) 3.7c, capture-pane, "zero is the
+            // first line of the visible pane and negative numbers are lines in
+            // the history", and an omitted -E ends at the last visible line
+            // (checked: `-S -2` on a 20-row pane holding 3 lines returns all
+            // 20 rows). The blank rows below the prompt are therefore extra,
+            // never part of the n, so n is enough for `pane_tail` to drop them
+            // and still return n lines.
+            let pane = tool_err(
+                self.service
+                    .get_pane_content(&info.session_id.as_uuid().to_string(), Some(n))
+                    .await,
+                &format!("read {}'s output", info.title),
+            )?;
+            let tail = pane
+                .map(|p| format::pane_tail(&strip_ansi(&p), n))
+                .unwrap_or_default();
+            if tail.is_empty() {
+                return Ok(text(format!("{} has no output yet.", info.title), None));
+            }
+            Ok(text(
+                format!("Last lines of {}:\n{tail}", info.title),
+                Some(serde_json::json!({ "id": info.session_id, "title": info.title, "output": tail })),
+            ))
+        })
+        .await
     }
 
     #[tool(
@@ -255,36 +236,26 @@ impl CommanderMcp {
         &self,
         Parameters(DiffArgs { name, full }): Parameters<DiffArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let info = answer_or_return!(self.session(&name).await);
-        if full {
-            let diff = answer_or_return!(
-                self.service
-                    .branch_diff(&info.session_id)
-                    .await
-                    .map_err(|e| failure(&format!("Could not diff {}: {e}", info.title)))
-            );
-            if diff.trim().is_empty() {
-                return Ok(text(format!("{} has no changes.", info.title), None));
+        answer(async {
+            let info = self.session(&name).await?;
+            let what = format!("diff {}", info.title);
+            if full {
+                let diff = tool_err(self.service.branch_diff(&info.session_id).await, &what)?;
+                if diff.trim().is_empty() {
+                    return Ok(text(format!("{} has no changes.", info.title), None));
+                }
+                return Ok(text(format::cap_diff(&diff), None));
             }
-            return Ok(text(format::cap_diff(&diff), None));
-        }
-        let id = info.session_id.as_uuid().to_string();
-        let detail = answer_or_return!(
-            self.service
-                .get_session_detail(&id, None)
-                .await
-                .map_err(|e| failure(&format!("Could not diff {}: {e}", info.title)))
-        );
-        let stat = detail
-            .and_then(|d| d.diff_stat)
-            .filter(|s| !s.trim().is_empty());
-        Ok(match stat {
-            Some(stat) => text(
-                format!("{}: {}.", info.title, stat.trim()),
-                Some(serde_json::json!({ "id": info.session_id, "diff_stat": stat })),
-            ),
-            None => text(format!("{} has no changes.", info.title), None),
+            let stat = tool_err(self.service.diff_stat(&info.session_id).await, &what)?;
+            Ok(match stat.filter(|s| !s.trim().is_empty()) {
+                Some(stat) => text(
+                    format!("{}: {}.", info.title, stat.trim()),
+                    Some(serde_json::json!({ "id": info.session_id, "diff_stat": stat })),
+                ),
+                None => text(format!("{} has no changes.", info.title), None),
+            })
         })
+        .await
     }
 
     #[tool(description = "List projects (git repositories) and how many sessions each has.")]
@@ -292,6 +263,38 @@ impl CommanderMcp {
         let projects = self.service.list_projects().await;
         let (body, json) = format::project_list(&projects);
         Ok(text(body, Some(json)))
+    }
+}
+
+impl CommanderMcp {
+    /// The sessions of every project whose name contains `query`, or the answer
+    /// explaining that none matched — told apart from a project that matched
+    /// but has no sessions, which is why the projects are matched rather than
+    /// the sessions' project names.
+    async fn sessions_in_project(&self, query: &str) -> Answer<Vec<SessionInfo>> {
+        let (projects, mut sessions) = self.service.projects_and_sessions().await;
+        let matched = match_projects(&projects, query);
+        if matched.is_empty() {
+            let names: Vec<String> = projects.into_iter().map(|p| p.name).collect();
+            return Err(text(no_project_matches(query, &names), None));
+        }
+        sessions.retain(|s| matched.contains(&s.project_id));
+        if sessions.is_empty() {
+            let names: Vec<String> = projects
+                .into_iter()
+                .filter(|p| matched.contains(&p.id))
+                .map(|p| p.name)
+                .collect();
+            let verb = if names.len() == 1 { "has" } else { "have" };
+            return Err(text(
+                format!(
+                    "{} {verb} no sessions.",
+                    format::join_words(&names, "and", None)
+                ),
+                None,
+            ));
+        }
+        Ok(sessions)
     }
 }
 
@@ -387,6 +390,16 @@ mod tests {
 
         let fuzzy = get("mcp").await;
         assert!(fuzzy.starts_with("MCP server"), "{fuzzy}");
+
+        // An unresolved name is an ordinary answer for the model to relay, not
+        // a tool error.
+        let unresolved = mcp
+            .get_session(Parameters(SessionArgs {
+                name: "login".into(),
+            }))
+            .await
+            .unwrap();
+        assert_ne!(unresolved.is_error, Some(true));
 
         let ambiguous = get("login").await;
         assert!(ambiguous.contains("Did you mean"), "{ambiguous}");
@@ -486,6 +499,50 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(none, "No project matches \"webapp\". Projects: commander.");
+    }
+
+    /// The filter selects sessions by the matched projects' ids: "webapp"
+    /// lists only that project's sessions, "web" both projects'.
+    #[tokio::test]
+    async fn list_sessions_filters_by_the_matched_projects() {
+        let dir = TempDir::new().unwrap();
+        let mut core = CoreState::default();
+        for (name, title) in [("web", "Alpha"), ("webapp", "Beta")] {
+            let mut project = Project::new(name, dir.path().join(name), "main");
+            let mut s = WorktreeSession::new(
+                project.id,
+                title,
+                title.to_lowercase(),
+                dir.path().join("wt").join(title),
+                "claude",
+            );
+            s.status = SessionStatus::Stopped;
+            project.add_worktree(s.id);
+            core.sessions.insert(s.id, s);
+            core.projects.insert(project.id, project);
+        }
+        let state = crate::handlers::test_support::test_state_with(&dir, core);
+        let mcp = CommanderMcp::new(state.service);
+        let list = |project: &str| {
+            let mcp = mcp.clone();
+            let project = Some(project.to_string());
+            async move {
+                body(
+                    &mcp.list_sessions(Parameters(ListSessionsArgs { project }))
+                        .await
+                        .unwrap(),
+                )
+            }
+        };
+
+        let webapp = list("webapp").await;
+        assert!(webapp.starts_with("1 session:"), "{webapp}");
+        assert!(
+            webapp.contains("Beta") && !webapp.contains("Alpha"),
+            "{webapp}"
+        );
+        let web = list("web").await;
+        assert!(web.starts_with("2 sessions:"), "{web}");
     }
 
     /// A project that exists but has no sessions is not "no project matches".

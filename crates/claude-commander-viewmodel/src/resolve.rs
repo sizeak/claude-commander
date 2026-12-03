@@ -1,0 +1,395 @@
+//! Turning a loosely spoken session or project name into the thing it names.
+//!
+//! A client — especially a voice one — names sessions loosely: "the login fix",
+//! "mcp server", a branch name read aloud. Resolution therefore runs in tiers,
+//! strictest first, and stops at the first tier that matches anything:
+//!
+//! 1. **Exact** title (case-insensitive, Unicode-aware) or full id — the rule
+//!    core's `session::lookup::find_session_exact` applies.
+//! 2. **Id prefix** — any prefix of the full id, only for a query that looks
+//!    like an id (see [`looks_like_id`]), so a word never prefix-matches one.
+//! 3. **Normalised equality** — title or branch equal once case and
+//!    punctuation are ignored ("mcp-server" ≡ "MCP server").
+//! 4. **All words** — every word of the query appears in the title or branch.
+//! 5. **Fuzzy** — [`session_score`](crate::query::session_score), the scorer
+//!    the TUI palette and the Flutter client rank sessions with, best first.
+//!
+//! Every tier runs over one session list rather than through core's lookups,
+//! because core's answer an id prefix with the first match in `HashMap` order
+//! and report an ambiguous title only as a count; a tier here has to know
+//! *every* match to say "did you mean".
+//!
+//! A tier that matches more than one session is *ambiguous*, and the caller is
+//! expected to offer the candidates rather than guess.
+
+use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
+use claude_commander_protocol::session::ProjectId;
+
+use crate::query::session_score;
+
+/// How many candidates an ambiguous resolution offers.
+pub const MAX_CANDIDATES: usize = 5;
+
+/// The outcome of resolving a session name.
+#[derive(Debug)]
+pub enum Resolution<'a> {
+    Found(&'a SessionInfo),
+    /// Several sessions match equally well; best first, at most
+    /// [`MAX_CANDIDATES`].
+    Ambiguous(Vec<&'a SessionInfo>),
+    NotFound,
+}
+
+impl<'a> Resolution<'a> {
+    fn from_matches(mut matches: Vec<&'a SessionInfo>) -> Option<Self> {
+        match matches.len() {
+            0 => None,
+            1 => Some(Self::Found(matches[0])),
+            _ => {
+                matches.truncate(MAX_CANDIDATES);
+                Some(Self::Ambiguous(matches))
+            }
+        }
+    }
+}
+
+/// Lowercase, with every run of non-alphanumerics collapsed to one space.
+fn normalise(s: &str) -> String {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether `query` should be tried as an id prefix: 4+ hex digits (dashes
+/// allowed), and either a decimal digit among them or the 8+ characters of a
+/// copied display id. The digit rule keeps hex-letter words ("cafe", "added",
+/// "decade") on the name tiers.
+fn looks_like_id(query: &str) -> bool {
+    query.len() >= 4
+        && query.chars().all(|c| c.is_ascii_hexdigit() || c == '-')
+        && (query.len() >= 8 || query.chars().any(|c| c.is_ascii_digit()))
+}
+
+/// Resolve `query` against `sessions`, all tiers.
+pub fn resolve_session<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Resolution::NotFound;
+    }
+    resolve_exact(sessions, query).unwrap_or_else(|| resolve_loose(sessions, query))
+}
+
+/// Tiers 1–2: exact title or full id, then id prefix.
+fn resolve_exact<'a>(sessions: &'a [SessionInfo], query: &str) -> Option<Resolution<'a>> {
+    let lower = query.to_lowercase();
+    let id_of = |s: &SessionInfo| s.session_id.as_uuid().to_string();
+    let exact = sessions
+        .iter()
+        .filter(|s| s.title.to_lowercase() == lower || id_of(s) == lower)
+        .collect();
+    if let Some(r) = Resolution::from_matches(exact) {
+        return Some(r);
+    }
+    if !looks_like_id(query) {
+        return None;
+    }
+    let by_prefix = sessions
+        .iter()
+        .filter(|s| id_of(s).starts_with(&lower))
+        .collect();
+    Resolution::from_matches(by_prefix)
+}
+
+/// Tiers 3–5.
+fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a> {
+    let q = normalise(query);
+    if q.is_empty() {
+        return Resolution::NotFound;
+    }
+    let fields = |s: &SessionInfo| [normalise(&s.title), normalise(&s.branch)];
+
+    let equal = sessions.iter().filter(|s| fields(s).contains(&q)).collect();
+    if let Some(r) = Resolution::from_matches(equal) {
+        return r;
+    }
+
+    let words: Vec<&str> = q.split(' ').collect();
+    let all_words = sessions
+        .iter()
+        .filter(|s| {
+            let hay = fields(s).join(" ");
+            words.iter().all(|w| hay.contains(w))
+        })
+        .collect();
+    if let Some(r) = Resolution::from_matches(all_words) {
+        return r;
+    }
+
+    // The fields are normalised like the query, so a spoken "web terminal"
+    // scores against a branch's `web-terminal` as it would against a title.
+    let mut scored: Vec<(i64, &SessionInfo)> = sessions
+        .iter()
+        .filter_map(|s| {
+            let [title, branch] = fields(s);
+            session_score(&title, &branch, &normalise(&s.program), &q).map(|score| (score, s))
+        })
+        .collect();
+    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
+    Resolution::from_matches(scored.into_iter().map(|(_, s)| s).collect())
+        .unwrap_or(Resolution::NotFound)
+}
+
+/// The projects whose name contains `query`, case-insensitively, in the order
+/// given. A blank query matches none.
+pub fn match_projects(projects: &[ProjectInfo], query: &str) -> Vec<ProjectId> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    projects
+        .iter()
+        .filter(|p| p.name.to_lowercase().contains(&needle))
+        .map(|p| p.id)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use claude_commander_protocol::session::{SessionId, SessionStatus};
+
+    /// A wire `SessionInfo` built from JSON, so the fixture tracks the shape.
+    fn info_with(title: &str, branch: &str, program: &str, id: SessionId) -> SessionInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id.to_string(),
+            "session_id": id,
+            "title": title,
+            "branch": branch,
+            "status": SessionStatus::Running,
+            "program": program,
+            "project_id": ProjectId::new(),
+            "project_name": "p",
+            "pr_number": null,
+            "pr_url": null,
+            "pr_state": "open",
+            "pr_draft": false,
+            "pr_labels": [],
+            "review_decision": null,
+            "pr_reviewers": [],
+            "created_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    fn info(title: &str) -> SessionInfo {
+        info_with(
+            title,
+            &title.to_lowercase().replace(' ', "-"),
+            "claude",
+            SessionId::new(),
+        )
+    }
+
+    fn with_id(title: &str, id: &str) -> SessionInfo {
+        let id: SessionId = serde_json::from_value(serde_json::json!(id)).unwrap();
+        info_with(title, &title.to_lowercase(), "claude", id)
+    }
+
+    fn titles(r: &Resolution) -> Vec<String> {
+        match r {
+            Resolution::Found(s) => vec![s.title.clone()],
+            Resolution::Ambiguous(v) => v.iter().map(|s| s.title.clone()).collect(),
+            Resolution::NotFound => vec![],
+        }
+    }
+
+    fn fixture() -> Vec<SessionInfo> {
+        let mut a = info("MCP server");
+        a.branch = "mcp".into();
+        let mut b = info("Fix web terminal resize");
+        b.branch = "fix-web-terminal-manual-window-resize".into();
+        let mut c = info("Login bug");
+        c.branch = "login-bug".into();
+        let mut d = info("Login page styling");
+        d.branch = "login-styling".into();
+        vec![a, b, c, d]
+    }
+
+    #[test]
+    fn punctuation_and_case_are_ignored_for_equality() {
+        let sessions = fixture();
+        let r = resolve_session(&sessions, "mcp-server");
+        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert_eq!(titles(&r), ["MCP server"]);
+        // A branch name read aloud.
+        assert_eq!(
+            titles(&resolve_session(&sessions, "login bug")),
+            ["Login bug"]
+        );
+    }
+
+    #[test]
+    fn every_word_must_appear() {
+        let sessions = fixture();
+        let r = resolve_session(&sessions, "web terminal");
+        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert_eq!(titles(&r), ["Fix web terminal resize"]);
+    }
+
+    #[test]
+    fn a_word_shared_by_several_sessions_is_ambiguous() {
+        let sessions = fixture();
+        let r = resolve_session(&sessions, "login");
+        assert!(matches!(r, Resolution::Ambiguous(_)), "{r:?}");
+        let mut t = titles(&r);
+        t.sort();
+        assert_eq!(t, ["Login bug", "Login page styling"]);
+    }
+
+    #[test]
+    fn fuzzy_matching_catches_a_loose_name() {
+        // Not a word match ("termnl" is a subsequence of "terminal").
+        let sessions = fixture();
+        let r = resolve_session(&sessions, "termnl resize");
+        assert_eq!(titles(&r), ["Fix web terminal resize"], "{r:?}");
+    }
+
+    /// The fuzzy tier scores the program too, as the palette does, so a
+    /// session can be named by the agent it runs.
+    #[test]
+    fn fuzzy_matching_includes_the_program() {
+        let sessions = [
+            info_with("Alpha", "alpha", "claude", SessionId::new()),
+            info_with("Beta", "beta", "opencode", SessionId::new()),
+        ];
+        assert_eq!(titles(&resolve_session(&sessions, "opencd")), ["Beta"]);
+    }
+
+    #[test]
+    fn nothing_matching_is_not_found() {
+        let sessions = fixture();
+        assert!(matches!(
+            resolve_session(&sessions, "zzzz qqqq"),
+            Resolution::NotFound
+        ));
+        assert!(matches!(
+            resolve_session(&sessions, "  --  "),
+            Resolution::NotFound
+        ));
+        assert!(matches!(
+            resolve_session(&sessions, "   "),
+            Resolution::NotFound
+        ));
+    }
+
+    #[test]
+    fn ambiguity_is_capped() {
+        let many: Vec<SessionInfo> = (0..9).map(|i| info(&format!("thing {i}"))).collect();
+        match resolve_session(&many, "thing") {
+            Resolution::Ambiguous(v) => assert_eq!(v.len(), MAX_CANDIDATES),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_hex_queries_look_like_ids() {
+        assert!(looks_like_id("3fa9c1"));
+        assert!(looks_like_id("3fa9c1d2-aaaa"));
+        assert!(looks_like_id("abcdef12"));
+        assert!(!looks_like_id("abc"));
+        assert!(!looks_like_id("fix login"));
+    }
+
+    /// Two sessions whose ids share the queried prefix are ambiguous; the
+    /// answer must not be whichever one a HashMap happened to yield first.
+    #[test]
+    fn a_shared_id_prefix_is_ambiguous() {
+        let sessions = [
+            with_id("One", "3fa91111-0000-4000-8000-000000000000"),
+            with_id("Two", "3fa92222-0000-4000-8000-000000000000"),
+            with_id("Three", "77770000-0000-4000-8000-000000000000"),
+        ];
+        let r = resolve_session(&sessions, "3fa9");
+        let mut t = titles(&r);
+        t.sort();
+        assert_eq!(t, ["One", "Two"], "{r:?}");
+        assert_eq!(titles(&resolve_session(&sessions, "3fa92")), ["Two"]);
+        assert_eq!(titles(&resolve_session(&sessions, "3FA92")), ["Two"]);
+    }
+
+    /// A prefix longer than the 8-char display id still matches the full id.
+    #[test]
+    fn a_long_id_prefix_matches() {
+        let sessions = [
+            with_id("One", "3fa91111-0000-4000-8000-000000000000"),
+            with_id("Two", "3fa91111-1111-4000-8000-000000000000"),
+        ];
+        assert_eq!(titles(&resolve_session(&sessions, "3fa91111-1")), ["Two"]);
+        assert_eq!(
+            titles(&resolve_session(
+                &sessions,
+                "3fa91111-0000-4000-8000-000000000000"
+            )),
+            ["One"]
+        );
+    }
+
+    /// An English word made of hex letters ("cafe", "added", "decade") is a
+    /// name, not an id prefix, even when some id happens to start with it.
+    #[test]
+    fn a_hex_word_is_a_name_not_an_id() {
+        let sessions = [
+            with_id("Unrelated", "cafe0000-0000-4000-8000-000000000000"),
+            with_id("Cafe menu", "11110000-0000-4000-8000-000000000000"),
+        ];
+        assert_eq!(titles(&resolve_session(&sessions, "cafe")), ["Cafe menu"]);
+        assert!(!looks_like_id("cafe"));
+        assert!(!looks_like_id("decade"));
+        assert!(!looks_like_id("added"));
+    }
+
+    /// Titles equal under Unicode case folding are ambiguous, as core's exact
+    /// lookup says — not quietly narrowed to the ASCII-case-equal one.
+    #[test]
+    fn unicode_case_equal_titles_are_ambiguous() {
+        let sessions = [info("Über fix"), info("über fix")];
+        let r = resolve_session(&sessions, "ÜBER FIX");
+        assert!(matches!(r, Resolution::Ambiguous(_)), "{r:?}");
+        assert_eq!(titles(&r).len(), 2);
+    }
+
+    #[test]
+    fn an_exact_title_beats_looser_tiers() {
+        let sessions = [info("Login"), info("Login page")];
+        assert_eq!(titles(&resolve_session(&sessions, "login")), ["Login"]);
+    }
+
+    fn project(name: &str) -> ProjectInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": ProjectId::new(),
+            "name": name,
+            "repo_path": format!("/r/{name}"),
+            "main_branch": "main",
+            "session_ids": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn projects_match_by_case_insensitive_substring() {
+        let projects = [project("web"), project("webapp"), project("cli")];
+        assert_eq!(
+            match_projects(&projects, " WEBAPP "),
+            [projects[1].id],
+            "only the project whose name contains the query"
+        );
+        assert_eq!(
+            match_projects(&projects, "web"),
+            [projects[0].id, projects[1].id]
+        );
+        assert!(match_projects(&projects, "nothing").is_empty());
+        assert!(match_projects(&projects, "  ").is_empty());
+    }
+}

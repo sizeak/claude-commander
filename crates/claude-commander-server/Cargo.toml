@@ -61,8 +61,8 @@ rmcp = { version = "=3.12.1", optional = true, default-features = false, feature
     "macros",
     "transport-streamable-http-server",
 ] }
-# Fuzzy session-name matching for the MCP tools — the same scorer the TUI
-# palette and the Flutter client use.
+# Session-name resolution and activity classification for the MCP tools — pure
+# client logic shared with the TUI palette and the Flutter client.
 claude-commander-viewmodel = { path = "../claude-commander-viewmodel", optional = true }
 
 # Error handling

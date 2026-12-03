@@ -11,8 +11,9 @@ use std::collections::BTreeMap;
 
 use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
 use claude_commander_protocol::pr::{PrState, ReviewDecision};
-use claude_commander_protocol::session::{AgentState, SessionId, SessionStatus};
-use serde_json::{Value, json};
+use claude_commander_protocol::session::{AgentState, SessionId};
+use claude_commander_viewmodel::activity::Activity;
+use serde_json::{Map, Value, json};
 
 /// How many names a group in a summary lists before "and N more".
 pub const MAX_NAMES: usize = 5;
@@ -25,57 +26,42 @@ pub const MAX_OUTPUT_LINES: usize = 200;
 pub const MAX_DIFF_LINES: usize = 400;
 pub const MAX_DIFF_BYTES: usize = 40_000;
 
-/// What a session is doing, from the operator's point of view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Activity {
-    /// The agent is waiting on the operator (a permission prompt, a question).
-    NeedsInput,
-    /// The agent (or a git operation on its worktree) is busy.
-    Working,
-    /// Running and at its prompt, or running with an undetectable state.
-    Idle,
-    /// A cascade merge stopped on a conflict in this session.
-    Conflict,
-    /// Not running.
-    Stopped,
-}
-
-impl Activity {
-    fn label(self) -> &'static str {
-        match self {
-            Self::NeedsInput => "needs input",
-            Self::Working => "working",
-            Self::Idle => "idle",
-            Self::Conflict => "stopped on a merge conflict",
-            Self::Stopped => "stopped",
-        }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Self::NeedsInput => "needs_input",
-            Self::Working => "working",
-            Self::Idle => "idle",
-            Self::Conflict => "conflict",
-            Self::Stopped => "stopped",
-        }
+/// How an activity is spoken in a sentence ("Status: needs input").
+fn label(activity: Activity) -> &'static str {
+    match activity {
+        Activity::NeedsInput => "needs input",
+        Activity::Working => "working",
+        Activity::Idle => "idle",
+        Activity::Paused => "paused",
+        Activity::Stopped => "stopped",
     }
 }
 
-/// Classify a session from its lifecycle status and detected agent state.
-pub fn classify(info: &SessionInfo, agent: Option<AgentState>) -> Activity {
-    match info.status {
-        SessionStatus::Stopped => Activity::Stopped,
-        SessionStatus::CascadePaused => Activity::Conflict,
-        SessionStatus::Creating | SessionStatus::Merging | SessionStatus::Pushing => {
-            Activity::Working
-        }
-        SessionStatus::Running => match agent {
-            Some(AgentState::WaitingForInput) => Activity::NeedsInput,
-            Some(AgentState::Working) => Activity::Working,
-            Some(AgentState::Idle | AgentState::Unknown) | None => Activity::Idle,
-        },
+/// How an activity's group is introduced in the overview ("Needs input: …").
+fn heading(activity: Activity) -> &'static str {
+    match activity {
+        Activity::NeedsInput => "Needs input",
+        Activity::Working => "Working",
+        Activity::Idle => "Idle",
+        Activity::Paused => "Paused",
+        Activity::Stopped => "Stopped",
     }
+}
+
+/// The activity's key in the structured JSON.
+fn key(activity: Activity) -> &'static str {
+    match activity {
+        Activity::NeedsInput => "needs_input",
+        Activity::Working => "working",
+        Activity::Idle => "idle",
+        Activity::Paused => "paused",
+        Activity::Stopped => "stopped",
+    }
+}
+
+/// A session's activity, from its status and its entry in `states`.
+fn activity_of(info: &SessionInfo, states: &BTreeMap<SessionId, AgentState>) -> Activity {
+    Activity::classify(info.status, states.get(&info.session_id).copied())
 }
 
 /// Whether more than one project is represented, which is when a name needs its
@@ -94,10 +80,10 @@ fn display_name(info: &SessionInfo, with_project: bool) -> String {
     }
 }
 
-/// Join names as speech: "A", "A and B", "A, B and C", then "and N more" past
-/// `cap`.
-pub fn join_capped(names: &[String], cap: usize) -> String {
-    let shown = &names[..names.len().min(cap)];
+/// Join names as speech — "A", "A and B", "A, B and C" with `conj` = "and" —
+/// summarising anything past `cap` as "N more".
+pub fn join_words(names: &[String], conj: &str, cap: Option<usize>) -> String {
+    let shown = &names[..cap.map_or(names.len(), |c| names.len().min(c))];
     let rest = names.len() - shown.len();
     let mut parts: Vec<String> = shown.to_vec();
     if rest > 0 {
@@ -106,12 +92,24 @@ pub fn join_capped(names: &[String], cap: usize) -> String {
     match parts.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
-        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+        [init @ .., last] => format!("{} {conj} {last}", init.join(", ")),
     }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The PR's review decision and draft flag, as words.
+fn pr_extras(info: &SessionInfo) -> Vec<&'static str> {
+    let mut extras = Vec::new();
+    if let Some(decision) = info.review_decision {
+        extras.push(review_phrase(decision));
+    }
+    if info.pr_draft {
+        extras.push("draft");
+    }
+    extras
 }
 
 /// A one-phrase PR description: "PR #12 open, approved, draft".
@@ -123,12 +121,7 @@ fn pr_phrase(info: &SessionInfo) -> Option<String> {
         PrState::Merged => "merged",
     };
     let mut parts = vec![format!("PR #{number} {state}")];
-    if let Some(decision) = info.review_decision {
-        parts.push(review_phrase(decision).to_string());
-    }
-    if info.pr_draft {
-        parts.push("draft".to_string());
-    }
+    parts.extend(pr_extras(info).into_iter().map(String::from));
     Some(parts.join(", "))
 }
 
@@ -140,16 +133,16 @@ fn review_phrase(decision: ReviewDecision) -> &'static str {
     }
 }
 
-fn session_json(info: &SessionInfo, activity: Activity) -> Value {
-    json!({
-        "id": info.session_id,
-        "title": info.title,
-        "project": info.project_name,
-        "branch": info.branch,
-        "activity": activity.key(),
-        "pr_number": info.pr_number,
-        "unread": info.unread,
-    })
+fn session_json(info: &SessionInfo, activity: Activity) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("id".into(), json!(info.session_id));
+    map.insert("title".into(), json!(info.title));
+    map.insert("project".into(), json!(info.project_name));
+    map.insert("branch".into(), json!(info.branch));
+    map.insert("activity".into(), json!(key(activity)));
+    map.insert("pr_number".into(), json!(info.pr_number));
+    map.insert("unread".into(), json!(info.unread));
+    map
 }
 
 /// Newest first: the session the operator started most recently is the one
@@ -161,7 +154,7 @@ fn newest_first(sessions: &[SessionInfo]) -> Vec<&SessionInfo> {
 }
 
 /// The `overview` answer: counts, then who needs the operator, then what is
-/// busy, idle or stuck, then open PRs. Stopped sessions are only counted.
+/// busy, idle or paused, then open PRs. Stopped sessions are only counted.
 pub fn overview(
     sessions: &[SessionInfo],
     states: &BTreeMap<SessionId, AgentState>,
@@ -171,54 +164,49 @@ pub fn overview(
     }
     let sorted = newest_first(sessions);
     let with_project = spans_projects(&sorted);
-    let classified: Vec<(&SessionInfo, Activity)> = sorted
+    // Each activity's sessions, newest first, in `Activity::ALL` order.
+    let groups: Vec<(Activity, Vec<&SessionInfo>)> = Activity::ALL
         .iter()
-        .map(|s| (*s, classify(s, states.get(&s.session_id).copied())))
-        .collect();
-    let group = |a: Activity| -> Vec<&SessionInfo> {
-        classified
-            .iter()
-            .filter(|(_, c)| *c == a)
-            .map(|(s, _)| *s)
-            .collect()
-    };
-
-    let order = [
-        Activity::NeedsInput,
-        Activity::Working,
-        Activity::Idle,
-        Activity::Conflict,
-        Activity::Stopped,
-    ];
-    let counts: Vec<(Activity, usize)> = order.iter().map(|a| (*a, group(*a).len())).collect();
-    let count_phrase = counts
-        .iter()
-        .filter(|(_, n)| *n > 0)
-        .map(|(a, n)| match a {
-            Activity::NeedsInput => format!("{n} need{} input", if *n == 1 { "s" } else { "" }),
-            Activity::Conflict => format!("{n} on a merge conflict"),
-            other => format!("{n} {}", other.label()),
+        .map(|&activity| {
+            let members = sorted
+                .iter()
+                .copied()
+                .filter(|s| activity_of(s, states) == activity)
+                .collect();
+            (activity, members)
         })
-        .collect::<Vec<_>>();
+        .collect();
 
+    let count_phrase: Vec<String> = groups
+        .iter()
+        .filter(|(_, members)| !members.is_empty())
+        .map(|(activity, members)| match (activity, members.len()) {
+            (Activity::NeedsInput, 1) => "1 needs input".to_string(),
+            (Activity::NeedsInput, n) => format!("{n} need input"),
+            (other, n) => format!("{n} {}", label(*other)),
+        })
+        .collect();
     let mut lines = vec![format!(
         "{}: {}.",
         plural(sessions.len(), "session", "sessions"),
-        join_capped(&count_phrase, usize::MAX)
+        join_words(&count_phrase, "and", None)
     )];
-    for (activity, heading) in [
-        (Activity::NeedsInput, "Needs input"),
-        (Activity::Working, "Working"),
-        (Activity::Idle, "Idle"),
-        (Activity::Conflict, "Merge conflict"),
-    ] {
-        let names: Vec<String> = group(activity)
+
+    let listed = || {
+        groups
+            .iter()
+            .filter(|(activity, _)| *activity != Activity::Stopped)
+    };
+    for (activity, members) in listed().filter(|(_, m)| !m.is_empty()) {
+        let names: Vec<String> = members
             .iter()
             .map(|s| display_name(s, with_project))
             .collect();
-        if !names.is_empty() {
-            lines.push(format!("{heading}: {}.", join_capped(&names, MAX_NAMES)));
-        }
+        lines.push(format!(
+            "{}: {}.",
+            heading(*activity),
+            join_words(&names, "and", Some(MAX_NAMES))
+        ));
     }
 
     let open_prs: Vec<&SessionInfo> = sorted
@@ -230,39 +218,30 @@ pub fn overview(
         let prs: Vec<String> = open_prs
             .iter()
             .map(|s| {
-                let mut phrase = format!("#{} {}", s.pr_number.unwrap_or_default(), s.title);
-                let mut extras = Vec::new();
-                if let Some(d) = s.review_decision {
-                    extras.push(review_phrase(d));
+                let phrase = format!("#{} {}", s.pr_number.unwrap_or_default(), s.title);
+                match pr_extras(s).as_slice() {
+                    [] => phrase,
+                    extras => format!("{phrase} ({})", extras.join(", ")),
                 }
-                if s.pr_draft {
-                    extras.push("draft");
-                }
-                if !extras.is_empty() {
-                    phrase.push_str(&format!(" ({})", extras.join(", ")));
-                }
-                phrase
             })
             .collect();
-        lines.push(format!("Open PRs: {}.", join_capped(&prs, MAX_NAMES)));
+        lines.push(format!(
+            "Open PRs: {}.",
+            join_words(&prs, "and", Some(MAX_NAMES))
+        ));
     }
 
-    let mut structured = serde_json::Map::new();
+    let mut structured = Map::new();
     structured.insert("total".into(), json!(sessions.len()));
-    for (activity, n) in &counts {
-        structured.insert(format!("{}_count", activity.key()), json!(n));
+    for (activity, members) in &groups {
+        structured.insert(format!("{}_count", key(*activity)), json!(members.len()));
     }
-    for activity in [
-        Activity::NeedsInput,
-        Activity::Working,
-        Activity::Idle,
-        Activity::Conflict,
-    ] {
-        let list: Vec<Value> = group(activity)
+    for (activity, members) in listed() {
+        let list: Vec<Value> = members
             .iter()
-            .map(|s| session_json(s, activity))
+            .map(|s| Value::Object(session_json(s, *activity)))
             .collect();
-        structured.insert(activity.key().into(), Value::Array(list));
+        structured.insert(key(*activity).into(), Value::Array(list));
     }
     structured.insert(
         "open_prs".into(),
@@ -289,8 +268,8 @@ pub fn session_list(
     let mut lines = vec![format!("{}:", plural(sorted.len(), "session", "sessions"))];
     let mut items = Vec::new();
     for s in sorted.iter().take(MAX_LIST) {
-        let activity = classify(s, states.get(&s.session_id).copied());
-        let mut parts = vec![display_name(s, with_project), activity.label().to_string()];
+        let activity = activity_of(s, states);
+        let mut parts = vec![display_name(s, with_project), label(activity).to_string()];
         if let Some(pr) = pr_phrase(s) {
             parts.push(pr);
         }
@@ -298,7 +277,7 @@ pub fn session_list(
             parts.push("unread".to_string());
         }
         lines.push(format!("- {}", parts.join(" · ")));
-        items.push(session_json(s, activity));
+        items.push(Value::Object(session_json(s, activity)));
     }
     if sorted.len() > MAX_LIST {
         lines.push(format!("…and {} more.", sorted.len() - MAX_LIST));
@@ -309,13 +288,13 @@ pub fn session_list(
 /// The `get_session` answer.
 pub fn session_detail(
     info: &SessionInfo,
-    agent: AgentState,
+    agent: Option<AgentState>,
     diff_stat: Option<&str>,
 ) -> (String, Value) {
-    let activity = classify(info, Some(agent));
+    let activity = Activity::classify(info.status, agent);
     let mut lines = vec![
         format!("{} ({})", info.title, info.project_name),
-        format!("Status: {}.", activity.label()),
+        format!("Status: {}.", label(activity)),
         format!("Branch: {}.", info.branch),
         format!("Program: {}.", info.program),
     ];
@@ -330,13 +309,11 @@ pub fn session_detail(
     if info.unread {
         lines.push("It has unread output.".to_string());
     }
-    let mut value = session_json(info, activity);
-    if let Value::Object(map) = &mut value {
-        map.insert("diff_stat".into(), json!(diff_stat));
-        map.insert("pr_url".into(), json!(info.pr_url));
-        map.insert("program".into(), json!(info.program));
-    }
-    (lines.join("\n"), value)
+    let mut map = session_json(info, activity);
+    map.insert("diff_stat".into(), json!(diff_stat));
+    map.insert("pr_url".into(), json!(info.pr_url));
+    map.insert("program".into(), json!(info.program));
+    (lines.join("\n"), Value::Object(map))
 }
 
 /// The last `lines` non-blank-trailing lines of an already ANSI-stripped pane.
@@ -427,7 +404,7 @@ pub fn project_list(projects: &[ProjectInfo]) -> (String, Value) {
     let text = format!(
         "{}: {}.",
         plural(projects.len(), "project", "projects"),
-        join_capped(&names, usize::MAX)
+        join_words(&names, "and", None)
     );
     let items: Vec<Value> = projects
         .iter()
@@ -440,7 +417,7 @@ pub fn project_list(projects: &[ProjectInfo]) -> (String, Value) {
 pub(crate) mod tests {
     use super::*;
     use chrono::{Duration, Utc};
-    use claude_commander_protocol::session::ProjectId;
+    use claude_commander_protocol::session::{ProjectId, SessionStatus};
 
     /// A wire `SessionInfo` built from JSON, so the fixture tracks the shape.
     pub(crate) fn info(title: &str, project: &str, status: SessionStatus) -> SessionInfo {
@@ -480,37 +457,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn classify_maps_status_and_agent_state() {
-        let running = info("a", "p", SessionStatus::Running);
-        assert_eq!(
-            classify(&running, Some(AgentState::WaitingForInput)),
-            Activity::NeedsInput
-        );
-        assert_eq!(
-            classify(&running, Some(AgentState::Working)),
-            Activity::Working
-        );
-        assert_eq!(classify(&running, Some(AgentState::Idle)), Activity::Idle);
-        assert_eq!(classify(&running, None), Activity::Idle);
-        let stopped = info("b", "p", SessionStatus::Stopped);
-        // A stale agent state never outranks the lifecycle status.
-        assert_eq!(
-            classify(&stopped, Some(AgentState::WaitingForInput)),
-            Activity::Stopped
-        );
-        let paused = info("c", "p", SessionStatus::CascadePaused);
-        assert_eq!(classify(&paused, None), Activity::Conflict);
-        let creating = info("d", "p", SessionStatus::Creating);
-        assert_eq!(classify(&creating, None), Activity::Working);
-    }
-
-    #[test]
-    fn join_capped_reads_as_speech() {
+    fn join_words_reads_as_speech() {
         let names = |n: usize| (1..=n).map(|i| format!("s{i}")).collect::<Vec<_>>();
-        assert_eq!(join_capped(&names(1), 5), "s1");
-        assert_eq!(join_capped(&names(2), 5), "s1 and s2");
-        assert_eq!(join_capped(&names(3), 5), "s1, s2 and s3");
-        assert_eq!(join_capped(&names(7), 5), "s1, s2, s3, s4, s5 and 2 more");
+        assert_eq!(join_words(&names(0), "and", None), "");
+        assert_eq!(join_words(&names(1), "and", Some(5)), "s1");
+        assert_eq!(join_words(&names(2), "and", Some(5)), "s1 and s2");
+        assert_eq!(join_words(&names(3), "and", Some(5)), "s1, s2 and s3");
+        assert_eq!(
+            join_words(&names(7), "and", Some(5)),
+            "s1, s2, s3, s4, s5 and 2 more"
+        );
+        assert_eq!(
+            join_words(&names(7), "or", None),
+            "s1, s2, s3, s4, s5, s6 or s7"
+        );
     }
 
     #[test]
@@ -584,6 +544,20 @@ pub(crate) mod tests {
         assert_eq!(json["open_prs"][0]["pr_number"], 42);
     }
 
+    /// A cascade merge paused on a conflict reads as "paused", the word the
+    /// TUI's status column uses for it, and is listed like the other live groups.
+    #[test]
+    fn a_cascade_paused_session_is_paused() {
+        let paused = info("Merge me", "p", SessionStatus::CascadePaused);
+        let (text, json) = overview(std::slice::from_ref(&paused), &BTreeMap::new());
+        assert_eq!(text, "1 session: 1 paused.\nPaused: Merge me.");
+        assert_eq!(json["paused_count"], 1);
+        assert_eq!(json["paused"][0]["activity"], "paused");
+
+        let (detail, _) = session_detail(&paused, None, None);
+        assert!(detail.contains("Status: paused."), "{detail}");
+    }
+
     #[test]
     fn overview_of_nothing_says_so() {
         assert_eq!(overview(&[], &BTreeMap::new()).0, "There are no sessions.");
@@ -606,7 +580,7 @@ pub(crate) mod tests {
         s.pr_draft = true;
         let (text, _) = session_detail(
             &s,
-            AgentState::WaitingForInput,
+            Some(AgentState::WaitingForInput),
             Some("3 files changed, 10 insertions(+)"),
         );
         assert!(text.starts_with("Fix login (web)"), "{text}");
@@ -615,11 +589,7 @@ pub(crate) mod tests {
         assert!(text.contains("PR #9 open, draft."), "{text}");
         assert!(text.contains("Changes: 3 files changed"), "{text}");
 
-        let (text, _) = session_detail(
-            &info("x", "p", SessionStatus::Stopped),
-            AgentState::Unknown,
-            None,
-        );
+        let (text, _) = session_detail(&info("x", "p", SessionStatus::Stopped), None, None);
         assert!(text.contains("No PR yet."), "{text}");
         assert!(text.contains("No changes yet."), "{text}");
     }

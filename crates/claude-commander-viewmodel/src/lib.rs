@@ -33,7 +33,9 @@
 //!
 //! Keeping them apart is what keeps "is this a wire change?" answerable.
 
+pub mod activity;
 pub mod query;
+pub mod resolve;
 pub mod workspace;
 
 pub use query::{fuzzy_score, session_score};
