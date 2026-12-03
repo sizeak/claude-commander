@@ -226,6 +226,7 @@ mod tests {
     use std::time::Duration;
 
     use tempfile::TempDir;
+    use tokio::io::AsyncWriteExt;
 
     /// Output we parse as text (`--stat`'s "N files changed" summary) is
     /// translated under a non-English locale, so the commands that produce it
@@ -245,7 +246,6 @@ mod tests {
             "still the no-prompt recipe: {envs:?}"
         );
     }
-    use tokio::io::AsyncWriteExt;
 
     /// Prints `TTY` if the running shell has a controlling terminal, else
     /// `NOTTY`. `open("/dev/tty")` fails with `ENXIO` exactly when the caller
