@@ -118,20 +118,29 @@ fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a>
     if q.is_empty() {
         return Resolution::NotFound;
     }
-    let fields = |s: &SessionInfo| [normalise(&s.title), normalise(&s.branch)];
+    // Each session's title and branch, normalised once for all three tiers.
+    let fields: Vec<(&SessionInfo, [String; 2])> = sessions
+        .iter()
+        .map(|s| (s, [normalise(&s.title), normalise(&s.branch)]))
+        .collect();
 
-    let equal = sessions.iter().filter(|s| fields(s).contains(&q)).collect();
+    let equal = fields
+        .iter()
+        .filter(|(_, f)| f.contains(&q))
+        .map(|(s, _)| *s)
+        .collect();
     if let Some(r) = Resolution::from_matches(equal) {
         return r;
     }
 
     let words: Vec<&str> = q.split(' ').collect();
-    let all_words = sessions
+    let all_words = fields
         .iter()
-        .filter(|s| {
-            let hay = fields(s).join(" ");
+        .filter(|(_, f)| {
+            let hay = f.join(" ");
             words.iter().all(|w| hay.contains(w))
         })
+        .map(|(s, _)| *s)
         .collect();
     if let Some(r) = Resolution::from_matches(all_words) {
         return r;
@@ -144,14 +153,11 @@ fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a>
     // palette uses and which also scores the program. A program names the
     // agent, not the session, and nearly every session runs the same one, so
     // scoring it made "claud" or "cld" match every session at once.
-    let scored: Vec<(i64, &SessionInfo)> = sessions
+    let scored: Vec<(i64, &SessionInfo)> = fields
         .iter()
-        .filter_map(|s| {
-            let best = fields(s)
-                .iter()
-                .filter_map(|field| fuzzy_score(field, &q))
-                .max()?;
-            Some((best, s))
+        .filter_map(|(s, f)| {
+            let best = f.iter().filter_map(|field| fuzzy_score(field, &q)).max()?;
+            Some((best, *s))
         })
         .collect();
     // Only the matches tied with the best score are candidates: a fuzzy match

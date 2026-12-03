@@ -84,17 +84,27 @@ fn display_name(info: &SessionInfo, with_project: bool) -> String {
 /// Join names as speech — "A", "A and B", "A, B and C" with `conj` = "and" —
 /// summarising anything past `cap` as "N more".
 pub fn join_words(names: &[String], conj: &str, cap: Option<usize>) -> String {
-    let shown = &names[..cap.map_or(names.len(), |c| names.len().min(c))];
-    let rest = names.len() - shown.len();
+    let shown = cap.map_or(names.len(), |c| names.len().min(c));
+    join_shown(&names[..shown], names.len(), conj)
+}
+
+/// [`join_words`] for a list already cut down to `shown`, out of `total`:
+/// the rest is spoken as "N more".
+pub fn join_shown(shown: &[String], total: usize, conj: &str) -> String {
     let mut parts: Vec<String> = shown.to_vec();
-    if rest > 0 {
-        parts.push(format!("{rest} more"));
+    if total > shown.len() {
+        parts.push(more(total - shown.len()));
     }
     match parts.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
         [init @ .., last] => format!("{} {conj} {last}", init.join(", ")),
     }
+}
+
+/// How every capped answer speaks what it left out: "3 more".
+fn more(rest: usize) -> String {
+    format!("{rest} more")
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -262,7 +272,10 @@ pub fn session_list(
     states: &BTreeMap<SessionId, AgentState>,
 ) -> (String, Value) {
     if sessions.is_empty() {
-        return ("No sessions.".to_string(), json!({ "sessions": [] }));
+        return (
+            "No sessions.".to_string(),
+            json!({ "sessions": [], "total": 0 }),
+        );
     }
     let sorted = newest_first(sessions);
     let with_project = spans_projects(&sorted);
@@ -281,9 +294,12 @@ pub fn session_list(
         items.push(Value::Object(session_json(s, activity)));
     }
     if sorted.len() > MAX_LIST {
-        lines.push(format!("…and {} more.", sorted.len() - MAX_LIST));
+        lines.push(format!("…and {}.", more(sorted.len() - MAX_LIST)));
     }
-    (lines.join("\n"), json!({ "sessions": items }))
+    (
+        lines.join("\n"),
+        json!({ "sessions": items, "total": sorted.len() }),
+    )
 }
 
 /// The `get_session` answer.
@@ -395,10 +411,11 @@ pub fn project_list(projects: &[ProjectInfo]) -> (String, Value) {
     if projects.is_empty() {
         return (
             "There are no projects.".to_string(),
-            json!({ "projects": [] }),
+            json!({ "projects": [], "total": 0 }),
         );
     }
-    let names: Vec<String> = projects
+    let shown = &projects[..projects.len().min(MAX_LIST)];
+    let names: Vec<String> = shown
         .iter()
         .map(|p| {
             let n = p.session_ids.len();
@@ -412,11 +429,10 @@ pub fn project_list(projects: &[ProjectInfo]) -> (String, Value) {
     let text = format!(
         "{}: {}.",
         plural(projects.len(), "project", "projects"),
-        join_words(&names, "and", Some(MAX_LIST))
+        join_shown(&names, projects.len(), "and")
     );
-    let items: Vec<Value> = projects
+    let items: Vec<Value> = shown
         .iter()
-        .take(MAX_LIST)
         .map(|p| json!({ "id": p.id, "name": p.name, "sessions": p.session_ids.len() }))
         .collect();
     (text, json!({ "projects": items, "total": projects.len() }))
@@ -480,6 +496,10 @@ pub(crate) mod tests {
             join_words(&names(7), "or", None),
             "s1, s2, s3, s4, s5, s6 or s7"
         );
+        // A list a caller already cut (the resolver's candidates) says the rest
+        // the same way.
+        assert_eq!(join_shown(&names(2), 9, "or"), "s1, s2 or 7 more");
+        assert_eq!(join_shown(&names(2), 2, "or"), "s1 or s2");
     }
 
     #[test]
@@ -580,6 +600,7 @@ pub(crate) mod tests {
         let (text, json) = session_list(&sessions, &BTreeMap::new());
         assert!(text.ends_with("…and 3 more."), "{text}");
         assert_eq!(json["sessions"].as_array().unwrap().len(), MAX_LIST);
+        assert_eq!(json["total"], MAX_LIST + 3);
     }
 
     #[test]

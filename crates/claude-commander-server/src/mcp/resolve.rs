@@ -12,7 +12,7 @@
 use claude_commander_protocol::api::SessionInfo;
 use claude_commander_viewmodel::resolve::{Resolution, resolve_session};
 
-use super::format::join_words;
+use super::format::join_shown;
 
 /// Resolve `query` against `sessions`: the one session it names, or the tool
 /// answer for a name that matched none or several.
@@ -23,16 +23,13 @@ pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<SessionInfo, Str
             "No session matches \"{query}\". Use list_sessions to see what is running."
         )),
         Resolution::Ambiguous { candidates, total } => {
-            let mut names: Vec<String> = candidates
+            let names: Vec<String> = candidates
                 .iter()
                 .map(|s| format!("{} ({})", s.title, s.project_name))
                 .collect();
-            if total > names.len() {
-                names.push(format!("{} more", total - names.len()));
-            }
             Err(format!(
                 "\"{query}\" matches more than one session. Did you mean {}? Ask again with the exact title.",
-                join_words(&names, "or", None)
+                join_shown(&names, total, "or")
             ))
         }
     }
