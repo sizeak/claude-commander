@@ -1280,7 +1280,9 @@ mod tests {
     fn the_docs_quote_the_real_refusals() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/mcp.md");
         let Ok(docs) = std::fs::read_to_string(path) else {
-            tracing::warn!("{path} is not present; skipping");
+            // Test output, not library logging: a unit test installs no
+            // tracing subscriber, so `tracing::warn!` would print nothing.
+            eprintln!("{path} is not present; skipping");
             return;
         };
         for quoted in [
