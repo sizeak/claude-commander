@@ -116,18 +116,12 @@ fn resolve_auth(cfg: &ServerConfig, allow_no_auth: bool) -> AuthConfig {
 /// configuration, so one that changed every run would be useless. The value is
 /// logged only when it could not be saved, since then the log is the only place
 /// the operator can read it.
-///
-/// A no-op — not even resolving the config path — unless this run will
-/// actually serve MCP.
 fn settle_mcp_token(
     config: &mut claude_commander_core::Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if !embed::mcp_will_serve(&config.mcp) {
-        return Ok(());
-    }
     let path = claude_commander_core::Config::config_file_path()?;
     match embed::settle_mcp_token(&mut config.mcp, &path) {
-        McpTokenOutcome::Disabled | McpTokenOutcome::Existing => {}
+        McpTokenOutcome::Unchanged => {}
         McpTokenOutcome::Persisted => {
             info!("generated an MCP bearer token and saved it as `[mcp] token` in {path:?}");
         }

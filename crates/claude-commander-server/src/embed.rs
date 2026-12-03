@@ -99,10 +99,11 @@ pub enum StartError {
     /// `[mcp] token` is the same as the admin `[server]` token. The MCP token
     /// is handed to third parties, so sharing it would hand them the whole API.
     McpTokenReusesAdminToken,
-    /// The MCP listener would bind a routable address with no `[mcp] token`.
-    /// Off loopback the token is the only gate (a tunnel's last hop is plain
-    /// HTTP across the LAN), so a per-run token nobody can see is refused rather
-    /// than generated.
+    /// `[mcp]` is enabled with no `[mcp] token`. [`settle_mcp_token`] fills
+    /// one in on loopback even when it cannot save it, so in practice this is a
+    /// routable bind whose token could not be saved: there the token is the
+    /// only gate (a tunnel's last hop is plain HTTP across the LAN), and a
+    /// per-run token nobody can see is refused rather than generated.
     McpUnauthenticatedBind(String),
 }
 
@@ -267,8 +268,8 @@ pub async fn start(
     let mcp_auth = mcp_auth(mcp, &auth)?;
 
     let (listener, addr) = bind(SocketAddr::new(cfg.bind, cfg.port)).await?;
-    let mcp_listener = match &mcp_auth {
-        Some(_) => Some(bind(SocketAddr::new(mcp.bind, mcp.port)).await?),
+    let mcp_bound = match mcp_auth {
+        Some(mcp_auth) => Some((bind(SocketAddr::new(mcp.bind, mcp.port)).await?, mcp_auth)),
         None => None,
     };
 
@@ -280,10 +281,8 @@ pub async fn start(
         }
     });
 
-    let mcp = match (mcp_listener, mcp_auth) {
-        (Some((listener, addr)), Some(auth)) => Some(serve_mcp(service, mcp, auth, listener, addr)),
-        _ => None,
-    };
+    let mcp =
+        mcp_bound.map(|((listener, addr), auth)| serve_mcp(service, mcp, auth, listener, addr));
 
     Ok(EmbeddedServer {
         addr,
@@ -308,7 +307,7 @@ async fn bind(requested: SocketAddr) -> Result<(tokio::net::TcpListener, SocketA
 /// Whether this build will serve `[mcp]`: it is enabled, and the `mcp` feature
 /// is compiled in. Silent; [`start`] is what warns about an `enabled = true`
 /// this build cannot honour, so the warning appears once.
-pub fn mcp_will_serve(mcp: &McpConfig) -> bool {
+fn mcp_will_serve(mcp: &McpConfig) -> bool {
     mcp.enabled && cfg!(feature = "mcp")
 }
 
@@ -316,12 +315,11 @@ pub fn mcp_will_serve(mcp: &McpConfig) -> bool {
 ///
 /// The MCP listener **always** requires its token — there is no MCP equivalent
 /// of `--allow-no-auth`, even on loopback, and even when the API itself runs
-/// without auth. The frontends persist a token first ([`settle_mcp_token`]), so
-/// a missing one here means that write failed (`settle_mcp_token` keeps an
-/// unsaved token only on loopback): on loopback a per-run token is generated
-/// (only local processes can reach the port), but a routable bind is refused,
-/// because there a token nobody can read would leave the operator with a
-/// listener they cannot use and no stable secret guarding it.
+/// without auth. Deciding the token (generate, persist, keep an unsaved one on
+/// loopback) is [`settle_mcp_token`]'s job alone, and the frontends run it
+/// first; this only checks the result. So an enabled `[mcp]` arriving here
+/// without a token is one `settle_mcp_token` deliberately left unset (it could
+/// not be saved, off loopback), and it is refused rather than served.
 fn mcp_auth(mcp: &McpConfig, admin: &AuthConfig) -> Result<Option<AuthConfig>, StartError> {
     if !mcp_will_serve(mcp) {
         if mcp.enabled {
@@ -331,29 +329,18 @@ fn mcp_auth(mcp: &McpConfig, admin: &AuthConfig) -> Result<Option<AuthConfig>, S
         }
         return Ok(None);
     }
-    let token = match token_decision(mcp.token.as_deref()) {
-        TokenDecision::Existing(t) => t,
-        TokenDecision::Generated(_) if !mcp.bind.is_loopback() => {
-            return Err(StartError::McpUnauthenticatedBind(format!(
-                "[mcp] bind = {} is reachable from the network, but [mcp] token is not set: \
-                 the token is the only thing guarding the MCP port there. Set [mcp] token \
-                 (or remove it and restart so one is generated and saved), or bind to loopback.",
-                mcp.bind
-            )));
-        }
-        TokenDecision::Generated(t) => {
-            tracing::warn!(
-                "[mcp] has no token; generated one for this run only (it was not saved)"
-            );
-            t
-        }
+    let Some(token) = mcp.token.as_deref().filter(|t| !t.is_empty()) else {
+        return Err(StartError::McpUnauthenticatedBind(format!(
+            "[mcp] is enabled on {} but [mcp] token is not set, and the MCP listener never \
+             runs without one. Set [mcp] token, or remove it and restart so one is generated \
+             and saved.",
+            mcp.bind
+        )));
     };
-    if let AuthConfig::Token(admin) = admin
-        && *admin == token
-    {
+    if matches!(admin, AuthConfig::Token(admin) if admin == token) {
         return Err(StartError::McpTokenReusesAdminToken);
     }
-    Ok(Some(AuthConfig::Token(token)))
+    Ok(Some(AuthConfig::Token(token.to_string())))
 }
 
 #[cfg(feature = "mcp")]
@@ -370,7 +357,6 @@ fn serve_mcp(
             tracing::error!("MCP listener stopped: {e}");
         }
     });
-    tracing::info!("serving MCP on {}", mcp_url(addr));
     Listener { addr, task }
 }
 
@@ -388,10 +374,8 @@ fn serve_mcp(
 /// What [`settle_mcp_token`] did.
 #[derive(Debug)]
 pub enum McpTokenOutcome {
-    /// `[mcp]` is disabled; nothing was generated or written.
-    Disabled,
-    /// A token was already configured and is used as-is.
-    Existing,
+    /// Nothing: `[mcp]` will not be served, or already has a token.
+    Unchanged,
     /// A token was generated and written to `config.toml`.
     Persisted,
     /// A token was generated but could not be saved. On loopback it is kept
@@ -417,10 +401,10 @@ pub enum McpTokenOutcome {
 /// secret the operator was never shown is worse than one that does not start.
 pub fn settle_mcp_token(mcp: &mut McpConfig, config_path: &Path) -> McpTokenOutcome {
     if !mcp_will_serve(mcp) {
-        return McpTokenOutcome::Disabled;
+        return McpTokenOutcome::Unchanged;
     }
     match token_decision(mcp.token.as_deref()) {
-        TokenDecision::Existing(_) => McpTokenOutcome::Existing,
+        TokenDecision::Existing(_) => McpTokenOutcome::Unchanged,
         TokenDecision::Generated(token) => {
             match claude_commander_core::config::persist_mcp_token(config_path, &token) {
                 Ok(()) => {
@@ -445,20 +429,15 @@ mod tests {
 
     #[test]
     fn a_configured_token_is_used_as_is() {
-        let cfg = ServerConfig {
-            token: Some("configured".into()),
-            ..Default::default()
-        };
         assert_eq!(
-            token_decision(cfg.token.as_deref()),
+            token_decision(Some("configured")),
             TokenDecision::Existing("configured".into())
         );
     }
 
     #[test]
     fn a_missing_token_is_generated() {
-        let cfg = ServerConfig::default();
-        let decision = token_decision(cfg.token.as_deref());
+        let decision = token_decision(None);
         assert!(
             matches!(decision, TokenDecision::Generated(_)),
             "{decision:?}"
@@ -471,22 +450,17 @@ mod tests {
     /// A hand-edited `token = ""` must not authenticate every caller.
     #[test]
     fn an_empty_token_counts_as_missing() {
-        let cfg = ServerConfig {
-            token: Some(String::new()),
-            ..Default::default()
-        };
         assert!(matches!(
-            token_decision(cfg.token.as_deref()),
+            token_decision(Some("")),
             TokenDecision::Generated(_)
         ));
     }
 
     #[test]
     fn generated_tokens_do_not_repeat() {
-        let cfg = ServerConfig::default();
         assert_ne!(
-            token_decision(cfg.token.as_deref()).into_token(),
-            token_decision(cfg.token.as_deref()).into_token()
+            token_decision(None).into_token(),
+            token_decision(None).into_token()
         );
     }
 
@@ -1017,6 +991,36 @@ mod tests {
         assert!(msg.contains("0.0.0.0"), "{msg}");
     }
 
+    /// `start` never invents an MCP token: settling one is `settle_mcp_token`'s
+    /// job, so even a loopback `[mcp]` that reaches `start` without one is
+    /// refused rather than served behind a secret nobody was shown.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn start_refuses_an_mcp_listener_without_a_token_even_on_loopback() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = crate::handlers::test_support::test_state(&dir);
+        for token in [None, Some(String::new())] {
+            let mcp = McpConfig {
+                enabled: true,
+                port: 0,
+                token,
+                ..Default::default()
+            };
+            let err = start(
+                state.service.clone(),
+                &api_cfg(),
+                AuthConfig::Token("admin".into()),
+                &mcp,
+            )
+            .await
+            .expect_err("no token, no MCP listener");
+            assert!(
+                matches!(err, StartError::McpUnauthenticatedBind(_)),
+                "{err:?}"
+            );
+        }
+    }
+
     #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn a_routable_mcp_bind_with_a_token_serves() {
@@ -1113,7 +1117,7 @@ mod tests {
         let mut mcp = McpConfig::default();
         assert!(matches!(
             settle_mcp_token(&mut mcp, &path),
-            McpTokenOutcome::Disabled
+            McpTokenOutcome::Unchanged
         ));
         assert!(mcp.token.is_none());
         assert_eq!(
@@ -1153,7 +1157,7 @@ mod tests {
         let mut mcp = mcp_cfg("configured");
         assert!(matches!(
             settle_mcp_token(&mut mcp, &path),
-            McpTokenOutcome::Existing
+            McpTokenOutcome::Unchanged
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
     }
@@ -1224,7 +1228,7 @@ mod tests {
         };
         assert!(matches!(
             settle_mcp_token(&mut mcp, &path),
-            McpTokenOutcome::Disabled
+            McpTokenOutcome::Unchanged
         ));
         assert!(mcp.token.is_none());
         assert_eq!(
