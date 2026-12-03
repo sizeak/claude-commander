@@ -103,27 +103,64 @@ impl McpConfig {
         }
     }
 
-    /// The port this table shares with `server`, when it is enabled and asks
-    /// for the API's own port. The MCP listener exists to be a separate port,
-    /// one a tunnel can be pointed at without reaching the API, so the server
-    /// refuses to start MCP on it and the settings modal refuses to save it.
-    /// Port 0 (ephemeral) on both sides binds two different ports.
-    pub fn port_conflict(&self, server: &super::ServerConfig) -> Option<u16> {
-        (self.enabled && self.port != 0 && self.port == server.port).then_some(self.port)
+    /// Every way this table, enabled, conflicts with the server beside it —
+    /// the rule the server's start-up refusal (`mcp_preflight`) and the
+    /// settings modal share, so the two cannot disagree about what is refused.
+    /// `admin` is the token the API actually enforces (`[server] token`, or
+    /// one given on the command line). A disabled table binds and serves
+    /// nothing, so it conflicts with nothing. Token conflicts come first.
+    pub fn conflicts(&self, server: &super::ServerConfig, admin: Option<&str>) -> Vec<McpConflict> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        let mut conflicts = Vec::new();
+        // An absent or empty token on either side is no token and reuses
+        // nothing.
+        if matches!(
+            (self.token.as_deref(), admin),
+            (Some(mcp), Some(admin)) if !mcp.is_empty() && mcp == admin
+        ) {
+            conflicts.push(McpConflict::Token);
+        }
+        // Port 0 (ephemeral) on both sides binds two different ports.
+        if self.port != 0 && self.port == server.port {
+            conflicts.push(McpConflict::Port(self.port));
+        }
+        conflicts
     }
+}
 
-    /// Whether this table, enabled, carries `admin` — the token that unlocks
-    /// the whole API — as its own. The MCP token is handed to third parties, so
-    /// the server refuses to start MCP with the admin token and the settings
-    /// modal refuses to save one. `admin` is the token the API actually
-    /// enforces (`[server] token`, or one given on the command line); an
-    /// absent or empty token on either side is no token and reuses nothing.
-    pub fn reuses_admin_token(&self, admin: Option<&str>) -> bool {
-        self.enabled
-            && matches!(
-                (self.token.as_deref(), admin),
-                (Some(mcp), Some(admin)) if !mcp.is_empty() && mcp == admin
-            )
+/// A rule an enabled `[mcp]` breaks against `[server]`
+/// ([`McpConfig::conflicts`]). Its `Display` is the refusal both the server
+/// and the settings modal show.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpConflict {
+    /// `[mcp] token` is the admin token. The MCP token is handed to third
+    /// parties, so sharing it would hand them the whole API.
+    Token,
+    /// `[mcp] port` is the `[server] port`. The MCP listener exists to be a
+    /// separate port, one a tunnel can be pointed at without reaching the API.
+    Port(u16),
+}
+
+impl McpConflict {
+    /// The fixed opening of the refusal, without the specifics `Display` adds
+    /// (`docs/mcp.md`'s troubleshooting table quotes it).
+    pub fn rule(self) -> &'static str {
+        match self {
+            Self::Token => "[mcp] token must differ from [server] token",
+            Self::Port(_) => "[mcp] port must differ from [server] port",
+        }
+    }
+}
+
+impl std::fmt::Display for McpConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.rule())?;
+        match self {
+            Self::Token => Ok(()),
+            Self::Port(port) => write!(f, " (both are {port})"),
+        }
     }
 }
 
@@ -226,13 +263,13 @@ mod tests {
         assert_eq!(custom.effective_allowed_hosts(), ["cc.example.com"]);
     }
 
-    /// The one rule the server's start-up refusal and the settings modal share:
-    /// an *enabled* `[mcp]` may not take the API's port, and port 0 (an
+    /// The rule the server's start-up refusal and the settings modal share: an
+    /// *enabled* `[mcp]` may not take the API's port, and port 0 (an
     /// ephemeral bind on each side) never collides.
     #[test]
-    fn port_conflict_is_an_enabled_mcp_on_the_server_port() {
-        let server = super::super::ServerConfig {
-            port: 7878,
+    fn a_port_conflict_is_an_enabled_mcp_on_the_server_port() {
+        let server = |port| super::super::ServerConfig {
+            port,
             ..Default::default()
         };
         let mcp = |enabled, port| McpConfig {
@@ -240,38 +277,67 @@ mod tests {
             port,
             ..Default::default()
         };
-        assert_eq!(mcp(true, 7878).port_conflict(&server), Some(7878));
-        assert_eq!(mcp(true, 7880).port_conflict(&server), None);
+        let conflicts = |mcp: McpConfig, port| mcp.conflicts(&server(port), None);
+        assert_eq!(conflicts(mcp(true, 7878), 7878), [McpConflict::Port(7878)]);
+        assert_eq!(conflicts(mcp(true, 7880), 7878), []);
         assert_eq!(
-            mcp(false, 7878).port_conflict(&server),
-            None,
+            conflicts(mcp(false, 7878), 7878),
+            [],
             "a disabled [mcp] binds nothing, so it conflicts with nothing"
         );
-        let ephemeral = super::super::ServerConfig {
-            port: 0,
-            ..Default::default()
-        };
-        assert_eq!(mcp(true, 0).port_conflict(&ephemeral), None);
+        assert_eq!(conflicts(mcp(true, 0), 0), []);
     }
 
-    /// The token rule the server's start-up refusal and the settings modal
-    /// share: an *enabled* `[mcp]` may not carry the admin token. An empty or
-    /// absent token on either side is no token, so it reuses nothing.
+    /// The token half of the shared rule: an *enabled* `[mcp]` may not carry
+    /// the admin token. An empty or absent token on either side is no token,
+    /// so it reuses nothing.
     #[test]
-    fn reuses_admin_token_is_an_enabled_mcp_holding_the_admin_token() {
-        let mcp = |enabled, token: Option<&str>| McpConfig {
-            enabled,
-            token: token.map(String::from),
+    fn a_token_conflict_is_an_enabled_mcp_holding_the_admin_token() {
+        let server = super::super::ServerConfig::default();
+        let reuses = |enabled, token: Option<&str>, admin| {
+            let mcp = McpConfig {
+                enabled,
+                token: token.map(String::from),
+                ..Default::default()
+            };
+            mcp.conflicts(&server, admin) == [McpConflict::Token]
+        };
+        assert!(reuses(true, Some("t"), Some("t")));
+        assert!(!reuses(true, Some("t"), Some("u")));
+        assert!(!reuses(true, Some("t"), None));
+        assert!(!reuses(true, None, Some("t")));
+        assert!(!reuses(true, Some(""), Some("")));
+        assert!(
+            !reuses(false, Some("t"), Some("t")),
+            "a disabled [mcp] serves nothing, so its token unlocks nothing"
+        );
+    }
+
+    /// Both conflicts are reported, token first, worded as the refusals the
+    /// server and the settings modal show.
+    #[test]
+    fn conflicts_report_both_rules_in_their_own_words() {
+        let server = super::super::ServerConfig {
+            port: 7878,
             ..Default::default()
         };
-        assert!(mcp(true, Some("t")).reuses_admin_token(Some("t")));
-        assert!(!mcp(true, Some("t")).reuses_admin_token(Some("u")));
-        assert!(!mcp(true, Some("t")).reuses_admin_token(None));
-        assert!(!mcp(true, None).reuses_admin_token(Some("t")));
-        assert!(!mcp(true, Some("")).reuses_admin_token(Some("")));
-        assert!(
-            !mcp(false, Some("t")).reuses_admin_token(Some("t")),
-            "a disabled [mcp] serves nothing, so its token unlocks nothing"
+        let mcp = McpConfig {
+            enabled: true,
+            port: 7878,
+            token: Some("admin".into()),
+            ..Default::default()
+        };
+        let words: Vec<String> = mcp
+            .conflicts(&server, Some("admin"))
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "[mcp] token must differ from [server] token",
+                "[mcp] port must differ from [server] port (both are 7878)",
+            ]
         );
     }
 

@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use claude_commander_core::api::CommanderService;
-use claude_commander_core::config::{McpConfig, ServerConfig};
+use claude_commander_core::config::{McpConfig, McpConflict, ServerConfig};
 use tokio::task::JoinHandle;
 
 use crate::auth::AuthConfig;
@@ -98,26 +98,22 @@ pub enum StartError {
         addr: SocketAddr,
         source: std::io::Error,
     },
-    /// `[mcp] token` is the same as the admin `[server]` token. The MCP token
-    /// is handed to third parties, so sharing it would hand them the whole API.
-    McpTokenReusesAdminToken,
     /// `[mcp]` is enabled with no `[mcp] token`: in practice one
     /// [`settle_mcp_token`] generated but could not save. A per-run token
     /// nobody was shown is useless to a connector, and off loopback it would
     /// guard a LAN-reachable port with a secret the operator cannot read, so
     /// the listener is refused rather than started with one.
     McpTokenMissing,
-    /// `[mcp] port` is the `[server] port`. The MCP listener exists to be a
-    /// separate port, one a tunnel can be pointed at without reaching the API.
-    McpPortIsServerPort(u16),
+    /// `[mcp]` breaks a rule against `[server]` (core's
+    /// [`McpConfig::conflicts`]): it reuses the admin token or the API's port.
+    McpConflict(McpConflict),
 }
 
-/// The fixed openings of the MCP refusals' messages, which `docs/mcp.md`'s
-/// troubleshooting table quotes (pinned by a test, so the two cannot drift).
+/// The fixed opening of the missing-token refusal, which `docs/mcp.md`'s
+/// troubleshooting table quotes (pinned by a test, so the two cannot drift;
+/// the conflicts' openings are [`McpConflict::rule`]).
 const MCP_TOKEN_MISSING: &str =
     "[mcp] is enabled but [mcp] token is not set, so the MCP listener was not started";
-const MCP_TOKEN_REUSED: &str = "[mcp] token must differ from [server] token";
-const MCP_PORT_REUSED: &str = "[mcp] port must differ from [server] port";
 
 impl std::fmt::Display for StartError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -131,12 +127,12 @@ impl std::fmt::Display for StartError {
                 "{MCP_TOKEN_MISSING}. Set [mcp] token, or make config.toml writable and \
                  restart so one is generated and saved."
             ),
-            Self::McpTokenReusesAdminToken => write!(
+            Self::McpConflict(conflict @ McpConflict::Token) => write!(
                 f,
-                "{MCP_TOKEN_REUSED}: the MCP token is given to third-party connectors and \
+                "{conflict}: the MCP token is given to third-party connectors and \
                  must not unlock the full API"
             ),
-            Self::McpPortIsServerPort(port) => write!(f, "{MCP_PORT_REUSED} (both are {port})"),
+            Self::McpConflict(conflict @ McpConflict::Port(_)) => write!(f, "{conflict}"),
         }
     }
 }
@@ -144,10 +140,7 @@ impl std::fmt::Display for StartError {
 impl std::error::Error for StartError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::UnauthenticatedBind(_)
-            | Self::McpTokenReusesAdminToken
-            | Self::McpTokenMissing
-            | Self::McpPortIsServerPort(_) => None,
+            Self::UnauthenticatedBind(_) | Self::McpTokenMissing | Self::McpConflict(_) => None,
             Self::Bind { source, .. } => Some(source),
         }
     }
@@ -381,11 +374,8 @@ pub fn mcp_preflight(
         AuthConfig::Token(admin) => Some(admin.as_str()),
         AuthConfig::Disabled => None,
     };
-    if mcp.reuses_admin_token(admin) {
-        return Err(StartError::McpTokenReusesAdminToken);
-    }
-    if let Some(port) = mcp.port_conflict(server) {
-        return Err(StartError::McpPortIsServerPort(port));
+    if let Some(&conflict) = mcp.conflicts(server, admin).first() {
+        return Err(StartError::McpConflict(conflict));
     }
     Ok(Some(AuthConfig::Token(token.to_string())))
 }
@@ -952,13 +942,13 @@ mod tests {
         ));
         assert!(matches!(
             preflight(&mcp_cfg("admin")),
-            Err(StartError::McpTokenReusesAdminToken)
+            Err(StartError::McpConflict(McpConflict::Token))
         ));
         let mut same_port = mcp_cfg("mcp-token");
         same_port.port = 7878;
         assert!(matches!(
             preflight(&same_port),
-            Err(StartError::McpPortIsServerPort(7878))
+            Err(StartError::McpConflict(McpConflict::Port(7878)))
         ));
 
         assert!(matches!(
@@ -977,7 +967,7 @@ mod tests {
         let state = crate::handlers::test_support::test_state(&dir);
         let err = mcp_refusal(state.service.clone(), &api_cfg(), &mcp_cfg("admin")).await;
         assert!(
-            matches!(err, StartError::McpTokenReusesAdminToken),
+            matches!(err, StartError::McpConflict(McpConflict::Token)),
             "{err:?}"
         );
     }
@@ -1017,10 +1007,13 @@ mod tests {
         mcp.port = port;
         let err = mcp_refusal(state.service.clone(), &api, &mcp).await;
         assert!(
-            matches!(err, StartError::McpPortIsServerPort(p) if p == port),
+            matches!(err, StartError::McpConflict(McpConflict::Port(p)) if p == port),
             "{err:?}"
         );
-        assert!(err.to_string().starts_with(MCP_PORT_REUSED), "{err}");
+        assert!(
+            err.to_string().starts_with(McpConflict::Port(port).rule()),
+            "{err}"
+        );
     }
 
     /// End to end over real HTTP, as a client would: initialize, then call the
@@ -1292,8 +1285,8 @@ mod tests {
         };
         for quoted in [
             MCP_TOKEN_MISSING,
-            MCP_TOKEN_REUSED,
-            MCP_PORT_REUSED,
+            McpConflict::Token.rule(),
+            McpConflict::Port(0).rule(),
             "serving MCP on",
             "MCP request refused: Host",
         ] {

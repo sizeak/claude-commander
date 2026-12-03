@@ -3,7 +3,7 @@
 use super::colour_picker::PickerOutcome;
 use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
-use claude_commander_core::config::{McpConfig, ServerConfig};
+use claude_commander_core::config::{McpConfig, McpConflict, ServerConfig};
 
 /// Shown in the Server tab's Bearer Token row in place of the token itself, which
 /// is operator-equivalent and must not be on screen during a screen-share. Also
@@ -1824,7 +1824,7 @@ impl App {
             .into_iter()
             .find(|p| !before.contains(p))
         {
-            self.set_status_message(problem, 4);
+            self.set_status_message(problem.to_string(), 4);
             return false;
         }
         self.config.server = server;
@@ -3797,22 +3797,12 @@ fn parse_csv_list(value: &str) -> Vec<String> {
         .collect()
 }
 
-/// Why the server would refuse to start MCP from these tables, worded as its
-/// `StartError`s are: the rules themselves are core's
-/// ([`McpConfig::port_conflict`], [`McpConfig::reuses_admin_token`]), shared
-/// with the server's `mcp_preflight`, so the modal and the server cannot
-/// disagree about what is refused.
-fn server_table_problems(server: &ServerConfig, mcp: &McpConfig) -> Vec<String> {
-    let mut problems = Vec::new();
-    if let Some(port) = mcp.port_conflict(server) {
-        problems.push(format!(
-            "[mcp] port must differ from [server] port (both are {port})"
-        ));
-    }
-    if mcp.reuses_admin_token(server.token.as_deref()) {
-        problems.push("[mcp] token must differ from [server] token".to_string());
-    }
-    problems
+/// Why the server would refuse to start MCP from these tables. The rule and
+/// its wording are core's ([`McpConfig::conflicts`]), shared with the server's
+/// `mcp_preflight`, so the modal and the server cannot disagree about what is
+/// refused.
+fn server_table_problems(server: &ServerConfig, mcp: &McpConfig) -> Vec<McpConflict> {
+    mcp.conflicts(server, server.token.as_deref())
 }
 
 #[cfg(test)]
