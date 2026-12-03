@@ -7,18 +7,41 @@
 //! module owns only the MCP tools' wording.
 //!
 //! An ambiguous name is answered with a "did you mean" list rather than a
-//! guess: these tools read state today, and will act on it later.
+//! guess: these tools read state today, and will act on it later. A name only
+//! the fuzzy tier matched does resolve, but the answer opens by saying which
+//! session it was taken to mean, so a wrong guess is heard rather than relayed
+//! as fact.
 
 use claude_commander_protocol::api::SessionInfo;
 use claude_commander_viewmodel::resolve::{Resolution, resolve_session};
 
 use super::format::join_shown;
 
+/// A session a tool's name resolved to.
+#[derive(Debug)]
+pub struct Resolved {
+    pub info: SessionInfo,
+    /// For a guessed (fuzzy-only) match, the sentence naming the session the
+    /// query was taken to mean, said before the tool's answer.
+    pub note: Option<String>,
+}
+
 /// Resolve `query` against `sessions`: the one session it names, or the tool
 /// answer for a name that matched none or several.
-pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<SessionInfo, String> {
+pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<Resolved, String> {
     match resolve_session(sessions, query) {
-        Resolution::Found(info) => Ok(info.clone()),
+        Resolution::Found(info) => Ok(Resolved {
+            info: info.clone(),
+            note: None,
+        }),
+        Resolution::Guessed(info) => Ok(Resolved {
+            info: info.clone(),
+            note: Some(format!(
+                "Taking \"{}\" to mean {}.",
+                query.trim(),
+                info.title
+            )),
+        }),
         Resolution::NotFound => Err(format!(
             "No session matches \"{query}\". Use list_sessions to see what is running."
         )),
@@ -52,7 +75,7 @@ mod tests {
     #[test]
     fn a_unique_name_resolves_to_its_session() {
         let found = resolve(&fixture(), "mcp server").unwrap();
-        assert_eq!(found.title, "MCP server");
+        assert_eq!(found.info.title, "MCP server");
     }
 
     #[test]
@@ -73,6 +96,19 @@ mod tests {
         let msg = resolve(&many, "thing").unwrap_err();
         assert!(msg.contains("thing 3 (p), thing 4 (p) or 4 more?"), "{msg}");
         assert!(!msg.contains("thing 5"), "{msg}");
+    }
+
+    /// A name only the fuzzy tier matched resolves, but the answer says which
+    /// session it was taken to mean; a confident match carries no such note.
+    #[test]
+    fn a_guessed_name_says_what_it_was_taken_to_mean() {
+        let guessed = resolve(&fixture(), "mcp srvr").unwrap();
+        assert_eq!(guessed.info.title, "MCP server");
+        assert_eq!(
+            guessed.note.as_deref(),
+            Some("Taking \"mcp srvr\" to mean MCP server.")
+        );
+        assert!(resolve(&fixture(), "mcp server").unwrap().note.is_none());
     }
 
     #[test]

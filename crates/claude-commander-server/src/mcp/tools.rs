@@ -22,7 +22,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::format;
-use super::resolve::resolve;
+use super::resolve::{Resolved, resolve};
 
 /// What the server tells a connecting model about itself.
 const INSTRUCTIONS: &str = "\
@@ -83,10 +83,25 @@ impl CommanderMcp {
         }
     }
 
-    /// Resolve a name, or the tool answer explaining why it did not resolve.
-    async fn session(&self, name: &str) -> Answer<SessionInfo> {
-        let sessions = tool_err(self.service.list_sessions(true).await, "look up sessions")?;
-        resolve(&sessions, name).map_err(|message| text(message, None))
+    /// Answer a question about the session `name` resolves to: `body`'s answer
+    /// (early or final) for it, or why the name did not resolve. A guessed name
+    /// is said back first ("Taking … to mean …"), whatever `body` answers.
+    async fn about_session<F, Fut>(&self, name: &str, body: F) -> Result<CallToolResult, ErrorData>
+    where
+        F: FnOnce(SessionInfo) -> Fut,
+        Fut: Future<Output = Answer>,
+    {
+        answer(async {
+            let sessions = tool_err(self.service.list_sessions(true).await, "look up sessions")?;
+            let Resolved { info, note } =
+                resolve(&sessions, name).map_err(|message| text(message, None))?;
+            let mut result = body(info).await.unwrap_or_else(|early| early);
+            if let Some(note) = note {
+                result.content.insert(0, ContentBlock::text(note));
+            }
+            Ok(result)
+        })
+        .await
     }
 }
 
@@ -169,8 +184,7 @@ impl CommanderMcp {
         &self,
         Parameters(SessionArgs { name }): Parameters<SessionArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        answer(async {
-            let info = self.session(&name).await?;
+        self.about_session(&name, |info| async move {
             // The agent state is the cached one `overview` and `list_sessions`
             // report, so the three tools agree about the same session.
             let (states, stat) = tokio::join!(
@@ -192,8 +206,7 @@ impl CommanderMcp {
         &self,
         Parameters(OutputArgs { name, lines }): Parameters<OutputArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        answer(async {
-            let info = self.session(&name).await?;
+        self.about_session(&name, |info| async move {
             if !info.status.is_active() {
                 return Ok(text(
                     format!("{} is stopped, so it has no live output.", info.title),
@@ -236,8 +249,7 @@ impl CommanderMcp {
         &self,
         Parameters(DiffArgs { name, full }): Parameters<DiffArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        answer(async {
-            let info = self.session(&name).await?;
+        self.about_session(&name, |info| async move {
             let what = format!("diff {}", info.title);
             // Both forms read the review base and count untracked files, so
             // "1 file changed" and the diff itself always describe one change.
@@ -427,6 +439,35 @@ mod tests {
 
         let missing = get("nothing like it").await;
         assert!(missing.contains("No session matches"), "{missing}");
+    }
+
+    /// A name the tools resolved by guessing is named back before the answer,
+    /// in every tool that takes a session name — including an early answer.
+    #[tokio::test]
+    async fn a_guessed_session_is_named_before_the_answer() {
+        let dir = TempDir::new().unwrap();
+        let mcp = seeded(&dir, &["MCP server", "Login bug"]);
+        let detail = body(
+            &mcp.get_session(Parameters(SessionArgs {
+                name: "mcp srvr".into(),
+            }))
+            .await
+            .unwrap(),
+        );
+        assert!(
+            detail.starts_with("Taking \"mcp srvr\" to mean MCP server.\nMCP server"),
+            "{detail}"
+        );
+        let output = body(
+            &mcp.read_session_output(Parameters(OutputArgs {
+                name: "mcp srvr".into(),
+                lines: None,
+            }))
+            .await
+            .unwrap(),
+        );
+        assert!(output.starts_with("Taking \"mcp srvr\""), "{output}");
+        assert!(output.ends_with("has no live output."), "{output}");
     }
 
     #[tokio::test]

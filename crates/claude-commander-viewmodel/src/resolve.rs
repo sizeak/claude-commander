@@ -10,11 +10,14 @@
 //!    like an id (see [`looks_like_id`]), so a word never prefix-matches one.
 //! 3. **Normalised equality** — title or branch equal once case and
 //!    punctuation are ignored ("mcp-server" ≡ "MCP server").
-//! 4. **All words** — every word of the query appears in the title or branch.
+//! 4. **All words** — every word of the query starts a word of the title or
+//!    branch ("auth" finds "Auth refactor"; "test" does not find "Contest").
 //! 5. **Fuzzy** — [`fuzzy_score`](crate::query::fuzzy_score), the scorer the
 //!    TUI palette and the Flutter client rank sessions with, over the title and
 //!    branch (not the program, which names the agent rather than the session).
-//!    The best score wins; only matches tied with it are ambiguous.
+//!    Only for a query of at least three characters. The best score wins, as a
+//!    [`Resolution::Guessed`] the caller should name; only matches tied with it
+//!    are ambiguous.
 //!
 //! Every tier runs over one session list rather than through core's lookups,
 //! because core's answer an id prefix with the first match in `HashMap` order
@@ -32,10 +35,18 @@ use crate::query::fuzzy_score;
 /// How many candidates an ambiguous resolution offers.
 pub const MAX_CANDIDATES: usize = 5;
 
+/// The fewest characters (ignoring spaces and punctuation) a query needs before
+/// the fuzzy tier will guess from it.
+const MIN_FUZZY_CHARS: usize = 3;
+
 /// The outcome of resolving a session name.
 #[derive(Debug)]
 pub enum Resolution<'a> {
     Found(&'a SessionInfo),
+    /// Only the fuzzy tier matched, and this session scored best: a likely
+    /// answer, but a guess, so a caller should say which session it took the
+    /// name to mean.
+    Guessed(&'a SessionInfo),
     /// Several sessions match equally well — in the fuzzy tier, several tie
     /// for the best score.
     Ambiguous {
@@ -133,17 +144,28 @@ fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a>
         return r;
     }
 
+    // Each query word must start a word of the title or branch: "auth" finds
+    // "Authentication flow", but "test" does not find "Contest page".
     let words: Vec<&str> = q.split(' ').collect();
     let all_words = fields
         .iter()
         .filter(|(_, f)| {
-            let hay = f.join(" ");
-            words.iter().all(|w| hay.contains(w))
+            words.iter().all(|w| {
+                f.iter()
+                    .flat_map(|field| field.split(' '))
+                    .any(|token| token.starts_with(w))
+            })
         })
         .map(|(s, _)| *s)
         .collect();
     if let Some(r) = Resolution::from_matches(all_words) {
         return r;
+    }
+
+    // A query this short is a subsequence of nearly every name, so a fuzzy
+    // match on it would be noise rather than a guess.
+    if q.chars().filter(|c| *c != ' ').count() < MIN_FUZZY_CHARS {
+        return Resolution::NotFound;
     }
 
     // The fields are normalised like the query, so a spoken "web terminal"
@@ -170,7 +192,10 @@ fn resolve_loose<'a>(sessions: &'a [SessionInfo], query: &str) -> Resolution<'a>
         .filter(|(score, _)| *score == best)
         .map(|(_, s)| s)
         .collect();
-    Resolution::from_matches(tied).unwrap_or(Resolution::NotFound)
+    match Resolution::from_matches(tied) {
+        Some(Resolution::Found(s)) => Resolution::Guessed(s),
+        other => other.unwrap_or(Resolution::NotFound),
+    }
 }
 
 /// The projects whose name contains `query`, case-insensitively, in the order
@@ -231,7 +256,7 @@ mod tests {
 
     fn titles(r: &Resolution) -> Vec<String> {
         match r {
-            Resolution::Found(s) => vec![s.title.clone()],
+            Resolution::Found(s) | Resolution::Guessed(s) => vec![s.title.clone()],
             Resolution::Ambiguous { candidates, .. } => {
                 candidates.iter().map(|s| s.title.clone()).collect()
             }
@@ -287,6 +312,7 @@ mod tests {
         // Not a word match ("termnl" is a subsequence of "terminal").
         let sessions = fixture();
         let r = resolve_session(&sessions, "termnl resize");
+        assert!(matches!(r, Resolution::Guessed(_)), "{r:?}");
         assert_eq!(titles(&r), ["Fix web terminal resize"], "{r:?}");
     }
 
@@ -316,7 +342,7 @@ mod tests {
         assert_ne!(score(a), score(b));
         let best = if score(a) > score(b) { a } else { b };
         let r = resolve_session(&sessions, "srvr");
-        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert!(matches!(r, Resolution::Guessed(_)), "{r:?}");
         assert_eq!(titles(&r), [best]);
     }
 
@@ -329,6 +355,41 @@ mod tests {
         let mut t = titles(&r);
         t.sort();
         assert_eq!(t, ["alpha one", "alpha two"]);
+    }
+
+    /// A query of one or two characters is a subsequence of almost anything,
+    /// so the fuzzy tier does not guess from it.
+    #[test]
+    fn a_short_query_is_never_guessed() {
+        let sessions = [info("MCP server")];
+        for query in ["ms", "sv"] {
+            let r = resolve_session(&sessions, query);
+            assert!(matches!(r, Resolution::NotFound), "{query}: {r:?}");
+        }
+        // Three characters is enough.
+        let r = resolve_session(&sessions, "mcs");
+        assert!(matches!(r, Resolution::Guessed(_)), "{r:?}");
+    }
+
+    /// The all-words tier matches each word at the start of a word, not
+    /// anywhere: "test" is not in "Contest page", but "auth" does start
+    /// "authentication".
+    #[test]
+    fn words_match_at_word_starts() {
+        let sessions = [info("Contest page"), info("Test runner")];
+        let r = resolve_session(&sessions, "test");
+        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert_eq!(titles(&r), ["Test runner"]);
+
+        let sessions = [info("Authentication flow"), info("Unrelated")];
+        let r = resolve_session(&sessions, "auth");
+        assert!(matches!(r, Resolution::Found(_)), "{r:?}");
+        assert_eq!(titles(&r), ["Authentication flow"]);
+        let sessions = [info("Auth refactor"), info("Unrelated")];
+        assert_eq!(
+            titles(&resolve_session(&sessions, "auth")),
+            ["Auth refactor"]
+        );
     }
 
     #[test]
