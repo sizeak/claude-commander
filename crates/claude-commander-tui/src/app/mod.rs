@@ -1183,20 +1183,42 @@ pub enum SettingsEditing {
 /// only when the display text isn't the stored value — e.g. a microphone's
 /// friendly name (label) versus its stable device id (value). For simple enum
 /// pickers use [`PickerOption::plain`], where the two are the same.
+///
+/// A `None` value is the "nothing set" entry (the microphone's system
+/// default), typed rather than spelled: a real value that happens to read like
+/// a placeholder — a device whose id is `(default)` — is still that value.
 #[derive(Debug, Clone)]
 pub struct PickerOption {
     pub label: String,
-    pub value: String,
+    pub value: Option<String>,
 }
 
 impl PickerOption {
+    /// A picker entry committing `value` while showing `label`.
+    pub fn new(label: impl Into<String>, value: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            value: Some(value.into()),
+        }
+    }
+
     /// A picker entry whose committed value is the same as its display label.
     pub fn plain(text: impl Into<String>) -> Self {
         let text = text.into();
+        Self::new(text.clone(), text)
+    }
+
+    /// The entry that unsets the setting, shown as `label`.
+    pub fn unset(label: impl Into<String>) -> Self {
         Self {
-            label: text.clone(),
-            value: text,
+            label: label.into(),
+            value: None,
         }
+    }
+
+    /// Whether this entry commits `value`.
+    pub fn is(&self, value: &str) -> bool {
+        self.value.as_deref() == Some(value)
     }
 }
 

@@ -368,7 +368,9 @@ state_sync_interval_ms = 2000
 # bind = "127.0.0.1"             # "0.0.0.0" to accept clients from the LAN
 # port = 7878
 # token = "..."                  # generated and written here on first serve
-# cors_allowed_origins = []      # origins a browser may call /api from
+# cors_allowed_origins = []      # origins a browser may call /api from, exactly as it sends
+#                                # them: "https://app.example.com" — lower case, no path or
+#                                # trailing slash (any other shape never matches)
 
 # MCP listener: Commander's sessions as tools for an MCP client (Claude, Claude
 # Code). Runs only while the server above runs. See docs/mcp.md.

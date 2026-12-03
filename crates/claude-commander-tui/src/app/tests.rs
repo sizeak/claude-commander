@@ -1344,6 +1344,148 @@ fn mcp_allowed_hosts_refuses_entries_no_host_can_match() {
     assert_eq!(app.config.mcp.allowed_hosts, ["a.example", "[::1]:8080"]);
 }
 
+/// A CORS entry no browser `Origin` can equal — pasted placeholder text, a
+/// trailing slash or path, a missing scheme, upper case — is refused with a
+/// status message and nothing is saved. The rule is core's
+/// `invalid_cors_origin`.
+#[test]
+fn cors_origins_refuse_entries_no_origin_can_match() {
+    let mut app = make_test_app();
+    app.config.server.cors_allowed_origins = vec!["http://localhost:3000".into()];
+    for bad in [
+        "(none)",
+        "http://localhost:3000/",
+        "https://cc.example.com/app",
+        "localhost:3000",
+        "http://localhost:3000, cc.example.com",
+        "HTTPS://CC.example.com",
+        "http://user@cc.example.com",
+    ] {
+        app.ui_state.status_message = None;
+        app.apply_settings_edit(SettingsTab::Server, "server_cors_allowed_origins", bad);
+        assert_eq!(
+            app.config.server.cors_allowed_origins,
+            ["http://localhost:3000"],
+            "{bad}"
+        );
+        let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+        assert!(msg.starts_with("Not an origin: "), "{bad}: {msg}");
+    }
+    app.apply_settings_edit(
+        SettingsTab::Server,
+        "server_cors_allowed_origins",
+        "https://cc.example.com, http://[::1]:5173",
+    );
+    assert_eq!(
+        app.config.server.cors_allowed_origins,
+        ["https://cc.example.com", "http://[::1]:5173"]
+    );
+    // Blank still means "no origins", the row's placeholder.
+    app.apply_settings_edit(SettingsTab::Server, "server_cors_allowed_origins", "  ");
+    assert!(app.config.server.cors_allowed_origins.is_empty());
+}
+
+/// A WIP-limit typo is refused, not read as "unlimited": the limit is kept
+/// and a status message says why. Only a blank submit unsets it.
+#[test]
+fn in_progress_limit_refuses_a_typo_and_keeps_the_limit() {
+    let mut app = make_test_app();
+    app.config.in_progress_limit = Some(3);
+    for bad in ["abc", "0", "-2", "3.5", "(unlimited)"] {
+        app.ui_state.status_message = None;
+        app.apply_settings_edit(SettingsTab::General, "in_progress_limit", bad);
+        assert_eq!(app.config.in_progress_limit, Some(3), "{bad}");
+        let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+        assert!(msg.contains(bad), "{bad}: {msg}");
+    }
+    app.apply_settings_edit(SettingsTab::General, "in_progress_limit", " 5 ");
+    assert_eq!(app.config.in_progress_limit, Some(5));
+    app.apply_settings_edit(SettingsTab::General, "in_progress_limit", "");
+    assert_eq!(app.config.in_progress_limit, None);
+}
+
+/// Every optional row showing its placeholder — the directory rows, the WIP
+/// limit, the CORS list — opens an empty editor, so typing over `(default)`
+/// cannot save `(default)/x` as a relative path.
+#[tokio::test]
+async fn optional_rows_open_empty_over_their_placeholder() {
+    let mut app = make_test_app();
+    app.config.worktrees_dir = None;
+    app.config.projects_dir = None;
+    app.config.commander_dir = None;
+    app.config.in_progress_limit = None;
+    app.config.server.cors_allowed_origins.clear();
+    for (tab, key) in [
+        (SettingsTab::General, "worktrees_dir"),
+        (SettingsTab::General, "projects_dir"),
+        (SettingsTab::General, "commander_dir"),
+        (SettingsTab::General, "in_progress_limit"),
+        (SettingsTab::Server, "server_cors_allowed_origins"),
+    ] {
+        assert_eq!(
+            open_settings_text_editor(&mut app, tab, key).await,
+            "",
+            "{key}"
+        );
+        app.ui_state.modal = Modal::None;
+    }
+}
+
+/// The microphone picker's "system default" entry is a typed `None`, not the
+/// string `(default)`: a device whose real id is spelled `(default)` is kept
+/// as that device, both when stored and when the picker is opened and
+/// committed over it.
+#[tokio::test]
+async fn microphone_named_like_the_default_is_not_the_default() {
+    use crate::app::{SettingsEditing, SettingsState};
+    use crossterm::event::KeyCode;
+
+    let mut app = make_test_app();
+    app.apply_settings_edit(SettingsTab::Voice, "stt_input_device", "(default)");
+    assert_eq!(app.config.stt.input_device.as_deref(), Some("(default)"));
+
+    let rows = app.build_settings_rows(SettingsTab::Voice);
+    let selected_row = rows
+        .iter()
+        .position(|r| r.field_key == "stt_input_device")
+        .unwrap();
+    assert!(!rows[selected_row].placeholder, "a set device is a value");
+    app.ui_state.modal = Modal::Settings(SettingsState {
+        tab: SettingsTab::Voice,
+        selected_row,
+        editing: None,
+        rows,
+        sections_state: Default::default(),
+        workspaces_state: Default::default(),
+        programs_state: Default::default(),
+        theme_scope: Default::default(),
+        search: None,
+    });
+    feed_programs_key(&mut app, KeyCode::Enter).await;
+    let Modal::Settings(s) = &app.ui_state.modal else {
+        panic!("expected a settings modal");
+    };
+    let Some(SettingsEditing::OptionPicker { options, selected }) = &s.editing else {
+        panic!("expected the microphone picker, got {:?}", s.editing);
+    };
+    assert_eq!(options[0].value, None, "the default entry carries no id");
+    assert_eq!(options[*selected].value.as_deref(), Some("(default)"));
+    // Committing the preselected entry keeps the device.
+    feed_programs_key(&mut app, KeyCode::Enter).await;
+    assert_eq!(app.config.stt.input_device.as_deref(), Some("(default)"));
+
+    // And unsetting still reads as the default, shown as a placeholder.
+    app.apply_settings_edit(SettingsTab::Voice, "stt_input_device", "");
+    assert_eq!(app.config.stt.input_device, None);
+    let row = app
+        .build_settings_rows(SettingsTab::Voice)
+        .into_iter()
+        .find(|r| r.field_key == "stt_input_device")
+        .unwrap();
+    assert!(row.placeholder);
+    assert_eq!(row.text_value(), "(default)");
+}
+
 #[test]
 fn mcp_settings_reject_bad_values_without_changing_config() {
     let mut app = make_test_app();
@@ -12566,7 +12708,7 @@ mod workspaces {
         };
         assert_eq!(options[0].label, "(usual)");
         assert!(options.iter().all(|o| o.label != "(auto)"));
-        let lcars = options.iter().position(|o| o.value == "lcars").unwrap();
+        let lcars = options.iter().position(|o| o.is("lcars")).unwrap();
         for _ in 0..lcars {
             feed(&mut app, KeyCode::Char('j')).await;
         }

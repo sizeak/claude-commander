@@ -9,6 +9,7 @@ use axum::{
     middleware::from_fn_with_state,
     routing::{any, delete, get, post, put},
 };
+use claude_commander_core::config::invalid_cors_origin;
 use tower_http::{
     catch_panic::CatchPanicLayer,
     cors::{AllowOrigin, CorsLayer},
@@ -37,8 +38,17 @@ async fn api_not_found() -> axum::response::Response {
 /// `Access-Control-Allow-Origin` header is ever emitted, so browsers block
 /// cross-origin reads. A non-empty allowlist permits exactly those origins
 /// (each parsed to a `HeaderValue`; unparseable entries are dropped with a
-/// warning), plus the methods/headers our API actually uses.
+/// warning), plus the methods/headers our API actually uses. An entry that
+/// parses but cannot equal any browser's `Origin` (core's
+/// `invalid_cors_origin`, the rule the settings modal refuses by) is kept but
+/// warned about, as `[mcp] allowed_hosts` entries are.
 fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
+    for bad in allowed_origins.iter().filter(|o| invalid_cors_origin(o)) {
+        warn!(
+            "CORS origin {bad:?} is not scheme://host[:port] as a browser sends it \
+             and will never match a request"
+        );
+    }
     let origins: Vec<HeaderValue> = allowed_origins
         .iter()
         .filter_map(|o| match HeaderValue::from_str(o) {

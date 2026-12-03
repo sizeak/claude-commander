@@ -4,7 +4,7 @@ use super::colour_picker::PickerOutcome;
 use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
 use claude_commander_core::config::{
-    McpConfig, ServerConfig, default_allowed_hosts, invalid_allowed_host,
+    McpConfig, ServerConfig, default_allowed_hosts, invalid_allowed_host, invalid_cors_origin,
 };
 
 impl App {
@@ -17,18 +17,18 @@ impl App {
     }
 
     /// Friendly display label for the currently-selected STT microphone: the
-    /// cached device's label, `(default)` when unset, or the raw id tagged
-    /// `(not connected)` when the configured device isn't currently present.
-    fn input_device_label(&self) -> String {
-        match self.config.stt.input_device.as_deref() {
-            None => "(default)".to_string(),
-            Some(id) => self
-                .stt_input_devices
+    /// cached device's label, or the raw id tagged `(not connected)` when the
+    /// configured device isn't currently present. `None` when unset (the
+    /// system default), which the row shows as its placeholder.
+    fn input_device_label(&self) -> Option<String> {
+        let id = self.config.stt.input_device.as_deref()?;
+        Some(
+            self.stt_input_devices
                 .iter()
                 .find(|d| d.id == id)
                 .map(|d| d.label.clone())
                 .unwrap_or_else(|| format!("{id} (not connected)")),
-        }
+        )
     }
 
     pub(super) fn build_settings_rows(&self, tab: SettingsTab) -> Vec<SettingsRow> {
@@ -249,7 +249,12 @@ impl App {
                         "stt_language",
                     ),
                     SettingsRow::optional_text("Prompt", s.prompt.clone(), "(none)", "stt_prompt"),
-                    SettingsRow::text("Microphone", self.input_device_label(), "stt_input_device"),
+                    SettingsRow::optional_text(
+                        "Microphone",
+                        self.input_device_label(),
+                        "(default)",
+                        "stt_input_device",
+                    ),
                     SettingsRow::toggle(
                         if self.pause_media_needs_restart() {
                             "Pause Media While Recording (restart to apply)"
@@ -665,7 +670,7 @@ impl App {
         let scope = self.effective_theme_scope(&state.theme_scope);
         state.theme_scope = scope.clone();
         let picker_of = |options: Vec<PickerOption>, current: &str| {
-            let selected = options.iter().position(|o| o.value == current).unwrap_or(0);
+            let selected = options.iter().position(|o| o.is(current)).unwrap_or(0);
             SettingsEditing::OptionPicker { options, selected }
         };
         match field_key.as_str() {
@@ -673,15 +678,17 @@ impl App {
                 let merged = self.merged_workspaces();
                 let mut options: Vec<PickerOption> = merged
                     .iter()
-                    .map(|w| PickerOption {
-                        label: w.label.clone(),
-                        value: theme_scope_value(&ThemeScope::Workspace(w.name.clone())),
+                    .map(|w| {
+                        PickerOption::new(
+                            w.label.clone(),
+                            theme_scope_value(&ThemeScope::Workspace(w.name.clone())),
+                        )
                     })
                     .collect();
-                options.push(PickerOption {
-                    label: theme_scope_label(&ThemeScope::Usual, &merged),
-                    value: theme_scope_value(&ThemeScope::Usual),
-                });
+                options.push(PickerOption::new(
+                    theme_scope_label(&ThemeScope::Usual, &merged),
+                    theme_scope_value(&ThemeScope::Usual),
+                ));
                 state.editing = Some(picker_of(options, &theme_scope_value(&scope)));
             }
             "theme_reset" => {
@@ -1496,11 +1503,22 @@ impl App {
                 "commander_dir" => {
                     self.config.commander_dir = non_blank(value).map(PathBuf::from);
                 }
-                "in_progress_limit" => {
-                    self.config.in_progress_limit = non_blank(value)
-                        .and_then(|v| v.parse::<u32>().ok())
-                        .filter(|&n| n > 0);
-                }
+                // Blank unsets the limit; anything else must be a positive
+                // whole number. A typo is refused rather than read as
+                // "unlimited", which would drop the limit without a word.
+                "in_progress_limit" => match non_blank(value) {
+                    None => self.config.in_progress_limit = None,
+                    Some(v) => match v.trim().parse::<u32>() {
+                        Ok(n) if n > 0 => self.config.in_progress_limit = Some(n),
+                        _ => {
+                            self.set_status_message(
+                                format!("Not a positive whole number: {}", v.trim()),
+                                4,
+                            );
+                            return;
+                        }
+                    },
+                },
                 _ => {}
             },
             SettingsTab::Voice => match field_key {
@@ -1548,14 +1566,10 @@ impl App {
                 "stt_prompt" => {
                     self.config.stt.prompt = non_blank(value).map(str::to_string);
                 }
+                // The picker's default entry commits blank (a `None` value), so
+                // no device id — even one spelled `(default)` — means "default".
                 "stt_input_device" => {
-                    let v = value.trim();
-                    self.config.stt.input_device =
-                        if v.is_empty() || v == "(default)" || v == "(auto)" {
-                            None
-                        } else {
-                            Some(v.to_string())
-                        };
+                    self.config.stt.input_device = non_blank(value).map(|v| v.trim().to_string());
                 }
                 "stt_dictation_submit" => {
                     // The picker passes the human label; config/tests use tokens.
@@ -1680,8 +1694,16 @@ impl App {
                         }
                         server.token = Some(trimmed.to_string());
                     }
+                    // Each entry must be an origin a browser can send — core's
+                    // `invalid_cors_origin` owns that rule — or it is refused
+                    // rather than stored as one that never matches.
                     "server_cors_allowed_origins" => {
-                        server.cors_allowed_origins = parse_csv_list(value);
+                        let origins = parse_csv_list(value);
+                        if let Some(bad) = origins.iter().find(|o| invalid_cors_origin(o)) {
+                            self.set_status_message(format!("Not an origin: {bad}"), 4);
+                            return;
+                        }
+                        server.cors_allowed_origins = origins;
                     }
                     _ => {
                         warn!("Unknown server setting: {}", field_key);
@@ -1930,7 +1952,9 @@ impl App {
                     KeyCode::Enter => {
                         // Commit the entry's value (the display label and stored
                         // value differ only for the mic picker's device ids).
-                        let chosen = options[*selected].value.clone();
+                        // The unset entry commits as blank, which every
+                        // optional row reads as "unset".
+                        let chosen = options[*selected].value.clone().unwrap_or_default();
                         let field_key = state.rows[state.selected_row].field_key.clone();
                         // Treat "(auto)" as empty string for apply_settings_edit
                         let val = if chosen == "(auto)" {
@@ -2056,7 +2080,7 @@ impl App {
                                 let current_value = state.rows[state.selected_row].text_value();
                                 let selected = options
                                     .iter()
-                                    .position(|o| o.value == current_value)
+                                    .position(|o| o.is(current_value))
                                     .unwrap_or(0);
                                 state.editing =
                                     Some(SettingsEditing::OptionPicker { options, selected });
@@ -2073,45 +2097,38 @@ impl App {
                                 let current_value = state.rows[state.selected_row].text_value();
                                 let selected = options
                                     .iter()
-                                    .position(|o| o.value == current_value)
+                                    .position(|o| o.is(current_value))
                                     .unwrap_or(0);
                                 state.editing =
                                     Some(SettingsEditing::OptionPicker { options, selected });
                             } else if field_key == "stt_input_device" {
                                 // Inline option picker for the microphone: each entry
                                 // shows a friendly label but commits the stable device
-                                // id. "(default)" comes first for the system default.
+                                // id. The system default comes first, as a `None`
+                                // value rather than a spelling a device could share.
                                 // Refresh the device cache so the list is current.
                                 self.refresh_input_devices();
-                                let mut options = vec![PickerOption::plain("(default)")];
-                                options.extend(self.stt_input_devices.iter().map(|d| {
-                                    PickerOption {
-                                        label: d.label.clone(),
-                                        value: d.id.clone(),
-                                    }
-                                }));
+                                let mut options = vec![PickerOption::unset("(default)")];
+                                options.extend(
+                                    self.stt_input_devices
+                                        .iter()
+                                        .map(|d| PickerOption::new(d.label.clone(), d.id.clone())),
+                                );
                                 // Preselect by the stored device id (the row shows
                                 // the friendly label, so read config directly).
-                                let current_id = self
-                                    .config
-                                    .stt
-                                    .input_device
-                                    .clone()
-                                    .unwrap_or_else(|| "(default)".into());
+                                let current = self.config.stt.input_device.clone();
                                 // Keep a configured-but-unplugged device selectable so
                                 // opening the picker doesn't silently reset it.
-                                if current_id != "(default)"
-                                    && !options.iter().any(|o| o.value == current_id)
+                                if let Some(id) = &current
+                                    && !options.iter().any(|o| o.is(id))
                                 {
-                                    options.push(PickerOption {
-                                        label: format!("{current_id} (not connected)"),
-                                        value: current_id.clone(),
-                                    });
+                                    options.push(PickerOption::new(
+                                        format!("{id} (not connected)"),
+                                        id.clone(),
+                                    ));
                                 }
-                                let selected = options
-                                    .iter()
-                                    .position(|o| o.value == current_id)
-                                    .unwrap_or(0);
+                                let selected =
+                                    options.iter().position(|o| o.value == current).unwrap_or(0);
                                 state.editing =
                                     Some(SettingsEditing::OptionPicker { options, selected });
                             } else {
@@ -3746,14 +3763,14 @@ fn csv_list(items: &[String]) -> Option<String> {
     (!items.is_empty()).then(|| items.join(", "))
 }
 
-/// Parse a comma-separated list setting as typed into its row. Blank entries
-/// are dropped, so a blank value is the empty list.
 /// An optional free-text row's submitted value, or `None` to unset it. Blank
 /// (empty or whitespace-only) means unset; anything else is kept verbatim.
 fn non_blank(value: &str) -> Option<&str> {
     (!value.trim().is_empty()).then_some(value)
 }
 
+/// Parse a comma-separated list setting as typed into its row. Blank entries
+/// are dropped, so a blank value is the empty list.
 fn parse_csv_list(value: &str) -> Vec<String> {
     value
         .split(',')

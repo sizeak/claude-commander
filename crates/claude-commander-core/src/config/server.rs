@@ -124,6 +124,47 @@ impl ServerConfig {
     }
 }
 
+impl ServerConfig {
+    /// The configured CORS origins that no browser request can match (see
+    /// [`invalid_cors_origin`]), in order.
+    pub fn invalid_cors_origins(&self) -> impl Iterator<Item = &str> {
+        self.cors_allowed_origins
+            .iter()
+            .map(String::as_str)
+            .filter(|o| invalid_cors_origin(o))
+    }
+}
+
+/// Whether a CORS allowlist entry can never match a browser's `Origin` header.
+///
+/// The server turns each entry into a `HeaderValue` and `tower-http`'s
+/// `AllowOrigin::list` compares it byte-for-byte with the request's `Origin`
+/// (`claude-commander-server` `router.rs`, `cors_layer`). A browser serialises
+/// that header as `scheme://host[:port]` — no userinfo, path, query or
+/// fragment, scheme and host in lower case (WHATWG HTML "ASCII serialization
+/// of an origin"). So `https://cc.example.com/` or `HTTPS://cc.example.com` is
+/// accepted by the server and silently never matches.
+///
+/// Valid here: a lower-case scheme, `://`, and an authority that passes the
+/// same host rule as MCP Allowed Hosts ([`super::invalid_allowed_host`]) and
+/// parses as a URI authority (so an IPv6 host must be bracketed). The opaque
+/// origin `null` is refused: it matches every sandboxed iframe and `file://`
+/// page, which is never what an allowlist means.
+pub fn invalid_cors_origin(entry: &str) -> bool {
+    let entry = entry.trim();
+    let Some((scheme, authority)) = entry.split_once("://") else {
+        return true;
+    };
+    let scheme_ok = scheme.starts_with(|c: char| c.is_ascii_lowercase())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
+    !scheme_ok
+        || authority.chars().any(|c| c.is_ascii_uppercase())
+        || http::uri::Authority::try_from(authority).is_err()
+        || super::invalid_allowed_host(authority)
+}
+
 impl std::fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Never print the token — redact its presence, not its value.
@@ -154,6 +195,48 @@ pub fn persist_token(config_path: &std::path::Path, token: &str) -> crate::error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cors_origins_must_be_what_a_browser_sends() {
+        for ok in [
+            "http://localhost:3000",
+            "https://cc.example.com",
+            "http://127.0.0.1:5173",
+            "http://[::1]:5173",
+            " https://cc.example.com ",
+            "chrome-extension://abcdef",
+        ] {
+            assert!(!invalid_cors_origin(ok), "{ok:?} should be accepted");
+        }
+        for bad in [
+            "",
+            "(none)",
+            "localhost:3000",
+            "http://",
+            "http://localhost:3000/",
+            "https://cc.example.com/app",
+            "https://cc.example.com?x",
+            "https://cc.example.com#x",
+            "HTTPS://cc.example.com",
+            "https://CC.example.com",
+            "http://user@cc.example.com",
+            "http://cc.example.com:",
+            "http://cc.example.com:port",
+            "http://::1",
+            "http://bad host",
+            "null",
+        ] {
+            assert!(invalid_cors_origin(bad), "{bad:?} should be refused");
+        }
+        let cfg = ServerConfig {
+            cors_allowed_origins: vec!["https://a.example".into(), "a.example".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.invalid_cors_origins().collect::<Vec<_>>(),
+            ["a.example"]
+        );
+    }
 
     #[test]
     fn defaults_are_off_loopback_7878_no_token() {
