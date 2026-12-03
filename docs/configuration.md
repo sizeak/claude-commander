@@ -375,7 +375,7 @@ state_sync_interval_ms = 2000
 # [mcp]
 # enabled = true                 # off by default
 # bind = "127.0.0.1"
-# port = 7880                    # its own port; serves only /mcp
+# port = 7880                    # its own port, never [server] port; serves only /mcp
 # token = "..."                  # its own token, generated and written here on first run
 # allowed_hosts = ["localhost", "127.0.0.1", "::1"]  # add a tunnel's hostname here
 ```

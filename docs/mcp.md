@@ -40,14 +40,21 @@ enabled = true
 Then run the server: `claude-commander --serve`, `[server] auto_start = true`, or
 the standalone `claude-commander-server`. With no server running, nothing listens.
 On the first run with `enabled = true` a token is generated and written back as
-`[mcp] token`; copy it from the file. Like everything under `[server]`, `[mcp]` is
-read once at startup, so changes need a restart.
+`[mcp] token`; copy it from the file. If it cannot be written, the token is
+discarded and MCP does not start — a per-run token nobody was shown could not be
+given to a connector anyway. Like everything under `[server]`, `[mcp]` is read
+once at startup, so changes need a restart.
+
+MCP is optional. When it cannot start (a missing or reused token, a taken port,
+the API's own port), the TUI keeps serving the API and says why in a status
+message and the log; the standalone `claude-commander-server` refuses to start
+instead, so a supervisor sees the failure.
 
 | Key | Default | |
 |---|---|---|
 | `enabled` | `false` | Run the MCP listener beside the server. |
 | `bind` | `127.0.0.1` | Interface to listen on. |
-| `port` | `7880` | Its own port — never the API's. |
+| `port` | `7880` | Its own port — never the API's; the server refuses an MCP port equal to `[server] port`. |
 | `token` | generated | Bearer token clients must send. Must differ from `[server] token`; the server refuses to start if they match. |
 | `allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | `Host` header values accepted (DNS-rebinding protection). An entry without a port matches any port. An empty list means the loopback default, never "any host". |
 
@@ -103,10 +110,10 @@ Claude ──▶ MCP portal (OAuth) ──▶ Cloudflare edge ──▶ cloudfla
    bind = "192.168.1.50"     # Commander's LAN address (or "0.0.0.0")
    ```
 
-   A non-loopback bind **requires** `[mcp] token`. Normally it is generated and
-   saved on the first run; if it cannot be saved (or was removed by hand) the
-   server refuses to start and says why, rather than guarding a LAN-reachable
-   port with a per-run token nobody can read.
+   The MCP listener **requires** `[mcp] token`, on this bind as on any other.
+   Normally it is generated and saved on the first run; if it cannot be saved
+   (or was removed by hand) MCP does not start and the server says why, rather
+   than guarding a LAN-reachable port with a per-run token nobody can read.
 2. **Route the tunnel to the MCP port.** In the tunnel's configuration, add a
    public hostname, e.g. `commander-mcp.example.com`, whose service is
    `http://192.168.1.50:7880` — Commander's LAN address and the MCP port, **not**
@@ -169,8 +176,13 @@ it off mid-session.
 
 | Symptom | Cause |
 |---|---|
-| Connection refused | The server isn't running, `[mcp] enabled` is false, or the port differs. The server logs `serving MCP on …` when it starts the listener. |
+| Connection refused | The server isn't running, `[mcp] enabled` is false, MCP was refused at startup (see the rows below), or the port differs. The server logs `serving MCP on http://…/mcp` when it starts the listener. |
 | 401 | Missing or wrong token — or the `[server]` token was sent instead of `[mcp] token`. |
-| 403 "Host header is not allowed" | The request's `Host` (a tunnel hostname, or the LAN address a client dialled) is not in `allowed_hosts`. The server log names the refused host. |
-| Server won't start: "[mcp] bind = … is reachable from the network, but [mcp] token is not set" | A non-loopback bind with no token: one was generated but could not be saved (the log says why — usually an unwritable `config.toml`). Set one by hand, or fix the file and restart so one is generated and saved. |
-| Server won't start: "[mcp] token must differ from [server] token" | Set a different `[mcp] token`, or delete it to have one generated. |
+| 403 `Forbidden: Host header is not allowed` | The request's `Host` (a tunnel hostname, or the LAN address a client dialled) is not in `allowed_hosts`. The server logs a warning starting `MCP request refused: Host` that names the refused host and the `allowed_hosts` it was checked against. |
+| MCP not started: "[mcp] is enabled but [mcp] token is not set, so the MCP listener was not started" | No token: one was generated but could not be saved (an earlier log line says why — usually an unwritable `config.toml`), or it was removed by hand. Set one, or fix the file and restart so one is generated and saved. |
+| MCP not started: "[mcp] token must differ from [server] token" | Set a different `[mcp] token`, or delete it to have one generated. |
+| MCP not started: "[mcp] port must differ from [server] port" | Give `[mcp] port` its own port (the default is 7880). |
+| MCP not started: "could not bind …" | Something else holds the MCP port — often another Commander server already running. |
+
+In the TUI "MCP not started" is a status message, and the API keeps serving; the
+standalone server prints the same reason and exits.

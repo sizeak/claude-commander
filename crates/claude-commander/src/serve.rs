@@ -130,12 +130,12 @@ pub fn prepare(
     // The MCP token is settled only on a run that serves, for the same reason
     // as the server token: a user who never serves should never find one in
     // their config file.
+    // An unsaved token is discarded, so MCP will not start; `start` reports
+    // that beside the API, which still serves.
     if let McpTokenOutcome::Unsaved(e) = embed::settle_mcp_token(&mut resolved.mcp, config_path) {
-        warn!("generated MCP token could not be saved to {config_path:?}: {e}");
-        // Off loopback `settle_mcp_token` discards it and the start is refused.
-        if resolved.mcp.token.is_some() {
-            warn!("MCP is reachable with it this run, but it will change on the next");
-        }
+        warn!(
+            "generated MCP token could not be saved to {config_path:?}, so MCP will not start: {e}"
+        );
     }
     config.mcp.token = resolved.mcp.token.clone();
 
@@ -148,6 +148,8 @@ pub fn prepare(
 /// server) alongside the status to show in the TUI. A failure is **not** fatal:
 /// the overwhelmingly likely cause is that the port is already taken because a
 /// server is already running, and killing the TUI over that would be absurd.
+/// Nor does an MCP refusal stop the API: MCP is optional, so the API serves and
+/// the status carries the refusal for the TUI to show.
 pub async fn start(
     service: CommanderService,
     plan: ServePlan,
@@ -163,16 +165,33 @@ pub async fn start(
         Ok(server) => {
             let url = server.url();
             info!("serving the commander API on {url}");
-            if let Some(mcp_url) = server.mcp_url() {
-                info!("serving MCP on {mcp_url}");
-            }
-            (Some(server), EmbeddedServerStatus::Listening { url, token })
+            let status = listening_status(url, token, server.mcp_error());
+            (Some(server), status)
         }
         Err(e) => {
             let reason = e.to_string();
             warn!("embedded server not started: {reason}");
             (None, EmbeddedServerStatus::Failed { reason })
         }
+    }
+}
+
+/// The status of a listening API, carrying why MCP did not start beside it
+/// (logged here too, since the TUI's toast is gone in ten seconds).
+fn listening_status(
+    url: String,
+    token: Option<String>,
+    mcp_error: Option<&embed::StartError>,
+) -> EmbeddedServerStatus {
+    let mcp_failure = mcp_error.map(|e| {
+        let reason = e.to_string();
+        warn!("MCP not started: {reason}");
+        reason
+    });
+    EmbeddedServerStatus::Listening {
+        url,
+        token,
+        mcp_failure,
     }
 }
 
@@ -323,6 +342,64 @@ mod tests {
         assert!(prepare(&mut config, &path, false, true).is_none());
         assert!(config.server.token.is_none());
         assert!(!std::fs::read_to_string(&path).unwrap().contains("token"));
+    }
+
+    /// An MCP token that could not be saved is never kept — not even on
+    /// loopback, where it used to be kept for the run but shown nowhere — and
+    /// the API is still served; `embed::start` then reports MCP as not started.
+    #[test]
+    fn prepare_never_keeps_an_unsaved_mcp_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocker = dir.path().join("not-a-dir");
+        std::fs::write(&blocker, "").unwrap();
+        let path = blocker.join("config.toml");
+        let mut config = Config {
+            server: ServerConfig {
+                auto_start: true,
+                ..Default::default()
+            },
+            mcp: McpConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        assert!(config.mcp.bind.is_loopback());
+
+        let plan = prepare(&mut config, &path, false, false).expect("the API is still served");
+        assert!(
+            plan.mcp.token.is_none(),
+            "an unseen MCP token must not be kept"
+        );
+        assert!(config.mcp.token.is_none());
+    }
+
+    /// The TUI path: an MCP refusal beside a listening API is carried in the
+    /// `Listening` status (which the TUI toasts), not turned into `Failed`.
+    #[test]
+    fn an_mcp_refusal_is_reported_beside_a_listening_api() {
+        let status = listening_status(
+            "http://127.0.0.1:7878".into(),
+            Some("t".into()),
+            Some(&embed::StartError::McpTokenMissing),
+        );
+        match status {
+            EmbeddedServerStatus::Listening {
+                url, mcp_failure, ..
+            } => {
+                assert_eq!(url, "http://127.0.0.1:7878");
+                let reason = mcp_failure.expect("the MCP refusal is carried");
+                assert!(reason.contains("[mcp] token is not set"), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            listening_status("u".into(), None, None),
+            EmbeddedServerStatus::Listening {
+                mcp_failure: None,
+                ..
+            }
+        ));
     }
 
     /// An unwritable config file must not stop the server: the token is simply

@@ -113,9 +113,9 @@ fn resolve_auth(cfg: &ServerConfig, allow_no_auth: bool) -> AuthConfig {
 
 /// Give an enabled `[mcp]` table a persistent token. Unlike the admin token,
 /// this binary *does* persist it: an MCP token is pasted into a third party's
-/// configuration, so one that changed every run would be useless. The value is
-/// logged only when it could not be saved, since then the log is the only place
-/// the operator can read it.
+/// configuration, so one that changed every run would be useless — which is
+/// also why one that could not be saved is discarded, never logged, and MCP is
+/// refused (see `embed::settle_mcp_token`).
 fn settle_mcp_token(
     config: &mut claude_commander_core::Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -127,9 +127,6 @@ fn settle_mcp_token(
         }
         McpTokenOutcome::Unsaved(e) => {
             warn!("generated an MCP bearer token but could not save it to {path:?}: {e}");
-            if let Some(token) = &config.mcp.token {
-                info!("MCP bearer token for this run: {token}");
-            }
         }
     }
     Ok(())
@@ -150,8 +147,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     check_no_auth_bind(cfg.bind, cli.allow_no_auth)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
-    // After the bind check, so a run that is about to be refused never
-    // writes a token into config.toml.
+    // After the --allow-no-auth check, so a run it refuses writes nothing. A
+    // later failure (a taken port, an MCP refusal) can still leave a generated
+    // token saved: harmless, since the next run uses that same token, and
+    // binding first would mean splitting `embed::start` around the write.
     settle_mcp_token(&mut config)?;
 
     let auth = resolve_auth(&cfg, cli.allow_no_auth);
@@ -175,11 +174,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // sessions case hibernation targets — would never hibernate.
     service.start_hibernation_loop();
 
-    let server = embed::start(service, &cfg, auth, &mcp).await?;
+    // An operator who enabled MCP here wants it, so an MCP refusal is fatal
+    // (the TUI instead serves the API without it). `embed::start` logs the
+    // `serving MCP on …` line.
+    let server = embed::start(service, &cfg, auth, &mcp)
+        .await?
+        .require_mcp()?;
     info!("claude-commander-server listening on {}", server.url());
-    if let Some(url) = server.mcp_url() {
-        info!("MCP listening on {url}");
-    }
 
     // Serving is meant to last forever, so `join` returning means a listener
     // stopped; exit non-zero so a supervisor sees a failure, not a clean exit.

@@ -2315,13 +2315,21 @@ impl App {
     ///
     /// A failure also raises a toast, because the chip has to stay short enough
     /// not to evict the action buttons — so the chip says *that* it failed and
-    /// the toast says why.
+    /// the toast says why. So does an MCP listener that could not start beside
+    /// a listening server: the chip shows the API, which is serving.
     pub fn set_embedded_server(&mut self, status: crate::EmbeddedServerStatus) {
-        if let crate::EmbeddedServerStatus::Failed { reason } = &status {
-            self.ui_state.status_message = Some((
-                format!("Server not started: {reason}"),
-                Instant::now() + Duration::from_secs(10),
-            ));
+        let toast = match &status {
+            crate::EmbeddedServerStatus::Failed { reason } => {
+                Some(format!("Server not started: {reason}"))
+            }
+            crate::EmbeddedServerStatus::Listening {
+                mcp_failure: Some(reason),
+                ..
+            } => Some(format!("MCP not started: {reason}")),
+            crate::EmbeddedServerStatus::Listening { .. } => None,
+        };
+        if let Some(toast) = toast {
+            self.ui_state.status_message = Some((toast, Instant::now() + Duration::from_secs(10)));
         }
         self.ui_state.embedded_server = Some(status);
     }

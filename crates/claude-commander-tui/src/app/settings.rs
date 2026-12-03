@@ -1680,7 +1680,7 @@ impl App {
                     Some(ip) => self.config.server.bind = ip,
                     None => return,
                 },
-                "server_port" => match self.parse_port(value) {
+                "server_port" => match self.parse_port(value, self.config.mcp.port, "[mcp] port") {
                     Some(p) => self.config.server.port = p,
                     None => return,
                 },
@@ -1688,10 +1688,12 @@ impl App {
                     Some(ip) => self.config.mcp.bind = ip,
                     None => return,
                 },
-                "mcp_port" => match self.parse_port(value) {
-                    Some(p) => self.config.mcp.port = p,
-                    None => return,
-                },
+                "mcp_port" => {
+                    match self.parse_port(value, self.config.server.port, "[server] port") {
+                        Some(p) => self.config.mcp.port = p,
+                        None => return,
+                    }
+                }
                 // An empty list is stored as empty and enforced as the loopback
                 // default (`McpConfig::effective_allowed_hosts`), never as
                 // "allow every host".
@@ -1753,9 +1755,14 @@ impl App {
     /// Parse a listen port typed into the settings modal, flashing why on
     /// failure. Port 0 is a legal port that binds an ephemeral one the operator
     /// cannot predict — useless for a client that has to be pointed at it — so
-    /// it is refused.
-    fn parse_port(&mut self, value: &str) -> Option<u16> {
+    /// it is refused. So is `other`, the port of the other listener (`other_key`
+    /// names it): the server refuses to start MCP on the API's own port.
+    fn parse_port(&mut self, value: &str, other: u16, other_key: &str) -> Option<u16> {
         match value.trim().parse::<u16>() {
+            Ok(p) if p == other => {
+                self.set_status_message(format!("Port {p} is already {other_key}"), 4);
+                None
+            }
             Ok(p) if p > 0 => Some(p),
             _ => {
                 self.set_status_message(format!("Not a port: {value} (1-65535)"), 4);

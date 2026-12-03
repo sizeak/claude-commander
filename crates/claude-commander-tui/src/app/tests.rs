@@ -159,6 +159,7 @@ fn server_chip_shows_the_port_when_listening() {
     let status = crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     };
     assert_eq!(
         server_chip_label(Some(&status)),
@@ -173,6 +174,7 @@ fn server_chip_never_shows_the_token() {
     let status = crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     };
     let label = server_chip_label(Some(&status)).unwrap();
     assert!(
@@ -212,6 +214,29 @@ fn a_failed_bind_reports_its_reason_in_the_status_bar() {
     assert!(msg.contains("Address already in use"), "{msg}");
 }
 
+/// MCP is optional: when it could not start beside a listening API, the server
+/// chip still shows the API, and a toast says why MCP is missing.
+#[test]
+fn an_mcp_failure_beside_a_listening_server_is_reported() {
+    let mut app = make_test_app();
+    let status = crate::EmbeddedServerStatus::Listening {
+        url: "http://127.0.0.1:7878".into(),
+        token: Some("sekret".into()),
+        mcp_failure: Some("[mcp] port must differ from [server] port (both are 7878)".into()),
+    };
+    assert_eq!(
+        server_chip_label(Some(&status)),
+        Some("\u{21c5} 7878".to_string())
+    );
+    app.set_embedded_server(status);
+    let (msg, _) = app
+        .ui_state
+        .status_message
+        .as_ref()
+        .expect("an MCP failure must say why somewhere");
+    assert!(msg.starts_with("MCP not started: [mcp] port"), "{msg}");
+}
+
 /// The chip must actually reach the screen — a label helper that nothing splices
 /// in would pass every test above. Also checks it does not cost the action
 /// buttons their place on an 80-column terminal, since the bar's left zone takes
@@ -236,6 +261,7 @@ async fn the_server_chip_is_drawn_on_the_status_bar() {
     app.set_embedded_server(crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     });
     terminal.draw(|f| app.render(f)).unwrap();
     let bar_with = status_bar_row(terminal.backend().buffer());
@@ -270,6 +296,7 @@ fn a_successful_bind_raises_no_toast() {
     app.set_embedded_server(crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     });
     assert!(app.ui_state.status_message.is_none());
 }
@@ -302,6 +329,7 @@ fn status_bar_chips_stay_legible_on_a_bar_the_same_colour_as_them() {
     app.set_embedded_server(crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: None,
+        mcp_failure: None,
     });
     app.ui_state.commander_running = true;
     let bar = app.theme.status_bar_bg;
@@ -1135,6 +1163,26 @@ fn mcp_settings_reject_bad_values_without_changing_config() {
     assert_eq!(app.config.mcp, before);
 }
 
+/// The MCP listener must have its own port: the modal refuses an MCP port
+/// equal to the server's, and a server port equal to the MCP one, saying why.
+#[test]
+fn mcp_and_server_ports_must_differ() {
+    let mut app = make_test_app();
+    app.apply_settings_edit(SettingsTab::Server, "server_port", "7878");
+    app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7880");
+
+    app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7878");
+    assert_eq!(app.config.mcp.port, 7880);
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert!(msg.contains("[server] port"), "{msg}");
+
+    app.ui_state.status_message = None;
+    app.apply_settings_edit(SettingsTab::Server, "server_port", "7880");
+    assert_eq!(app.config.server.port, 7878);
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert!(msg.contains("[mcp] port"), "{msg}");
+}
+
 // --- Palette: copy server token -------------------------------------------
 
 #[test]
@@ -1153,6 +1201,7 @@ fn copy_server_token_is_offered_once_a_server_is_listening() {
     app.set_embedded_server(crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("sekret".into()),
+        mcp_failure: None,
     });
     assert!(
         app.ui_state
@@ -1210,6 +1259,7 @@ fn pairing_details_needs_a_listening_server_with_a_token() {
     let no_auth = crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: None,
+        mcp_failure: None,
     };
     let err = pairing_details(Some(&no_auth)).expect_err("no token to copy");
     assert!(err.contains("no token"), "{err}");
@@ -1217,6 +1267,7 @@ fn pairing_details_needs_a_listening_server_with_a_token() {
     let listening = crate::EmbeddedServerStatus::Listening {
         url: "http://127.0.0.1:7878".into(),
         token: Some("super-secret-token".into()),
+        mcp_failure: None,
     };
     let (url, token) = pairing_details(Some(&listening)).expect("pairable");
     assert_eq!(url, "http://127.0.0.1:7878");
