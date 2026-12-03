@@ -50,7 +50,6 @@ read once at startup, so changes need a restart.
 | `port` | `7880` | Its own port — never the API's. |
 | `token` | generated | Bearer token clients must send. Must differ from `[server] token`; the server refuses to start if they match. |
 | `allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | `Host` header values accepted (DNS-rebinding protection). An entry without a port matches any port. An empty list means the loopback default, never "any host". |
-| `access` | `"read"` | `"read"` exposes the tools above. `"create"` is reserved for session-creating tools and currently grants the same as `"read"`. |
 
 The settings modal's **Server** tab edits everything except the token.
 
@@ -153,8 +152,7 @@ can observe that traffic. So:
   Commander's machine;
 - treat the MCP token as a secret, distinct from `[server] token` (the server
   refuses to start if they match), and rotate it by deleting it and restarting if
-  you suspect it leaked;
-- keep `access = "read"` unless you need the write tools.
+  you suspect it leaked.
 
 Cloudflare's dashboards and APIs change; treat steps 2, 4 and 5 as the shape of
 the setup rather than click-by-click instructions, and check Cloudflare's own

@@ -339,11 +339,7 @@ impl App {
                     SettingsRow::header("Browser Access"),
                     SettingsRow::text(
                         "CORS Allowed Origins",
-                        if s.cors_allowed_origins.is_empty() {
-                            "(none)".to_string()
-                        } else {
-                            s.cors_allowed_origins.join(", ")
-                        },
+                        csv_list_display(&s.cors_allowed_origins),
                         "server_cors_allowed_origins",
                     ),
                     // `[mcp]`: the MCP listener runs beside the server, never on
@@ -359,13 +355,8 @@ impl App {
                     SettingsRow::text("MCP Port", self.config.mcp.port.to_string(), "mcp_port"),
                     SettingsRow::text(
                         "MCP Allowed Hosts",
-                        self.config.mcp.allowed_hosts.join(", "),
+                        csv_list_display(&self.config.mcp.allowed_hosts),
                         "mcp_allowed_hosts",
-                    ),
-                    SettingsRow::text(
-                        "MCP Access (read/create)",
-                        self.config.mcp.access.to_string(),
-                        "mcp_access",
                     ),
                 ])
             }
@@ -1704,20 +1695,7 @@ impl App {
                 // An empty list is stored as empty and enforced as the loopback
                 // default (`McpConfig::effective_allowed_hosts`), never as
                 // "allow every host".
-                "mcp_allowed_hosts" => {
-                    self.config.mcp.allowed_hosts = value
-                        .split(',')
-                        .map(|h| h.trim().to_string())
-                        .filter(|h| !h.is_empty())
-                        .collect();
-                }
-                "mcp_access" => match value.parse() {
-                    Ok(access) => self.config.mcp.access = access,
-                    Err(msg) => {
-                        self.flash_status(msg);
-                        return;
-                    }
-                },
+                "mcp_allowed_hosts" => self.config.mcp.allowed_hosts = parse_csv_list(value),
                 "server_token" => {
                     let trimmed = value.trim();
                     // The row renders a placeholder instead of the secret, so
@@ -1735,17 +1713,7 @@ impl App {
                     };
                 }
                 "server_cors_allowed_origins" => {
-                    let trimmed = value.trim();
-                    self.config.server.cors_allowed_origins =
-                        if trimmed.is_empty() || trimmed == "(none)" {
-                            Vec::new()
-                        } else {
-                            trimmed
-                                .split(',')
-                                .map(|o| o.trim().to_string())
-                                .filter(|o| !o.is_empty())
-                                .collect()
-                        };
+                    self.config.server.cors_allowed_origins = parse_csv_list(value);
                 }
                 _ => {
                     warn!("Unknown server setting: {}", field_key);
@@ -1769,22 +1737,15 @@ impl App {
         self.persist_config();
     }
 
-    /// Show a short-lived status message (a rejected settings value).
-    fn flash_status(&mut self, message: String) {
-        self.ui_state.status_message = Some((
-            message,
-            std::time::Instant::now() + std::time::Duration::from_secs(4),
-        ));
-    }
-
     /// Parse a bind address typed into the settings modal, flashing why on
     /// failure.
     fn parse_bind(&mut self, value: &str) -> Option<std::net::IpAddr> {
         let parsed = value.trim().parse().ok();
         if parsed.is_none() {
-            self.flash_status(format!(
-                "Not an IP address: {value} (try 127.0.0.1 or 0.0.0.0)"
-            ));
+            self.set_status_message(
+                format!("Not an IP address: {value} (try 127.0.0.1 or 0.0.0.0)"),
+                4,
+            );
         }
         parsed
     }
@@ -1797,7 +1758,7 @@ impl App {
         match value.trim().parse::<u16>() {
             Ok(p) if p > 0 => Some(p),
             _ => {
-                self.flash_status(format!("Not a port: {value} (1-65535)"));
+                self.set_status_message(format!("Not a port: {value} (1-65535)"), 4);
                 None
             }
         }
@@ -3778,9 +3739,48 @@ fn format_color(color: ratatui::style::Color) -> String {
     }
 }
 
+/// A comma-separated list setting as shown in its row: the entries, or
+/// `(none)` when empty.
+fn csv_list_display(items: &[String]) -> String {
+    if items.is_empty() {
+        "(none)".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
+/// Parse a comma-separated list setting as typed into its row. Blank entries
+/// are dropped, and a blank value or the `(none)` placeholder
+/// [`csv_list_display`] renders for an empty list is the empty list.
+fn parse_csv_list(value: &str) -> Vec<String> {
+    let trimmed = value.trim();
+    if trimmed == "(none)" {
+        return Vec::new();
+    }
+    trimmed
+        .split(',')
+        .map(|item| item.trim().to_string())
+        .filter(|item| !item.is_empty())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_lists_round_trip_through_their_row() {
+        assert_eq!(
+            parse_csv_list(" a.example , ,b.example "),
+            ["a.example", "b.example"]
+        );
+        assert!(parse_csv_list("").is_empty());
+        assert!(parse_csv_list(" (none) ").is_empty());
+        assert_eq!(csv_list_display(&[]), "(none)");
+        let items = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(parse_csv_list(&csv_list_display(&items)), items);
+        assert!(parse_csv_list(&csv_list_display(&[])).is_empty());
+    }
 
     fn rows_with_labels(labels: &[&str]) -> Vec<SettingsRow> {
         labels

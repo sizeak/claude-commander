@@ -38,42 +38,6 @@ pub fn default_allowed_hosts() -> Vec<String> {
         .collect()
 }
 
-/// What an MCP client may do.
-///
-/// Only [`McpAccess::Read`] has any behaviour today; `create` is accepted so a
-/// config written for the session-creating tools parses, and until those tools
-/// exist it grants exactly what `read` does.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum McpAccess {
-    /// Read-only tools: status, session lists, pane output, diffs.
-    #[default]
-    Read,
-    /// Read tools plus creating/restarting/killing sessions.
-    Create,
-}
-
-impl std::fmt::Display for McpAccess {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Read => "read",
-            Self::Create => "create",
-        })
-    }
-}
-
-impl std::str::FromStr for McpAccess {
-    type Err = String;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "read" => Ok(Self::Read),
-            "create" => Ok(Self::Create),
-            other => Err(format!("unknown MCP access level `{other}` (read, create)")),
-        }
-    }
-}
-
 /// MCP settings, persisted as the `[mcp]` table of `config.toml`:
 ///
 /// ```toml
@@ -83,8 +47,10 @@ impl std::str::FromStr for McpAccess {
 /// port = 7880
 /// token = "..."
 /// allowed_hosts = ["localhost", "127.0.0.1", "::1", "commander.example.com"]
-/// access = "read"
 /// ```
+///
+/// Unknown keys are ignored rather than rejected, so a config written for a
+/// build with more `[mcp]` settings still loads.
 ///
 /// `Debug` is hand-written to redact `token`, like [`super::ServerConfig`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,8 +75,6 @@ pub struct McpConfig {
     /// `"commander.example.com:443"`). An empty list falls back to the loopback
     /// default rather than accepting every host.
     pub allowed_hosts: Vec<String>,
-    /// Which tools are exposed. Defaults to read-only.
-    pub access: McpAccess,
 }
 
 impl Default for McpConfig {
@@ -121,7 +85,6 @@ impl Default for McpConfig {
             port: default_port(),
             token: None,
             allowed_hosts: default_allowed_hosts(),
-            access: McpAccess::default(),
         }
     }
 }
@@ -152,7 +115,6 @@ impl std::fmt::Debug for McpConfig {
                 &self.token.as_ref().map(|_| "<redacted>").unwrap_or("None"),
             )
             .field("allowed_hosts", &self.allowed_hosts)
-            .field("access", &self.access)
             .finish()
     }
 }
@@ -169,14 +131,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_off_loopback_7880_read_only() {
+    fn defaults_are_off_loopback_7880() {
         let cfg = McpConfig::default();
         assert!(!cfg.enabled, "the MCP listener must be opt-in");
         assert_eq!(cfg.bind, IpAddr::V4(Ipv4Addr::LOCALHOST));
         assert_eq!(cfg.port, 7880);
         assert!(cfg.token.is_none());
         assert_eq!(cfg.allowed_hosts, ["localhost", "127.0.0.1", "::1"]);
-        assert_eq!(cfg.access, McpAccess::Read);
     }
 
     #[test]
@@ -198,7 +159,7 @@ mod tests {
         std::fs::write(
             &path,
             "[mcp]\nenabled = true\nbind = \"0.0.0.0\"\nport = 9001\ntoken = \"t\"\n\
-             allowed_hosts = [\"cc.example.com\"]\naccess = \"create\"\n",
+             allowed_hosts = [\"cc.example.com\"]\n",
         )
         .unwrap();
         let cfg = super::super::Config::load_from_path(&path).unwrap().mcp;
@@ -207,17 +168,23 @@ mod tests {
         assert_eq!(cfg.port, 9001);
         assert_eq!(cfg.token.as_deref(), Some("t"));
         assert_eq!(cfg.allowed_hosts, ["cc.example.com"]);
-        assert_eq!(cfg.access, McpAccess::Create);
     }
 
+    /// `access` was briefly a key here, before anything read it; a config that
+    /// still carries it (any value) must load, not fail the whole file.
     #[test]
-    fn an_unknown_access_level_is_rejected() {
+    fn a_leftover_access_key_still_loads() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "[mcp]\naccess = \"admin\"\n").unwrap();
-        assert!(super::super::Config::load_from_path(&path).is_err());
-        assert!("admin".parse::<McpAccess>().is_err());
-        assert_eq!(" Create ".parse::<McpAccess>(), Ok(McpAccess::Create));
+        for access in ["read", "create", "admin"] {
+            std::fs::write(
+                &path,
+                format!("[mcp]\nenabled = true\naccess = \"{access}\"\n"),
+            )
+            .unwrap();
+            let cfg = super::super::Config::load_from_path(&path).unwrap().mcp;
+            assert!(cfg.enabled, "{access}");
+        }
     }
 
     /// An empty list means "allow every Host" to the transport (rmcp-3.12.1

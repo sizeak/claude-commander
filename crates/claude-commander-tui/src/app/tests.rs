@@ -1080,13 +1080,7 @@ fn server_tab_has_mcp_rows_but_never_the_mcp_token() {
         .map(|r| r.field_key.as_str())
         .filter(|k| !k.is_empty())
         .collect();
-    for key in [
-        "mcp_enabled",
-        "mcp_bind",
-        "mcp_port",
-        "mcp_allowed_hosts",
-        "mcp_access",
-    ] {
+    for key in ["mcp_enabled", "mcp_bind", "mcp_port", "mcp_allowed_hosts"] {
         assert!(keys.contains(&key), "{key} missing from {keys:?}");
     }
     assert!(!keys.iter().any(|k| k.contains("mcp_token")), "{keys:?}");
@@ -1110,7 +1104,6 @@ fn mcp_settings_edits_round_trip_into_config() {
         "mcp_allowed_hosts",
         "localhost, cc.example.com",
     );
-    app.apply_settings_edit(SettingsTab::Server, "mcp_access", "create");
 
     assert!(app.config.mcp.enabled);
     assert_eq!(app.config.mcp.bind.to_string(), "0.0.0.0");
@@ -1119,10 +1112,16 @@ fn mcp_settings_edits_round_trip_into_config() {
         app.config.mcp.allowed_hosts,
         ["localhost", "cc.example.com"]
     );
-    assert_eq!(
-        app.config.mcp.access,
-        claude_commander_core::config::McpAccess::Create
-    );
+
+    // An empty host list renders and parses as `(none)`, like CORS origins.
+    app.apply_settings_edit(SettingsTab::Server, "mcp_allowed_hosts", "(none)");
+    assert!(app.config.mcp.allowed_hosts.is_empty());
+    let rows = app.build_settings_rows(SettingsTab::Server);
+    let hosts = rows
+        .iter()
+        .find(|r| r.field_key == "mcp_allowed_hosts")
+        .unwrap();
+    assert_eq!(hosts.text_value(), "(none)");
 }
 
 #[test]
@@ -1133,7 +1132,6 @@ fn mcp_settings_reject_bad_values_without_changing_config() {
     for bad in ["0", "70000", "eight"] {
         app.apply_settings_edit(SettingsTab::Server, "mcp_port", bad);
     }
-    app.apply_settings_edit(SettingsTab::Server, "mcp_access", "admin");
     assert_eq!(app.config.mcp, before);
 }
 
