@@ -1288,6 +1288,62 @@ fn the_server_token_may_not_be_the_mcp_token() {
     assert!(app.ui_state.status_message.is_some());
 }
 
+/// `config.toml` is shared with the standalone server and later launches, which
+/// may run without this shell's `CC_SERVER_*` overrides, so a conflict in the
+/// file's own values is refused even while an override hides it.
+#[test]
+fn a_file_conflict_hidden_by_an_env_override_is_still_refused() {
+    use claude_commander_core::config::ServerConfig;
+    let mut app = make_test_app();
+    app.served_server = super::settings::ServedServer::new(|file| ServerConfig {
+        port: 9000,
+        ..file.clone()
+    });
+    app.config.server.port = 7878;
+    app.config.mcp.enabled = true;
+    app.config.mcp.port = 7880;
+
+    app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7878");
+    assert_eq!(app.config.mcp.port, 7880);
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert!(msg.contains("(both are 7878)"), "{msg}");
+}
+
+/// A conflict only an override introduces is refused too, and the message
+/// names the variable — the row shows the file's value, which would otherwise
+/// contradict it.
+#[test]
+fn an_env_sourced_conflict_names_its_variable() {
+    use claude_commander_core::config::ServerConfig;
+    let mut app = make_test_app();
+    app.served_server = super::settings::ServedServer::new(|file| ServerConfig {
+        port: 7878,
+        token: Some("shared".into()),
+        ..file.clone()
+    });
+    app.config.server.port = 9000;
+    app.config.mcp.enabled = true;
+    app.config.mcp.port = 7880;
+
+    app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7878");
+    assert_eq!(app.config.mcp.port, 7880);
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert_eq!(
+        msg,
+        "[mcp] port must differ from [server] port (server port 7878 from CC_SERVER_PORT)"
+    );
+
+    app.config.mcp.enabled = false;
+    app.config.mcp.token = Some("shared".into());
+    app.apply_bool_setting("mcp_enabled", true);
+    assert!(!app.config.mcp.enabled);
+    let (msg, _) = app.ui_state.status_message.clone().expect("says why");
+    assert_eq!(
+        msg,
+        "[mcp] token must differ from [server] token (server token from CC_SERVER_TOKEN)"
+    );
+}
+
 /// A config that already breaks a rule (hand-edited) must stay fixable from the
 /// modal: an edit is refused only for a problem it introduces, so fixing one
 /// of two problems is not blocked by the other.
@@ -2878,6 +2934,9 @@ fn make_test_app_with_path() -> (App, std::path::PathBuf) {
     // before the list views were revived), so the shared harness defaults to the
     // board. List-view tests flip `view_mode` explicitly.
     app.ui_state.view_mode = claude_commander_core::config::ViewMode::Board;
+    // No `CC_SERVER_*` overrides: the settings modal's MCP conflict check must
+    // not depend on the developer's shell. Tests that need one set their own.
+    app.served_server = super::settings::ServedServer::new(Clone::clone);
     (app, config_path)
 }
 

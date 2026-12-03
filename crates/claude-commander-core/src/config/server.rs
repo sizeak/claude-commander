@@ -29,6 +29,10 @@ use figment::{
 };
 use serde::{Deserialize, Serialize};
 
+/// The prefix of the environment variables that override `[server]`, one per
+/// key (`CC_SERVER_PORT` → `port`); see [`ServerConfig::with_env_overrides`].
+pub const ENV_PREFIX: &str = "CC_SERVER_";
+
 /// The default loopback bind address.
 fn default_bind() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -110,7 +114,7 @@ impl ServerConfig {
     /// server, and the settings modal's MCP conflict check — applies one rule.
     /// The server binary's CLI flags layer on top of this, in that crate.
     pub fn with_env_overrides(self) -> Result<Self, Box<figment::Error>> {
-        self.overlaid(Env::prefixed("CC_SERVER_"))
+        self.overlaid(Env::prefixed(ENV_PREFIX))
     }
 
     /// `self` with `overrides` merged over it — the seam

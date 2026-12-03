@@ -59,9 +59,11 @@ instead, so a supervisor sees the failure.
 | `allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | `Host` header values accepted (DNS-rebinding protection). An entry without a port matches any port. An empty list means the loopback default, never "any host". |
 
 The settings modal's **Server** tab edits everything except the token. Its
-port and token checks compare against `[server]` as the server would run it, so
-a `CC_SERVER_PORT` or `CC_SERVER_TOKEN` in the TUI's environment counts rather
-than the file's value it replaces.
+port and token checks compare against `[server]` both as the file has it and as
+the server would run it, so an edit is refused if it conflicts with either: the
+file's value (which the standalone server, or a later launch without your
+environment, will use) or a `CC_SERVER_PORT` / `CC_SERVER_TOKEN` in the TUI's
+environment. A refusal caused by one of those variables names it.
 
 Builds that don't want MCP at all can drop it (and its `rmcp` dependency) with
 the server crate's `mcp` feature: `default-features = false`.

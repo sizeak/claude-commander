@@ -2223,6 +2223,10 @@ pub struct App {
     /// pre-refresh fetch can't install stale content against the new diff's line
     /// numbers.
     review_file_gen: Cell<u64>,
+    /// How the settings modal sees `[server]` as a server started now would
+    /// run it, for its MCP conflict check. The process environment in a real
+    /// run; tests substitute their own, so none reads the developer's shell.
+    pub(super) served_server: settings::ServedServer,
 }
 
 impl App {
@@ -2293,6 +2297,7 @@ impl App {
             review_image_gen: Cell::new(0),
             review_file_loads: RefCell::new(HashSet::new()),
             review_file_gen: Cell::new(0),
+            served_server: settings::ServedServer::from_env(),
         }
     }
 

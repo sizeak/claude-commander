@@ -3,7 +3,9 @@
 use super::colour_picker::PickerOutcome;
 use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
-use claude_commander_core::config::{McpConfig, McpConflict, ServerConfig, default_allowed_hosts};
+use claude_commander_core::config::{
+    McpConfig, McpConflict, SERVER_ENV_PREFIX, ServerConfig, default_allowed_hosts,
+};
 
 /// Shown in the Server tab's Bearer Token row in place of the token itself, which
 /// is operator-equivalent and must not be on screen during a screen-share. Also
@@ -1819,10 +1821,16 @@ impl App {
     /// problem the edit *introduces* refuses it, so a hand-edited config that
     /// already breaks two rules can still be fixed one edit at a time.
     fn commit_server_tables(&mut self, server: ServerConfig, mcp: McpConfig) -> bool {
-        let before = server_table_problems(&self.config.server, &self.config.mcp);
-        if let Some(problem) = server_table_problems(&server, &mcp)
-            .into_iter()
-            .find(|p| !before.contains(p))
+        let current = &self.config.server;
+        let before = server_table_problems(
+            current,
+            &self.served_server.resolve(current),
+            &self.config.mcp,
+        );
+        if let Some(problem) =
+            server_table_problems(&server, &self.served_server.resolve(&server), &mcp)
+                .into_iter()
+                .find(|p| !before.contains(p))
         {
             self.set_status_message(problem.to_string(), 4);
             return false;
@@ -3850,17 +3858,96 @@ fn parse_allowed_hosts(value: &str) -> Vec<String> {
 /// Why the server would refuse to start MCP from these tables. The rule and
 /// its wording are core's ([`McpConfig::conflicts`]), shared with the server's
 /// `mcp_preflight`, so the modal and the server cannot disagree about what is
-/// refused. It is checked against `[server]` as the server would run it — with
-/// the `CC_SERVER_*` overrides applied ([`ServerConfig::with_env_overrides`]) —
-/// so a port or token the environment replaces is judged by its replacement.
-/// A malformed override stops the server starting at all, so the file's values
-/// are all there is to check then.
-fn server_table_problems(server: &ServerConfig, mcp: &McpConfig) -> Vec<McpConflict> {
-    let served = server
-        .clone()
-        .with_env_overrides()
-        .unwrap_or_else(|_| server.clone());
-    mcp.conflicts(&served, served.token.as_deref())
+/// refused.
+///
+/// `[server]` is judged twice: as the file has it (`file`), because
+/// `config.toml` is shared with the standalone server and later launches that
+/// may not carry this shell's environment; and as a server started now would
+/// run it (`served`, with the `CC_SERVER_*` overrides applied), because that is
+/// what the embedded server will bind. A conflict either introduces counts,
+/// and one only the overrides introduce names its variable, since the row
+/// shows the file's value.
+fn server_table_problems(
+    file: &ServerConfig,
+    served: &ServerConfig,
+    mcp: &McpConfig,
+) -> Vec<ServerTableProblem> {
+    let mut problems: Vec<ServerTableProblem> = mcp
+        .conflicts(file, file.token.as_deref())
+        .into_iter()
+        .map(|conflict| ServerTableProblem {
+            conflict,
+            from_env: false,
+        })
+        .collect();
+    for conflict in mcp.conflicts(served, served.token.as_deref()) {
+        let from_env = match conflict {
+            McpConflict::Token => served.token != file.token,
+            McpConflict::Port(_) => served.port != file.port,
+        };
+        let problem = ServerTableProblem { conflict, from_env };
+        if !problems.contains(&problem) {
+            problems.push(problem);
+        }
+    }
+    problems
+}
+
+/// One [`server_table_problems`] finding: the rule broken, and whether the
+/// `[server]` value breaking it came from a `CC_SERVER_*` override rather
+/// than the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ServerTableProblem {
+    conflict: McpConflict,
+    from_env: bool,
+}
+
+impl std::fmt::Display for ServerTableProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if !self.from_env {
+            return self.conflict.fmt(f);
+        }
+        let rule = self.conflict.rule();
+        match self.conflict {
+            McpConflict::Token => {
+                write!(f, "{rule} (server token from {SERVER_ENV_PREFIX}TOKEN)")
+            }
+            McpConflict::Port(port) => {
+                write!(
+                    f,
+                    "{rule} (server port {port} from {SERVER_ENV_PREFIX}PORT)"
+                )
+            }
+        }
+    }
+}
+
+/// `[server]` as a server started now would run it, for
+/// [`server_table_problems`]. A seam rather than a direct
+/// [`ServerConfig::with_env_overrides`] call so tests supply the overrides
+/// instead of reading the developer's environment.
+pub(crate) struct ServedServer(Box<dyn Fn(&ServerConfig) -> ServerConfig + Send + Sync>);
+
+impl ServedServer {
+    /// The `CC_SERVER_*` overrides from the process environment. A malformed
+    /// override stops the server starting at all, so the file's values are
+    /// all there is to check then.
+    pub(super) fn from_env() -> Self {
+        Self(Box::new(|file| {
+            file.clone()
+                .with_env_overrides()
+                .unwrap_or_else(|_| file.clone())
+        }))
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(f: impl Fn(&ServerConfig) -> ServerConfig + Send + Sync + 'static) -> Self {
+        Self(Box::new(f))
+    }
+
+    fn resolve(&self, file: &ServerConfig) -> ServerConfig {
+        (self.0)(file)
+    }
 }
 
 #[cfg(test)]
