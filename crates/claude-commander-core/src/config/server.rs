@@ -20,6 +20,7 @@
 //! ([`ServerConfig::with_env_overrides`]); the server binary layers its own CLI
 //! flags on top.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 
@@ -109,18 +110,75 @@ impl ServerConfig {
     /// what it will run with — the standalone binary and the TUI's embedded
     /// server — applies one rule.
     /// The server binary's CLI flags layer on top of this, in that crate.
-    pub fn with_env_overrides(self) -> Result<Self, Box<figment::Error>> {
-        self.overlaid(Env::prefixed("CC_SERVER_"))
+    ///
+    /// Also returns which keys the environment replaced, and with which
+    /// variable, so a refusal over a value the operator will not find in
+    /// config.toml can say where it came from ([`McpConflict::attributed`]).
+    ///
+    /// [`McpConflict::attributed`]: super::McpConflict::attributed
+    pub fn with_env_overrides(self) -> Result<(Self, ServerOverrides), Box<figment::Error>> {
+        self.overlaid(Env::prefixed(ENV_PREFIX))
     }
 
-    /// `self` with `overrides` merged over it — the seam
+    /// `self` with `overrides` merged over it, and the keys `overrides` named
+    /// attributed to their `CC_SERVER_*` variables — the seam
     /// [`Self::with_env_overrides`] is tested through, since `Env` reads the
     /// process-global environment.
-    fn overlaid(self, overrides: impl Provider) -> Result<Self, Box<figment::Error>> {
-        Figment::from(Serialized::defaults(self))
+    fn overlaid(
+        self,
+        overrides: impl Provider,
+    ) -> Result<(Self, ServerOverrides), Box<figment::Error>> {
+        let named = overrides.data().map_err(Box::new)?;
+        let mut sources = ServerOverrides::default();
+        for key in named.values().flat_map(|dict| dict.keys()) {
+            // An unknown `CC_SERVER_*` key sets nothing, so attributes nothing.
+            if let Some(&(key, var)) = ENV_VARIABLES.iter().find(|(k, _)| k == key) {
+                sources.set(key, var);
+            }
+        }
+        let resolved = Figment::from(Serialized::defaults(self))
             .merge(overrides)
             .extract()
-            .map_err(Box::new)
+            .map_err(Box::new)?;
+        Ok((resolved, sources))
+    }
+}
+
+/// The prefix of the environment variables that override `[server]` keys.
+const ENV_PREFIX: &str = "CC_SERVER_";
+
+/// Each `[server]` key and the variable that overrides it, spelled as
+/// `Env::prefixed(ENV_PREFIX)` reads it (figment lowercases the remainder into
+/// the key). Static rather than formatted so an attribution is a
+/// `&'static str`; a test pins it to the struct's fields and the prefix.
+const ENV_VARIABLES: &[(&str, &str)] = &[
+    ("auto_start", "CC_SERVER_AUTO_START"),
+    ("bind", "CC_SERVER_BIND"),
+    ("port", "CC_SERVER_PORT"),
+    ("token", "CC_SERVER_TOKEN"),
+    ("tls_cert_path", "CC_SERVER_TLS_CERT_PATH"),
+    ("tls_key_path", "CC_SERVER_TLS_KEY_PATH"),
+    ("cors_allowed_origins", "CC_SERVER_CORS_ALLOWED_ORIGINS"),
+];
+
+/// Which `[server]` keys a layer above config.toml replaced, and what
+/// replaced each — a `CC_SERVER_*` variable ([`ServerConfig::with_env_overrides`])
+/// or a frontend's own flag (the server binary's `--port`, recorded with
+/// [`Self::set`]). Keyed by the config.toml key name. Empty means every value
+/// is the file's (or its default).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServerOverrides(BTreeMap<&'static str, &'static str>);
+
+impl ServerOverrides {
+    /// What supplied `key`'s value, when something other than the file did.
+    pub fn source(&self, key: &str) -> Option<&'static str> {
+        self.0.get(key).copied()
+    }
+
+    /// Record that `source` supplied `key`'s value, replacing any earlier
+    /// attribution (a later layer wins, as it does for the value).
+    pub fn set(&mut self, key: &'static str, source: &'static str) {
+        self.0.insert(key, source);
     }
 }
 
@@ -321,9 +379,9 @@ port = 7878
             token: Some("sekret".into()),
             ..Default::default()
         };
-        assert_eq!(base.clone().with_env_overrides().unwrap(), base);
+        assert_eq!(base.clone().with_env_overrides().unwrap().0, base);
         let bare = ServerConfig::default();
-        assert_eq!(bare.clone().with_env_overrides().unwrap(), bare);
+        assert_eq!(bare.clone().with_env_overrides().unwrap().0, bare);
     }
 
     /// An override replaces exactly the keys it names, in the flat shape
@@ -336,7 +394,7 @@ port = 7878
             token: Some("file".into()),
             ..Default::default()
         };
-        let overlaid = base
+        let (overlaid, _) = base
             .clone()
             .overlaid(Toml::string("port = 9001\ntoken = \"env\""))
             .unwrap();
@@ -348,6 +406,53 @@ port = 7878
                 ..base
             }
         );
+    }
+
+    /// Each overridden key reports the `CC_SERVER_*` variable that set it, so a
+    /// refusal can say where a value the operator cannot find in config.toml
+    /// came from; a key the layer left alone reports nothing.
+    #[test]
+    fn overrides_report_the_variable_each_key_came_from() {
+        use figment::providers::{Format, Toml};
+        let (_, overrides) = ServerConfig::default()
+            .overlaid(Toml::string("port = 9001\ntoken = \"env\""))
+            .unwrap();
+        assert_eq!(overrides.source("port"), Some("CC_SERVER_PORT"));
+        assert_eq!(overrides.source("token"), Some("CC_SERVER_TOKEN"));
+        assert_eq!(overrides.source("bind"), None);
+
+        let (_, none) = ServerConfig::default().overlaid(Toml::string("")).unwrap();
+        assert_eq!(none, ServerOverrides::default());
+    }
+
+    /// A later layer (the server binary's `--port`) replaces the earlier
+    /// attribution rather than sitting beside it.
+    #[test]
+    fn a_later_override_replaces_the_attribution() {
+        let mut overrides = ServerOverrides::default();
+        overrides.set("port", "CC_SERVER_PORT");
+        overrides.set("port", "--port");
+        assert_eq!(overrides.source("port"), Some("--port"));
+    }
+
+    /// The variable table names every `[server]` key, each as
+    /// `Env::prefixed(ENV_PREFIX)` spells it — so adding a field without a row
+    /// fails here rather than leaving its override unattributed.
+    #[test]
+    fn every_server_key_has_its_env_variable() {
+        let serde_json::Value::Object(fields) =
+            serde_json::to_value(ServerConfig::default()).unwrap()
+        else {
+            panic!("ServerConfig serialises as a table");
+        };
+        let mut keys: Vec<&str> = ENV_VARIABLES.iter().map(|(key, _)| *key).collect();
+        keys.sort_unstable();
+        let mut expected: Vec<&str> = fields.keys().map(String::as_str).collect();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        for (key, var) in ENV_VARIABLES {
+            assert_eq!(*var, format!("{ENV_PREFIX}{}", key.to_uppercase()));
+        }
     }
 
     /// A config file with no `[server]` table yet gains one.

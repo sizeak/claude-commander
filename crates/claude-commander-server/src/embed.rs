@@ -14,7 +14,9 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use claude_commander_core::api::CommanderService;
-use claude_commander_core::config::{McpConfig, McpConflict, ServerConfig};
+use claude_commander_core::config::{
+    McpConfig, McpConflict, McpConflictKind, ServerConfig, ServerOverrides,
+};
 use tokio::task::JoinHandle;
 
 use crate::auth::AuthConfig;
@@ -127,12 +129,14 @@ impl std::fmt::Display for StartError {
                 "{MCP_TOKEN_MISSING}. Set [mcp] token, or make config.toml writable and \
                  restart so one is generated and saved."
             ),
-            Self::McpConflict(conflict @ McpConflict::Token) => write!(
-                f,
-                "{conflict}: the MCP token is given to third-party connectors and \
-                 must not unlock the full API"
-            ),
-            Self::McpConflict(conflict @ McpConflict::Port(_)) => write!(f, "{conflict}"),
+            Self::McpConflict(conflict) => match conflict.kind {
+                McpConflictKind::Token => write!(
+                    f,
+                    "{conflict}: the MCP token is given to third-party connectors and \
+                     must not unlock the full API"
+                ),
+                McpConflictKind::Port(_) => write!(f, "{conflict}"),
+            },
         }
     }
 }
@@ -288,16 +292,20 @@ pub fn mcp_url(addr: SocketAddr) -> String {
 ///
 /// Logs the line each listener serves on, once, here — so both frontends print
 /// the `serving MCP on …` line docs/mcp.md quotes.
+///
+/// `overrides` says which of `cfg`'s values did not come from config.toml
+/// (see [`mcp_preflight`]).
 pub async fn start(
     service: CommanderService,
     cfg: &ServerConfig,
     auth: AuthConfig,
     mcp: &McpConfig,
+    overrides: &ServerOverrides,
 ) -> Result<EmbeddedServer, StartError> {
     check_no_auth_bind(cfg.bind, matches!(auth, AuthConfig::Disabled))
         .map_err(StartError::UnauthenticatedBind)?;
     let (listener, addr) = bind(SocketAddr::new(cfg.bind, cfg.port)).await?;
-    let mcp_auth = mcp_preflight(mcp, &auth, cfg);
+    let mcp_auth = mcp_preflight(mcp, &auth, cfg, overrides);
 
     let state = AppState::new(service.clone(), auth).with_cors(cfg.cors_allowed_origins.clone());
     let app = build_router(state);
@@ -359,10 +367,15 @@ fn mcp_will_serve(mcp: &McpConfig) -> bool {
 /// [`settle_mcp_token`]'s job alone, and the frontends run it first; this only
 /// checks the result. So an enabled `[mcp]` arriving here without a token is
 /// one `settle_mcp_token` could not save, and it is refused rather than served.
+///
+/// `server` is the effective `[server]` table and `overrides` says which of
+/// its values a `CC_SERVER_*` variable or a flag supplied, so a conflict over
+/// one names it — config.toml would show the operator a different value.
 pub fn mcp_preflight(
     mcp: &McpConfig,
     admin: &AuthConfig,
     server: &ServerConfig,
+    overrides: &ServerOverrides,
 ) -> Result<Option<AuthConfig>, StartError> {
     if !mcp_will_serve(mcp) {
         return Ok(None);
@@ -375,7 +388,7 @@ pub fn mcp_preflight(
         AuthConfig::Disabled => None,
     };
     if let Some(&conflict) = mcp.conflicts(server, admin).first() {
-        return Err(StartError::McpConflict(conflict));
+        return Err(StartError::McpConflict(conflict.attributed(overrides)));
     }
     Ok(Some(AuthConfig::Token(token.to_string())))
 }
@@ -549,6 +562,7 @@ mod tests {
             &cfg,
             AuthConfig::Disabled,
             &McpConfig::default(),
+            &ServerOverrides::default(),
         )
         .await
         .expect_err("0.0.0.0 with auth disabled must be refused");
@@ -571,6 +585,7 @@ mod tests {
             &cfg,
             AuthConfig::Disabled,
             &McpConfig::default(),
+            &ServerOverrides::default(),
         )
         .await
         .expect("loopback bind on an ephemeral port");
@@ -600,6 +615,7 @@ mod tests {
             &cfg,
             AuthConfig::Token("sekret".into()),
             &McpConfig::default(),
+            &ServerOverrides::default(),
         )
         .await
         .expect("loopback bind");
@@ -644,6 +660,7 @@ mod tests {
             &cfg,
             AuthConfig::Disabled,
             &McpConfig::default(),
+            &ServerOverrides::default(),
         )
         .await
         .expect("first bind");
@@ -662,6 +679,7 @@ mod tests {
                 },
                 AuthConfig::Disabled,
                 &McpConfig::default(),
+                &ServerOverrides::default(),
             )
             .await
             {
@@ -688,6 +706,7 @@ mod tests {
             },
             AuthConfig::Disabled,
             &McpConfig::default(),
+            &ServerOverrides::default(),
         )
         .await
         .expect("first bind");
@@ -700,6 +719,7 @@ mod tests {
             },
             AuthConfig::Disabled,
             &McpConfig::default(),
+            &ServerOverrides::default(),
         )
         .await
         .expect_err("the port is already held by `first`");
@@ -753,6 +773,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Token("admin".into()),
             &mcp,
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();
@@ -773,6 +794,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Token("admin".into()),
             &mcp_cfg("mcp-token"),
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();
@@ -817,6 +839,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Token("admin".into()),
             &mcp_cfg("mcp-token"),
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();
@@ -856,6 +879,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Token("admin".into()),
             &mcp,
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();
@@ -892,6 +916,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Disabled,
             &mcp_cfg("mcp-token"),
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();
@@ -910,9 +935,15 @@ mod tests {
         api: &ServerConfig,
         mcp: &McpConfig,
     ) -> StartError {
-        let mut server = start(service, api, AuthConfig::Token("admin".into()), mcp)
-            .await
-            .expect("an MCP problem must not stop the API");
+        let mut server = start(
+            service,
+            api,
+            AuthConfig::Token("admin".into()),
+            mcp,
+            &ServerOverrides::default(),
+        )
+        .await
+        .expect("an MCP problem must not stop the API");
         assert!(server.mcp_addr().is_none(), "MCP must not be listening");
         let api = reqwest::Client::new()
             .get(format!("{}/api/config", server.url()))
@@ -938,7 +969,8 @@ mod tests {
             port: 7878,
             ..Default::default()
         };
-        let preflight = |mcp: &McpConfig| mcp_preflight(mcp, &admin, &api);
+        let preflight =
+            |mcp: &McpConfig| mcp_preflight(mcp, &admin, &api, &ServerOverrides::default());
 
         let mut missing = mcp_cfg("");
         missing.token = None;
@@ -948,13 +980,13 @@ mod tests {
         ));
         assert!(matches!(
             preflight(&mcp_cfg("admin")),
-            Err(StartError::McpConflict(McpConflict::Token))
+            Err(StartError::McpConflict(c)) if c == McpConflict::token()
         ));
         let mut same_port = mcp_cfg("mcp-token");
         same_port.port = 7878;
         assert!(matches!(
             preflight(&same_port),
-            Err(StartError::McpConflict(McpConflict::Port(7878)))
+            Err(StartError::McpConflict(c)) if c == McpConflict::port(7878)
         ));
 
         assert!(matches!(
@@ -966,6 +998,41 @@ mod tests {
         assert!(matches!(preflight(&disabled), Ok(None)));
     }
 
+    /// A conflict over a `[server]` value config.toml does not hold names the
+    /// variable that supplied it, so the operator is not sent to a file that
+    /// shows something else.
+    #[cfg(feature = "mcp")]
+    #[test]
+    fn the_mcp_preflight_names_an_env_sourced_server_value() {
+        let admin = AuthConfig::Token("admin".into());
+        let api = ServerConfig {
+            port: 7878,
+            ..Default::default()
+        };
+        let mut overrides = ServerOverrides::default();
+        overrides.set("port", "CC_SERVER_PORT");
+        overrides.set("token", "CC_SERVER_TOKEN");
+        let refusal = |mcp: &McpConfig| {
+            mcp_preflight(mcp, &admin, &api, &overrides)
+                .expect_err("a conflicting [mcp] is refused")
+                .to_string()
+        };
+
+        let mut same_port = mcp_cfg("mcp-token");
+        same_port.port = 7878;
+        assert_eq!(
+            refusal(&same_port),
+            "[mcp] port must differ from [server] port \
+             (both are 7878; server port from CC_SERVER_PORT)"
+        );
+        assert_eq!(
+            refusal(&mcp_cfg("admin")),
+            "[mcp] token must differ from [server] token \
+             (server token from CC_SERVER_TOKEN): the MCP token is given to \
+             third-party connectors and must not unlock the full API"
+        );
+    }
+
     #[cfg(feature = "mcp")]
     #[tokio::test]
     async fn an_mcp_token_equal_to_the_admin_token_is_refused() {
@@ -973,7 +1040,7 @@ mod tests {
         let state = crate::handlers::test_support::test_state(&dir);
         let err = mcp_refusal(state.service.clone(), &api_cfg(), &mcp_cfg("admin")).await;
         assert!(
-            matches!(err, StartError::McpConflict(McpConflict::Token)),
+            matches!(err, StartError::McpConflict(c) if c == McpConflict::token()),
             "{err:?}"
         );
     }
@@ -1013,11 +1080,11 @@ mod tests {
         mcp.port = port;
         let err = mcp_refusal(state.service.clone(), &api, &mcp).await;
         assert!(
-            matches!(err, StartError::McpConflict(McpConflict::Port(p)) if p == port),
+            matches!(err, StartError::McpConflict(c) if c == McpConflict::port(port)),
             "{err:?}"
         );
         assert!(
-            err.to_string().starts_with(McpConflict::Port(port).rule()),
+            err.to_string().starts_with(McpConflict::port(port).rule()),
             "{err}"
         );
     }
@@ -1034,6 +1101,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Token("admin".into()),
             &mcp_cfg("mcp-token"),
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();
@@ -1117,6 +1185,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Token("admin".into()),
             &mcp,
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();
@@ -1145,6 +1214,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Token("admin".into()),
             &mcp_cfg("mcp-token"),
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();
@@ -1185,6 +1255,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Token("admin".into()),
             &mcp_cfg("mcp-token"),
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();
@@ -1294,10 +1365,14 @@ mod tests {
             eprintln!("{path} is not present; skipping");
             return;
         };
+        let mut from_env = ServerOverrides::default();
+        from_env.set("port", "CC_SERVER_PORT");
+        let attributed = McpConflict::port(7878).attributed(&from_env).to_string();
         for quoted in [
             MCP_TOKEN_MISSING,
-            McpConflict::Token.rule(),
-            McpConflict::Port(0).rule(),
+            McpConflict::token().rule(),
+            McpConflict::port(0).rule(),
+            &attributed,
             "serving MCP on",
             "MCP request refused: Host",
         ] {
@@ -1343,6 +1418,7 @@ mod tests {
             &api_cfg(),
             AuthConfig::Disabled,
             &McpConfig::default(),
+            &ServerOverrides::default(),
         )
         .await
         .unwrap();

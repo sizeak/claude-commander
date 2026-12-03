@@ -188,3 +188,9 @@ it off mid-session.
 
 In the TUI "MCP not started" is a status message, and the API keeps serving; the
 standalone server prints the same reason and exits.
+
+When the conflicting `[server]` value did not come from `config.toml`, the
+refusal says where it did come from — a `CC_SERVER_*` variable, or one of the
+standalone server's `--port` / `--token` flags — for example
+`[mcp] port must differ from [server] port (both are 7878; server port from CC_SERVER_PORT)`.
+The settings modal checks only the file's values, so its refusals never name one.

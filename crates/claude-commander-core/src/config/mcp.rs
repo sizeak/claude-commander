@@ -181,21 +181,33 @@ impl McpConfig {
             (self.token.as_deref(), admin),
             (Some(mcp), Some(admin)) if !mcp.is_empty() && mcp == admin
         ) {
-            conflicts.push(McpConflict::Token);
+            conflicts.push(McpConflict::token());
         }
         // Port 0 (ephemeral) on both sides binds two different ports.
         if self.port != 0 && self.port == server.port {
-            conflicts.push(McpConflict::Port(self.port));
+            conflicts.push(McpConflict::port(self.port));
         }
         conflicts
     }
 }
 
 /// A rule an enabled `[mcp]` breaks against `[server]`
-/// ([`McpConfig::conflicts`]). Its `Display` is the refusal both the server
-/// and the settings modal show.
+/// ([`McpConfig::conflicts`]), and where the `[server]` side's value came from.
+/// Its `Display` is the refusal both the server and the settings modal show.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum McpConflict {
+pub struct McpConflict {
+    /// Which rule is broken.
+    pub kind: McpConflictKind,
+    /// What supplied the conflicting `[server]` value, when config.toml did
+    /// not: a `CC_SERVER_*` variable or a server flag. `None` from
+    /// [`McpConfig::conflicts`], which sees values only; the server fills it
+    /// in with [`Self::attributed`].
+    pub server_source: Option<&'static str>,
+}
+
+/// The rules [`McpConflict`] reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpConflictKind {
     /// `[mcp] token` is the admin token. The MCP token is handed to third
     /// parties, so sharing it would hand them the whole API.
     Token,
@@ -205,12 +217,50 @@ pub enum McpConflict {
 }
 
 impl McpConflict {
+    /// The token rule, with the `[server]` side read from config.toml.
+    pub fn token() -> Self {
+        McpConflictKind::Token.into()
+    }
+
+    /// The port rule (both sides on `port`), with the `[server]` side read
+    /// from config.toml.
+    pub fn port(port: u16) -> Self {
+        McpConflictKind::Port(port).into()
+    }
+
     /// The fixed opening of the refusal, without the specifics `Display` adds
     /// (`docs/mcp.md`'s troubleshooting table quotes it).
     pub fn rule(self) -> &'static str {
-        match self {
-            Self::Token => "[mcp] token must differ from [server] token",
-            Self::Port(_) => "[mcp] port must differ from [server] port",
+        match self.kind {
+            McpConflictKind::Token => "[mcp] token must differ from [server] token",
+            McpConflictKind::Port(_) => "[mcp] port must differ from [server] port",
+        }
+    }
+
+    /// The `[server]` key whose value this conflict is about.
+    fn server_key(self) -> &'static str {
+        match self.kind {
+            McpConflictKind::Token => "token",
+            McpConflictKind::Port(_) => "port",
+        }
+    }
+
+    /// This conflict with its `[server]` value attributed to whatever in
+    /// `overrides` supplied it, so the refusal names the variable or flag an
+    /// operator will not find in config.toml. Unchanged when the file did.
+    pub fn attributed(self, overrides: &super::ServerOverrides) -> Self {
+        Self {
+            server_source: overrides.source(self.server_key()),
+            ..self
+        }
+    }
+}
+
+impl From<McpConflictKind> for McpConflict {
+    fn from(kind: McpConflictKind) -> Self {
+        Self {
+            kind,
+            server_source: None,
         }
     }
 }
@@ -218,9 +268,16 @@ impl McpConflict {
 impl std::fmt::Display for McpConflict {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.rule())?;
-        match self {
-            Self::Token => Ok(()),
-            Self::Port(port) => write!(f, " (both are {port})"),
+        let key = self.server_key();
+        match (self.kind, self.server_source) {
+            (McpConflictKind::Token, None) => Ok(()),
+            (McpConflictKind::Token, Some(source)) => {
+                write!(f, " (server {key} from {source})")
+            }
+            (McpConflictKind::Port(port), None) => write!(f, " (both are {port})"),
+            (McpConflictKind::Port(port), Some(source)) => {
+                write!(f, " (both are {port}; server {key} from {source})")
+            }
         }
     }
 }
@@ -386,7 +443,7 @@ mod tests {
             ..Default::default()
         };
         let conflicts = |mcp: McpConfig, port| mcp.conflicts(&server(port), None);
-        assert_eq!(conflicts(mcp(true, 7878), 7878), [McpConflict::Port(7878)]);
+        assert_eq!(conflicts(mcp(true, 7878), 7878), [McpConflict::port(7878)]);
         assert_eq!(conflicts(mcp(true, 7880), 7878), []);
         assert_eq!(
             conflicts(mcp(false, 7878), 7878),
@@ -408,7 +465,7 @@ mod tests {
                 token: token.map(String::from),
                 ..Default::default()
             };
-            mcp.conflicts(&server, admin) == [McpConflict::Token]
+            mcp.conflicts(&server, admin) == [McpConflict::token()]
         };
         assert!(reuses(true, Some("t"), Some("t")));
         assert!(!reuses(true, Some("t"), Some("u")));
@@ -447,6 +504,58 @@ mod tests {
                 "[mcp] port must differ from [server] port (both are 7878)",
             ]
         );
+    }
+
+    /// A conflict whose server-side value came from a `CC_SERVER_*` variable
+    /// names it, since config.toml shows the operator a different value.
+    #[test]
+    fn an_env_sourced_conflict_names_its_variable() {
+        let server = super::super::ServerConfig {
+            port: 7878,
+            ..Default::default()
+        };
+        let mcp = McpConfig {
+            enabled: true,
+            port: 7878,
+            token: Some("admin".into()),
+            ..Default::default()
+        };
+        let mut overrides = super::super::ServerOverrides::default();
+        overrides.set("port", "CC_SERVER_PORT");
+        overrides.set("token", "CC_SERVER_TOKEN");
+        let words: Vec<String> = mcp
+            .conflicts(&server, Some("admin"))
+            .into_iter()
+            .map(|c| c.attributed(&overrides).to_string())
+            .collect();
+        assert_eq!(
+            words,
+            [
+                "[mcp] token must differ from [server] token \
+                 (server token from CC_SERVER_TOKEN)",
+                "[mcp] port must differ from [server] port \
+                 (both are 7878; server port from CC_SERVER_PORT)",
+            ]
+        );
+    }
+
+    /// With no override of the conflicting key, attribution changes nothing:
+    /// the message is the file-sourced one the settings modal shows.
+    #[test]
+    fn a_file_sourced_conflict_reads_as_before() {
+        let none = super::super::ServerOverrides::default();
+        let mut only_bind = super::super::ServerOverrides::default();
+        only_bind.set("bind", "CC_SERVER_BIND");
+        for overrides in [none, only_bind] {
+            assert_eq!(
+                McpConflict::port(7878).attributed(&overrides).to_string(),
+                "[mcp] port must differ from [server] port (both are 7878)"
+            );
+            assert_eq!(
+                McpConflict::token().attributed(&overrides).to_string(),
+                "[mcp] token must differ from [server] token"
+            );
+        }
     }
 
     #[test]

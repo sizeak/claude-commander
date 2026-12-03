@@ -1513,7 +1513,12 @@ fn mcp_and_server_ports_must_differ() {
     app.apply_settings_edit(SettingsTab::Server, "mcp_port", "7878");
     assert_eq!(app.config.mcp.port, 7880);
     let (msg, _) = app.ui_state.status_message.clone().expect("says why");
-    assert!(msg.contains("[server] port"), "{msg}");
+    // Exactly the file-sourced wording: the modal checks config.toml values
+    // only, so it never attributes a value to a `CC_SERVER_*` variable.
+    assert_eq!(
+        msg,
+        "[mcp] port must differ from [server] port (both are 7878)"
+    );
 
     app.ui_state.status_message = None;
     app.apply_settings_edit(SettingsTab::Server, "server_port", "7880");
@@ -1555,7 +1560,7 @@ fn the_server_token_may_not_be_the_mcp_token() {
     app.apply_settings_edit(SettingsTab::Server, "server_token", "shared");
     assert_ne!(app.config.server.token.as_deref(), Some("shared"));
     let (msg, _) = app.ui_state.status_message.clone().expect("says why");
-    assert!(msg.contains("[mcp] token"), "{msg}");
+    assert_eq!(msg, "[mcp] token must differ from [server] token");
 
     app.apply_bool_setting("mcp_enabled", false);
     app.apply_settings_edit(SettingsTab::Server, "server_token", "shared");

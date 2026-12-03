@@ -15,7 +15,7 @@ use std::path::Path;
 
 use claude_commander_core::Config;
 use claude_commander_core::api::CommanderService;
-use claude_commander_core::config::{McpConfig, ServerConfig};
+use claude_commander_core::config::{McpConfig, ServerConfig, ServerOverrides};
 use claude_commander_server::auth::AuthConfig;
 use claude_commander_server::embed::{self, EmbeddedServer, McpTokenOutcome, TokenDecision};
 use claude_commander_tui::EmbeddedServerStatus;
@@ -38,6 +38,9 @@ pub fn should_serve(auto_start: bool, serve: bool, no_serve: bool) -> bool {
 pub struct ServePlan {
     /// The effective `[server]` settings, with `CC_SERVER_*` applied.
     pub cfg: ServerConfig,
+    /// Which of `cfg`'s values a `CC_SERVER_*` variable supplied, so an MCP
+    /// refusal over one can name it.
+    pub overrides: ServerOverrides,
     /// The authentication policy to serve under.
     pub auth: AuthConfig,
     /// The bearer token, for showing to the operator.
@@ -58,7 +61,7 @@ pub struct ServePlan {
 /// but writes nothing. The caller owns the write, and must do it before
 /// constructing the `ConfigStore` so the store's mtime cache does not then see
 /// its own file as an external edit.
-pub fn plan(cfg: ServerConfig, mcp: McpConfig) -> ServePlan {
+pub fn plan(cfg: ServerConfig, overrides: ServerOverrides, mcp: McpConfig) -> ServePlan {
     let (token, persist_token) = match embed::token_decision(cfg.token.as_deref()) {
         TokenDecision::Existing(t) => (t, None),
         TokenDecision::Generated(t) => (t.clone(), Some(t)),
@@ -68,6 +71,7 @@ pub fn plan(cfg: ServerConfig, mcp: McpConfig) -> ServePlan {
         token: Some(token),
         persist_token,
         cfg,
+        overrides,
         mcp,
     }
 }
@@ -104,8 +108,8 @@ pub fn prepare(
     // cheap (figment over one small struct), and the only way it says anything
     // is a genuinely malformed `CC_SERVER_*`, which is worth a log line whether
     // or not this particular run was going to serve.
-    let cfg = match config.server.clone().with_env_overrides() {
-        Ok(cfg) => cfg,
+    let (cfg, overrides) = match config.server.clone().with_env_overrides() {
+        Ok(resolved) => resolved,
         Err(e) => {
             warn!("[server] config could not be resolved, so not serving: {e}");
             return None;
@@ -117,7 +121,7 @@ pub fn prepare(
     if !should_serve(cfg.auto_start, serve, no_serve) {
         return None;
     }
-    let mut resolved = plan(cfg, config.mcp.clone());
+    let mut resolved = plan(cfg, overrides, config.mcp.clone());
 
     if let Some(token) = &resolved.persist_token {
         if let Err(e) = claude_commander_core::config::persist_server_token(config_path, token) {
@@ -156,12 +160,13 @@ pub async fn start(
 ) -> (Option<EmbeddedServer>, EmbeddedServerStatus) {
     let ServePlan {
         cfg,
+        overrides,
         auth,
         token,
         mcp,
         ..
     } = plan;
-    match embed::start(service, &cfg, auth, &mcp).await {
+    match embed::start(service, &cfg, auth, &mcp, &overrides).await {
         Ok(server) => {
             let status = listening_status(server.url(), token, server.mcp_error());
             (Some(server), status)
@@ -223,7 +228,7 @@ mod tests {
             token: Some("configured".into()),
             ..Default::default()
         };
-        let plan = plan(base, McpConfig::default());
+        let plan = plan(base, ServerOverrides::default(), McpConfig::default());
         assert_eq!(plan.token.as_deref(), Some("configured"));
         assert!(
             plan.persist_token.is_none(),
@@ -235,7 +240,11 @@ mod tests {
     /// token each paired client is holding.
     #[test]
     fn a_generated_token_is_flagged_for_persistence() {
-        let plan = plan(ServerConfig::default(), McpConfig::default());
+        let plan = plan(
+            ServerConfig::default(),
+            ServerOverrides::default(),
+            McpConfig::default(),
+        );
         let token = plan.token.clone().expect("a token is always resolved");
         assert_eq!(plan.persist_token.as_deref(), Some(token.as_str()));
         assert_eq!(token.len(), 64);
@@ -246,7 +255,11 @@ mod tests {
     /// has no way to make that choice deliberate.
     #[test]
     fn the_embedded_server_always_requires_a_token() {
-        let plan = plan(ServerConfig::default(), McpConfig::default());
+        let plan = plan(
+            ServerConfig::default(),
+            ServerOverrides::default(),
+            McpConfig::default(),
+        );
         assert!(matches!(plan.auth, AuthConfig::Token(_)));
     }
 

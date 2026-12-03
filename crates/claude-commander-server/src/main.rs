@@ -8,7 +8,7 @@
 
 use clap::Parser;
 use claude_commander_core::api::{BackgroundOpts, CommanderService};
-use claude_commander_core::config::ServerConfig;
+use claude_commander_core::config::{ServerConfig, ServerOverrides};
 use claude_commander_core::telemetry::FrontendInfo;
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
@@ -67,22 +67,26 @@ fn setup_logging(debug: bool) {
 
 /// Layer this binary's CLI flags over the `[server]` table core loaded from
 /// `config.toml` (and the `CC_SERVER_*` environment overrides
-/// [`ServerConfig::with_env_overrides`] adds).
+/// [`ServerConfig::with_env_overrides`] adds), recording which flag supplied
+/// each value it replaced so a refusal can name it.
 fn resolve_config(
     base: ServerConfig,
     cli: &Cli,
-) -> Result<ServerConfig, Box<dyn std::error::Error>> {
-    let mut cfg = base.with_env_overrides()?;
+) -> Result<(ServerConfig, ServerOverrides), Box<dyn std::error::Error>> {
+    let (mut cfg, mut overrides) = base.with_env_overrides()?;
     if let Some(bind) = cli.bind {
         cfg.bind = bind;
+        overrides.set("bind", "--bind");
     }
     if let Some(port) = cli.port {
         cfg.port = port;
+        overrides.set("port", "--port");
     }
     if let Some(token) = &cli.token {
         cfg.token = Some(token.clone());
+        overrides.set("token", "--token");
     }
-    Ok(cfg)
+    Ok((cfg, overrides))
 }
 
 /// Resolve the authentication policy from flags + config.
@@ -139,7 +143,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     setup_logging(cli.debug);
 
     let mut config = claude_commander_core::Config::load()?;
-    let cfg = resolve_config(config.server.clone(), &cli)?;
+    let (cfg, overrides) = resolve_config(config.server.clone(), &cli)?;
 
     // Hard error (not just a warning) if --allow-no-auth is used on a
     // non-loopback bind: that would expose an unauthenticated API to the
@@ -160,7 +164,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // stops the binary before anything binds (the TUI instead serves the API
     // without it). `embed::start` repeats this check and records, rather than
     // fails on, what it finds.
-    embed::mcp_preflight(&config.mcp, &auth, &cfg)?;
+    embed::mcp_preflight(&config.mcp, &auth, &cfg, &overrides)?;
 
     if cli.tls {
         warn!("--tls requested; TLS support requires the `tls` build feature (not yet wired)");
@@ -185,7 +189,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // pre-flight, what is left to fail is the MCP bind (a taken port), and
     // that is fatal here for the same reason; returning drops, so aborts, the
     // API.
-    let server = embed::start(service, &cfg, auth, &mcp).await?;
+    let server = embed::start(service, &cfg, auth, &mcp, &overrides).await?;
     if let Some(e) = server.mcp_error() {
         return Err(format!("MCP not started: {e}").into());
     }
