@@ -402,9 +402,11 @@ generates one and writes it back to this file so a paired client keeps working
 across restarts. Use the palette's **Copy server token** to hand it to a client —
 the settings modal deliberately shows only whether a token is set, never its
 value, and the copy reports the URL in the status bar rather than putting the
-secret in your scrollback. (The standalone binary differs: it logs a one-time
-token instead of persisting one, since a managed deployment's config file may be
-read-only.)
+secret in your scrollback. Typing into the modal's token row replaces the token,
+but submitting it empty leaves it alone, so the modal cannot clear it: to rotate,
+delete the `token` key from `config.toml` and the next serve generates a new one.
+(The standalone binary differs: it logs a one-time token instead of persisting
+one, since a managed deployment's config file may be read-only.)
 
 A remote server's `token` is **operator-equivalent**: anyone holding it can create
 sessions (which run arbitrary programs on that machine) and address projects by
