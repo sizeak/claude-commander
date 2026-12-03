@@ -1356,18 +1356,10 @@ impl App {
                 "branch_prefix" => self.config.branch_prefix = value.to_string(),
                 "shell_program" => self.config.shell_program = value.to_string(),
                 "worktrees_dir" => {
-                    self.config.worktrees_dir = if value.is_empty() {
-                        None
-                    } else {
-                        Some(PathBuf::from(value))
-                    };
+                    self.config.worktrees_dir = non_blank(value).map(PathBuf::from);
                 }
                 "projects_dir" => {
-                    self.config.projects_dir = if value.is_empty() {
-                        None
-                    } else {
-                        Some(PathBuf::from(value))
-                    };
+                    self.config.projects_dir = non_blank(value).map(PathBuf::from);
                 }
                 "clone_timeout_secs" => match value.parse::<u64>() {
                     Ok(v) if v >= 30 => {
@@ -1399,11 +1391,7 @@ impl App {
                     Err(_) => {}
                 },
                 "editor" => {
-                    self.config.editor = if value.is_empty() {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.editor = non_blank(value).map(str::to_string);
                 }
                 "editor_gui" => {
                     self.config.editor_gui = match value {
@@ -1503,25 +1491,15 @@ impl App {
                     }
                 }
                 "commander_program" => {
-                    self.config.commander_program = if value.is_empty() {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.commander_program = non_blank(value).map(str::to_string);
                 }
                 "commander_dir" => {
-                    self.config.commander_dir = if value.is_empty() {
-                        None
-                    } else {
-                        Some(PathBuf::from(value))
-                    };
+                    self.config.commander_dir = non_blank(value).map(PathBuf::from);
                 }
                 "in_progress_limit" => {
-                    self.config.in_progress_limit = if value.is_empty() {
-                        None
-                    } else {
-                        value.parse::<u32>().ok().filter(|&n| n > 0)
-                    };
+                    self.config.in_progress_limit = non_blank(value)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|&n| n > 0);
                 }
                 _ => {}
             },
@@ -1537,11 +1515,7 @@ impl App {
                 "conversation_base_url" => self.config.conversation.base_url = value.to_string(),
                 "conversation_model" => self.config.conversation.model = value.to_string(),
                 "conversation_voice" => {
-                    self.config.conversation.voice = if value.is_empty() {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.conversation.voice = non_blank(value).map(str::to_string);
                 }
                 "conversation_format" => {
                     self.config.conversation.response_format = value.to_string();
@@ -1569,18 +1543,10 @@ impl App {
                 "stt_base_url" => self.config.stt.base_url = value.to_string(),
                 "stt_model" => self.config.stt.model = value.to_string(),
                 "stt_language" => {
-                    self.config.stt.language = if value.is_empty() {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.stt.language = non_blank(value).map(str::to_string);
                 }
                 "stt_prompt" => {
-                    self.config.stt.prompt = if value.is_empty() {
-                        None
-                    } else {
-                        Some(value.to_string())
-                    };
+                    self.config.stt.prompt = non_blank(value).map(str::to_string);
                 }
                 "stt_input_device" => {
                     let v = value.trim();
@@ -3782,6 +3748,12 @@ fn csv_list(items: &[String]) -> Option<String> {
 
 /// Parse a comma-separated list setting as typed into its row. Blank entries
 /// are dropped, so a blank value is the empty list.
+/// An optional free-text row's submitted value, or `None` to unset it. Blank
+/// (empty or whitespace-only) means unset; anything else is kept verbatim.
+fn non_blank(value: &str) -> Option<&str> {
+    (!value.trim().is_empty()).then_some(value)
+}
+
 fn parse_csv_list(value: &str) -> Vec<String> {
     value
         .split(',')

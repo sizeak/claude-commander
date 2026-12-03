@@ -1266,6 +1266,42 @@ fn placeholder_spellings_are_stored_as_values() {
     }
 }
 
+/// A whitespace-only submission unsets an optional free-text row just as an
+/// empty one does: a path, program or prompt of blanks is never meant, and
+/// storing one would replace the default with nothing usable. The integer
+/// In Progress Limit row is held to the same rule.
+#[test]
+fn blank_values_unset_optional_rows() {
+    let mut app = make_test_app();
+    let cases: [(SettingsTab, &str, &str); 9] = [
+        (SettingsTab::General, "worktrees_dir", "/w"),
+        (SettingsTab::General, "projects_dir", "/p"),
+        (SettingsTab::General, "editor", "vim"),
+        (SettingsTab::General, "commander_program", "claude"),
+        (SettingsTab::General, "commander_dir", "/c"),
+        (SettingsTab::General, "in_progress_limit", "3"),
+        (SettingsTab::Voice, "conversation_voice", "alloy"),
+        (SettingsTab::Voice, "stt_language", "en"),
+        (SettingsTab::Voice, "stt_prompt", "words"),
+    ];
+    for (tab, key, value) in cases {
+        app.apply_settings_edit(tab, key, value);
+        let row = app
+            .build_settings_rows(tab)
+            .into_iter()
+            .find(|r| r.field_key == key)
+            .unwrap();
+        assert!(!row.placeholder, "{key}: {value:?} must be stored");
+        app.apply_settings_edit(tab, key, "  \t ");
+        let row = app
+            .build_settings_rows(tab)
+            .into_iter()
+            .find(|r| r.field_key == key)
+            .unwrap();
+        assert!(row.placeholder, "{key}: blanks must unset");
+    }
+}
+
 /// The TTS Voice row is an optional value: unset, it shows `(default)` as a
 /// placeholder, so typing a voice saves exactly that voice rather than
 /// `(default)` with the voice appended.
