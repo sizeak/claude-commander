@@ -3,7 +3,7 @@
 use super::colour_picker::PickerOutcome;
 use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
-use claude_commander_core::config::{McpConfig, McpConflict, ServerConfig};
+use claude_commander_core::config::{McpConfig, McpConflict, ServerConfig, default_allowed_hosts};
 
 /// Shown in the Server tab's Bearer Token row in place of the token itself, which
 /// is operator-equivalent and must not be on screen during a screen-share. Also
@@ -356,7 +356,7 @@ impl App {
                     SettingsRow::text("MCP Port", self.config.mcp.port.to_string(), "mcp_port"),
                     SettingsRow::text(
                         "MCP Allowed Hosts",
-                        csv_list_display(&self.config.mcp.allowed_hosts),
+                        allowed_hosts_display(&self.config.mcp.allowed_hosts),
                         "mcp_allowed_hosts",
                     ),
                 ])
@@ -1700,7 +1700,7 @@ impl App {
                     // An empty list is stored as empty and enforced as the
                     // loopback default (`McpConfig::effective_allowed_hosts`),
                     // never as "allow every host".
-                    "mcp_allowed_hosts" => mcp.allowed_hosts = parse_csv_list(value),
+                    "mcp_allowed_hosts" => mcp.allowed_hosts = parse_allowed_hosts(value),
                     "server_token" => {
                         let trimmed = value.trim();
                         // The row renders a placeholder instead of the secret,
@@ -3797,6 +3797,28 @@ fn parse_csv_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// The MCP Allowed Hosts row's value. An empty list is enforced as the
+/// loopback default ([`McpConfig::effective_allowed_hosts`]), not as "none",
+/// so it is shown as that default.
+fn allowed_hosts_display(items: &[String]) -> String {
+    if items.is_empty() {
+        format!("(default: {})", default_allowed_hosts().join(", "))
+    } else {
+        csv_list_display(items)
+    }
+}
+
+/// Parse the MCP Allowed Hosts row as typed. Submitting the default
+/// placeholder [`allowed_hosts_display`] renders unchanged keeps the list
+/// empty, so the default stays core's rather than being pinned in the file.
+fn parse_allowed_hosts(value: &str) -> Vec<String> {
+    if value.trim() == allowed_hosts_display(&[]) {
+        Vec::new()
+    } else {
+        parse_csv_list(value)
+    }
+}
+
 /// Why the server would refuse to start MCP from these tables. The rule and
 /// its wording are core's ([`McpConfig::conflicts`]), shared with the server's
 /// `mcp_preflight`, so the modal and the server cannot disagree about what is
@@ -3829,6 +3851,19 @@ mod tests {
         let items = vec!["a".to_string(), "b".to_string()];
         assert_eq!(parse_csv_list(&csv_list_display(&items)), items);
         assert!(parse_csv_list(&csv_list_display(&[])).is_empty());
+    }
+
+    /// An empty `[mcp] allowed_hosts` is not "none": the listener falls back
+    /// to the loopback default, so the row says so — and reading that
+    /// placeholder back leaves the list empty rather than pinning the default.
+    #[test]
+    fn an_empty_allowed_hosts_row_shows_the_default_and_reads_back_empty() {
+        let shown = allowed_hosts_display(&[]);
+        assert_eq!(shown, "(default: localhost, 127.0.0.1, ::1)");
+        assert!(parse_allowed_hosts(&shown).is_empty());
+        assert!(parse_allowed_hosts(&format!("  {shown} ")).is_empty());
+        let items = vec!["a.example".to_string(), "::1".to_string()];
+        assert_eq!(parse_allowed_hosts(&allowed_hosts_display(&items)), items);
     }
 
     fn rows_with_labels(labels: &[&str]) -> Vec<SettingsRow> {

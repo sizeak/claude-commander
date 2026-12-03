@@ -1141,15 +1141,23 @@ fn mcp_settings_edits_round_trip_into_config() {
         ["localhost", "cc.example.com"]
     );
 
-    // An empty host list renders and parses as `(none)`, like CORS origins.
-    app.apply_settings_edit(SettingsTab::Server, "mcp_allowed_hosts", "(none)");
+    // An empty host list is enforced as the loopback default, so it renders
+    // as that default — and submitting the row unchanged keeps it empty.
+    app.apply_settings_edit(SettingsTab::Server, "mcp_allowed_hosts", "");
     assert!(app.config.mcp.allowed_hosts.is_empty());
-    let rows = app.build_settings_rows(SettingsTab::Server);
-    let hosts = rows
-        .iter()
-        .find(|r| r.field_key == "mcp_allowed_hosts")
-        .unwrap();
-    assert_eq!(hosts.text_value(), "(none)");
+    let hosts_row = |app: &App| {
+        app.build_settings_rows(SettingsTab::Server)
+            .into_iter()
+            .find(|r| r.field_key == "mcp_allowed_hosts")
+            .unwrap()
+            .text_value()
+            .to_string()
+    };
+    let shown = hosts_row(&app);
+    assert_eq!(shown, "(default: localhost, 127.0.0.1, ::1)");
+    app.apply_settings_edit(SettingsTab::Server, "mcp_allowed_hosts", &shown);
+    assert!(app.config.mcp.allowed_hosts.is_empty());
+    assert_eq!(hosts_row(&app), shown);
 }
 
 #[test]

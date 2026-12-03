@@ -22,7 +22,7 @@ mod view_mode;
 
 pub use config::*;
 pub use config_store::ConfigStore;
-pub use mcp::{McpConfig, McpConflict, persist_token as persist_mcp_token};
+pub use mcp::{McpConfig, McpConflict, default_allowed_hosts, persist_token as persist_mcp_token};
 pub use server::{ServerConfig, persist_token as persist_server_token};
 /// The locked atomic-write plumbing `StateStore` uses, re-exported because the
 /// TUI crate persists `tui.json` beside `state.json` and must take the same lock
