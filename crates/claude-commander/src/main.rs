@@ -97,9 +97,9 @@ fn setup_logging(debug: bool, to_file: bool) -> Result<()> {
         // Use info level for our crate, warn for dependencies. The embedded
         // server shares this subscriber — installing its own would panic on the
         // second global init — so its target is named explicitly here. rmcp
-        // (the embedded MCP listener) logs each connection's lifecycle at info
-        // (rmcp-3.12.1 `src/service.rs:1435`, `:1504`, `:1878`);
-        // the standalone server already keeps it at warn.
+        // (the embedded MCP listener) 3.12.1 logs each connection's lifecycle
+        // at info (`src/service.rs`); the standalone server already keeps it
+        // at warn.
         EnvFilter::new("info")
             .add_directive("claude_commander_server=info".parse()?)
             .add_directive("gix=warn".parse()?)
