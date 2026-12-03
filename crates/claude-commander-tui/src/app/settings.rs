@@ -306,10 +306,12 @@ impl App {
                     // is on screen while screen-sharing, and the STT API key sets
                     // the same precedent by being absent from this UI entirely.
                     // Use the palette's "Copy server token" to hand it to a
-                    // client; typing over this row replaces it. Submitting it
-                    // empty keeps the token, so it cannot be cleared here — on
-                    // purpose: to rotate, delete the key from config.toml and
-                    // the next serve generates a new one.
+                    // client. Typing over this row replaces (rotates) it;
+                    // submitting it empty keeps the token, so it cannot be
+                    // cleared here — on purpose. Deleting the key from
+                    // config.toml also rotates it: the next serve generates a
+                    // new one. A running server keeps the old token until it
+                    // is restarted.
                     SettingsRow {
                         placeholder: true,
                         ..SettingsRow::text(
