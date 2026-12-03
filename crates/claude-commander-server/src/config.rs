@@ -9,8 +9,8 @@
 //!
 //! The dependency direction is unchanged (server → core, never the reverse).
 //! The `CC_SERVER_*` environment layer is core's too
-//! ([`ServerConfig::with_env_overrides`]), since the TUI's settings modal must
-//! check MCP conflicts against what the server will actually run with. What
+//! ([`ServerConfig::with_env_overrides`]), so the standalone server and the
+//! TUI's embedded one apply the same overrides. What
 //! stays here is the refusal to run unauthenticated on a routable address
 //! ([`check_no_auth_bind`]).
 //!

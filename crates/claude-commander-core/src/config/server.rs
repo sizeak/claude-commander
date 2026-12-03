@@ -29,10 +29,6 @@ use figment::{
 };
 use serde::{Deserialize, Serialize};
 
-/// The prefix of the environment variables that override `[server]`, one per
-/// key (`CC_SERVER_PORT` → `port`); see [`ServerConfig::with_env_overrides`].
-pub const ENV_PREFIX: &str = "CC_SERVER_";
-
 /// The default loopback bind address.
 fn default_bind() -> IpAddr {
     IpAddr::V4(Ipv4Addr::LOCALHOST)
@@ -110,11 +106,11 @@ impl ServerConfig {
     /// Core's own loader is file-only (no env provider), so this is the one
     /// place the environment gets a say. It lives here rather than in the
     /// server crate so that everything that must agree with the server about
-    /// what it will run with — the standalone binary, the TUI's embedded
-    /// server, and the settings modal's MCP conflict check — applies one rule.
+    /// what it will run with — the standalone binary and the TUI's embedded
+    /// server — applies one rule.
     /// The server binary's CLI flags layer on top of this, in that crate.
     pub fn with_env_overrides(self) -> Result<Self, Box<figment::Error>> {
-        self.overlaid(Env::prefixed(ENV_PREFIX))
+        self.overlaid(Env::prefixed("CC_SERVER_"))
     }
 
     /// `self` with `overrides` merged over it — the seam
