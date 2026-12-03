@@ -2141,13 +2141,9 @@ impl App {
                                 state.editing =
                                     Some(SettingsEditing::OptionPicker { options, selected });
                             } else {
-                                let current_value = state.rows[state.selected_row].text_value();
-                                let initial =
-                                    if current_value == "(auto)" || current_value == "(none)" {
-                                        String::new()
-                                    } else {
-                                        current_value.to_string()
-                                    };
+                                let initial = editor_initial_value(
+                                    state.rows[state.selected_row].text_value(),
+                                );
                                 state.editing = Some(SettingsEditing::TextInput {
                                     value: initial.into(),
                                 });
@@ -3797,26 +3793,58 @@ fn parse_csv_list(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// The opening of a `(default: …)` placeholder: a row shown this way holds no
+/// value of its own, and names the default that applies instead.
+const DEFAULT_PLACEHOLDER_OPEN: &str = "(default: ";
+
+/// Whether a text row's displayed value is a placeholder for "nothing set" —
+/// `(auto)`, `(none)` or a `(default: …)` — rather than a value. The editor
+/// starts empty on one ([`editor_initial_value`]), so what is typed replaces
+/// it instead of being appended to it.
+fn is_placeholder(shown: &str) -> bool {
+    matches!(shown, "(auto)" | "(none)")
+        || (shown.starts_with(DEFAULT_PLACEHOLDER_OPEN) && shown.ends_with(')'))
+}
+
+/// What the text editor starts with for a row showing `shown`: the value, or
+/// nothing for a placeholder ([`is_placeholder`]).
+fn editor_initial_value(shown: &str) -> String {
+    if is_placeholder(shown) {
+        String::new()
+    } else {
+        shown.to_string()
+    }
+}
+
 /// The MCP Allowed Hosts row's value. An empty list is enforced as the
 /// loopback default ([`McpConfig::effective_allowed_hosts`]), not as "none",
 /// so it is shown as that default.
 fn allowed_hosts_display(items: &[String]) -> String {
     if items.is_empty() {
-        format!("(default: {})", default_allowed_hosts().join(", "))
+        format!(
+            "{DEFAULT_PLACEHOLDER_OPEN}{})",
+            default_allowed_hosts().join(", ")
+        )
     } else {
         csv_list_display(items)
     }
 }
 
-/// Parse the MCP Allowed Hosts row as typed. Submitting the default
-/// placeholder [`allowed_hosts_display`] renders unchanged keeps the list
-/// empty, so the default stays core's rather than being pinned in the file.
+/// Parse the MCP Allowed Hosts row as typed. Any `(default: …)` placeholder
+/// [`allowed_hosts_display`] renders is dropped first, so submitting it
+/// unchanged keeps the list empty (the default stays core's rather than being
+/// pinned in the file), and hosts typed beside it are just those hosts — the
+/// placeholder's fragments are never stored as hosts.
 fn parse_allowed_hosts(value: &str) -> Vec<String> {
-    if value.trim() == allowed_hosts_display(&[]) {
-        Vec::new()
-    } else {
-        parse_csv_list(value)
+    let mut rest = value;
+    let mut kept = String::new();
+    while let Some(start) = rest.find(DEFAULT_PLACEHOLDER_OPEN) {
+        kept.push_str(&rest[..start]);
+        let after = &rest[start..];
+        rest = after.find(')').map_or("", |end| &after[end + 1..]);
     }
+    kept.push_str(rest);
+    parse_csv_list(&kept)
 }
 
 /// Why the server would refuse to start MCP from these tables. The rule and
@@ -3864,6 +3892,33 @@ mod tests {
         assert!(parse_allowed_hosts(&format!("  {shown} ")).is_empty());
         let items = vec!["a.example".to_string(), "::1".to_string()];
         assert_eq!(parse_allowed_hosts(&allowed_hosts_display(&items)), items);
+    }
+
+    /// Hosts typed beside the default placeholder (kept by a paste, or by an
+    /// editor that was not cleared) are the hosts; the placeholder's own
+    /// fragments are never stored as hosts.
+    #[test]
+    fn allowed_hosts_typed_beside_the_default_placeholder_drop_it() {
+        let shown = allowed_hosts_display(&[]);
+        assert_eq!(
+            parse_allowed_hosts(&format!("{shown}, cc.example.com")),
+            ["cc.example.com"]
+        );
+        assert_eq!(
+            parse_allowed_hosts(&format!("cc.example.com,{shown}")),
+            ["cc.example.com"]
+        );
+    }
+
+    /// One predicate decides which row values are placeholders, so the
+    /// editor clears every one of them — including the Allowed Hosts default.
+    #[test]
+    fn the_editor_starts_empty_on_every_placeholder() {
+        for shown in ["(auto)", "(none)", &allowed_hosts_display(&[])] {
+            assert_eq!(editor_initial_value(shown), "", "{shown}");
+        }
+        assert_eq!(editor_initial_value("cc.example.com"), "cc.example.com");
+        assert_eq!(editor_initial_value("(unusual"), "(unusual");
     }
 
     fn rows_with_labels(labels: &[&str]) -> Vec<SettingsRow> {

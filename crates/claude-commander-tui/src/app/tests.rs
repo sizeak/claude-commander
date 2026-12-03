@@ -1160,6 +1160,51 @@ fn mcp_settings_edits_round_trip_into_config() {
     assert_eq!(hosts_row(&app), shown);
 }
 
+/// Editing the MCP Allowed Hosts row while it shows the default placeholder
+/// must start from an empty editor, as `(none)` does: pre-filled with
+/// `(default: localhost, 127.0.0.1, ::1)`, typing a host after it saved the
+/// placeholder's fragments as hosts and locked out `localhost` and `::1`.
+#[tokio::test]
+async fn typing_a_host_over_the_allowed_hosts_default_saves_just_that_host() {
+    use crate::app::SettingsState;
+    use crossterm::event::KeyCode;
+
+    let mut app = make_test_app();
+    app.config.mcp.allowed_hosts.clear();
+    let rows = app.build_settings_rows(SettingsTab::Server);
+    let selected_row = rows
+        .iter()
+        .position(|r| r.field_key == "mcp_allowed_hosts")
+        .unwrap();
+    app.ui_state.modal = Modal::Settings(SettingsState {
+        tab: SettingsTab::Server,
+        selected_row,
+        editing: None,
+        rows,
+        sections_state: Default::default(),
+        workspaces_state: Default::default(),
+        programs_state: Default::default(),
+        theme_scope: Default::default(),
+        search: None,
+    });
+
+    // The Programs helpers feed any settings tab; they only name their origin.
+    feed_programs_key(&mut app, KeyCode::Enter).await;
+    match &app.ui_state.modal {
+        Modal::Settings(s) => match &s.editing {
+            Some(crate::app::SettingsEditing::TextInput { value }) => {
+                assert_eq!(value.value(), "", "the placeholder must not pre-fill");
+            }
+            other => panic!("expected the text editor, got {other:?}"),
+        },
+        _ => panic!("expected a settings modal"),
+    }
+    type_programs(&mut app, "cc.example.com").await;
+    feed_programs_key(&mut app, KeyCode::Enter).await;
+
+    assert_eq!(app.config.mcp.allowed_hosts, ["cc.example.com"]);
+}
+
 #[test]
 fn mcp_settings_reject_bad_values_without_changing_config() {
     let mut app = make_test_app();
