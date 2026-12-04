@@ -8,13 +8,13 @@
 
 use clap::Parser;
 use claude_commander_core::api::{BackgroundOpts, CommanderService};
-use claude_commander_core::config::{ServerConfig, ServerOverrides};
+use claude_commander_core::config::ServerConfig;
 use claude_commander_core::telemetry::FrontendInfo;
 use tracing::{info, warn};
 use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 use claude_commander_server::auth::AuthConfig;
-use claude_commander_server::config::check_no_auth_bind;
+use claude_commander_server::config::{check_no_auth_bind, resolve_config};
 use claude_commander_server::embed::{self, McpTokenOutcome, TokenDecision};
 
 /// Identify this binary to the telemetry layer (required by `CommanderService`).
@@ -63,30 +63,6 @@ fn setup_logging(debug: bool) {
         .with(fmt::layer())
         .with(filter)
         .init();
-}
-
-/// Layer this binary's CLI flags over the `[server]` table core loaded from
-/// `config.toml` (and the `CC_SERVER_*` environment overrides
-/// [`ServerConfig::with_env_overrides`] adds), recording which flag supplied
-/// each value it replaced so a refusal can name it.
-fn resolve_config(
-    base: ServerConfig,
-    cli: &Cli,
-) -> Result<(ServerConfig, ServerOverrides), Box<dyn std::error::Error>> {
-    let (mut cfg, mut overrides) = base.with_env_overrides()?;
-    if let Some(bind) = cli.bind {
-        cfg.bind = bind;
-        overrides.set("bind", "--bind");
-    }
-    if let Some(port) = cli.port {
-        cfg.port = port;
-        overrides.set("port", "--port");
-    }
-    if let Some(token) = &cli.token {
-        cfg.token = Some(token.clone());
-        overrides.set("token", "--token");
-    }
-    Ok((cfg, overrides))
 }
 
 /// Resolve the authentication policy from flags + config.
@@ -143,7 +119,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     setup_logging(cli.debug);
 
     let mut config = claude_commander_core::Config::load()?;
-    let (cfg, overrides) = resolve_config(config.server.clone(), &cli)?;
+    let (cfg, overrides) =
+        resolve_config(config.server.clone(), cli.bind, cli.port, cli.token.clone())?;
 
     // Hard error (not just a warning) if --allow-no-auth is used on a
     // non-loopback bind: that would expose an unauthenticated API to the
