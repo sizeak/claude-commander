@@ -51,6 +51,9 @@ fn cors_layer(allowed_origins: &[String]) -> CorsLayer {
     }
     let origins: Vec<HeaderValue> = allowed_origins
         .iter()
+        // Trimmed, as `invalid_cors_origin` validated it: a padded entry
+        // would otherwise be a header value no `Origin` can equal.
+        .map(|o| o.trim())
         .filter_map(|o| match HeaderValue::from_str(o) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -226,6 +229,27 @@ mod tests {
     async fn allowed_origin_gets_cors_header() {
         let dir = TempDir::new().unwrap();
         let state = test_state(&dir).with_cors(vec![ALLOWED.to_string()]);
+        let app = super::build_router(state);
+
+        let req = Request::get("/api/config")
+            .header(header::ORIGIN, ALLOWED)
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        let allow = resp
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .and_then(|v| v.to_str().ok());
+        assert_eq!(allow, Some(ALLOWED));
+    }
+
+    /// A padded entry — which `invalid_cors_origin` trims before validating,
+    /// so the settings modal accepts it — matches the bare origin a browser
+    /// sends, rather than becoming a header value with spaces in it.
+    #[tokio::test]
+    async fn a_padded_entry_matches_the_bare_origin() {
+        let dir = TempDir::new().unwrap();
+        let state = test_state(&dir).with_cors(vec![format!("  {ALLOWED} ")]);
         let app = super::build_router(state);
 
         let req = Request::get("/api/config")

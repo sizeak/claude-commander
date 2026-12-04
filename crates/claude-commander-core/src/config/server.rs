@@ -205,7 +205,10 @@ impl ServerConfig {
 ///
 /// Valid here: a lower-case scheme, `://`, and an authority that passes the
 /// same host rule as MCP Allowed Hosts ([`super::invalid_allowed_host`]) and
-/// parses as a URI authority (so an IPv6 host must be bracketed). The opaque
+/// parses as a URI authority (so an IPv6 host must be bracketed), with no
+/// explicit default port for the scheme (`https://x:443` is sent as
+/// `https://x`). Surrounding whitespace is ignored, as `cors_layer` trims each
+/// entry before building its header value. The opaque
 /// origin `null` is refused: it matches every sandboxed iframe and `file://`
 /// page, which is never what an allowlist means.
 pub fn invalid_cors_origin(entry: &str) -> bool {
@@ -217,10 +220,31 @@ pub fn invalid_cors_origin(entry: &str) -> bool {
         && scheme
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '+' | '-' | '.'));
-    !scheme_ok
+    if !scheme_ok
         || authority.chars().any(|c| c.is_ascii_uppercase())
-        || http::uri::Authority::try_from(authority).is_err()
         || super::invalid_allowed_host(authority)
+    {
+        return true;
+    }
+    let Ok(parsed) = http::uri::Authority::try_from(authority) else {
+        return true;
+    };
+    // A browser omits the scheme's default port from `Origin`, so an entry
+    // spelling it out is one byte-comparison can never equal.
+    parsed
+        .port_u16()
+        .is_some_and(|port| Some(port) == scheme_default_port(scheme))
+}
+
+/// The default port of a WHATWG "special" scheme, which an origin's
+/// serialisation leaves out (URL Standard, "special scheme" table).
+fn scheme_default_port(scheme: &str) -> Option<u16> {
+    match scheme {
+        "http" | "ws" => Some(80),
+        "https" | "wss" => Some(443),
+        "ftp" => Some(21),
+        _ => None,
+    }
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -263,6 +287,10 @@ mod tests {
             "http://[::1]:5173",
             " https://cc.example.com ",
             "chrome-extension://abcdef",
+            // Only the scheme's *own* default port is dropped.
+            "http://cc.example.com:443",
+            "https://cc.example.com:80",
+            "https://cc.example.com:8443",
         ] {
             assert!(!invalid_cors_origin(ok), "{ok:?} should be accepted");
         }
@@ -283,6 +311,12 @@ mod tests {
             "http://::1",
             "http://bad host",
             "null",
+            // A browser leaves a scheme's default port out of `Origin`.
+            "http://cc.example.com:80",
+            "https://cc.example.com:443",
+            " https://cc.example.com:443 ",
+            "ws://cc.example.com:80",
+            "wss://cc.example.com:443",
         ] {
             assert!(invalid_cors_origin(bad), "{bad:?} should be refused");
         }
