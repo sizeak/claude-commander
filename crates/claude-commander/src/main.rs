@@ -33,19 +33,28 @@ fn frontend() -> claude_commander_core::telemetry::FrontendInfo {
     claude_commander_core::telemetry::FrontendInfo::new(NAME, VERSION)
 }
 
-/// Unwrap a session lookup for a one-shot command. A miss, or a query that
-/// matches several sessions, prints why (naming the candidates) and exits 1;
-/// any other failure propagates.
+/// Print a one-shot command's failure and exit with its code.
+fn exit_with(exit: claude_commander_core::cli::CliExit) -> ! {
+    eprintln!("{}", exit.message);
+    std::process::exit(exit.code);
+}
+
+/// Unwrap a session lookup for a one-shot command, exiting on a miss or an
+/// ambiguous query ([`claude_commander_core::cli::session_lookup_exit`]).
 fn session_or_exit<T>(lookup: claude_commander_core::Result<Option<T>>, query: &str) -> Result<T> {
-    use claude_commander_core::{Error, error::SessionError};
-    match lookup {
-        Ok(Some(found)) => return Ok(found),
-        Ok(None) => eprintln!("Session not found: {query}"),
-        Err(Error::Session(e @ SessionError::Ambiguous { .. })) => eprintln!("{e}"),
-        Err(e) => return Err(e.into()),
+    match claude_commander_core::cli::session_lookup_exit(lookup, query)? {
+        Ok(found) => Ok(found),
+        Err(exit) => exit_with(exit),
     }
-    eprintln!("Use 'claude-commander list' to see available sessions.");
-    std::process::exit(1);
+}
+
+/// Log or exit on how a CLI attach ended
+/// ([`claude_commander_core::cli::attach_exit`]).
+fn finish_attach<E: std::fmt::Display>(result: std::result::Result<AttachResult, E>) {
+    match claude_commander_core::cli::attach_exit(result) {
+        claude_commander_core::cli::AttachEnd::Left(msg) => info!("{msg}"),
+        claude_commander_core::cli::AttachEnd::Exit(exit) => exit_with(exit),
+    }
 }
 
 /// The remote-backend factory injected into the TUI. Keeps core free of a
@@ -201,7 +210,7 @@ async fn execute_attach(session_name: &str, editor_triggers: Vec<Vec<u8>>) {
     // CLI `attach` resolves a Claude session by title/ID, never a shell. The
     // review toggle has no standalone UI here, so it's disabled (empty triggers).
     // Voice input needs the TUI's conversation runtime, so it's disabled here too.
-    match attach_to_session(
+    let result = attach_to_session(
         session_name,
         editor_triggers,
         Vec::new(),
@@ -210,30 +219,8 @@ async fn execute_attach(session_name: &str, editor_triggers: Vec<Vec<u8>>) {
         std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         true,
     )
-    .await
-    {
-        Ok(outcome) => match outcome.result {
-            AttachResult::Detached
-            | AttachResult::SwitchToShell
-            | AttachResult::SwitchToReview
-            | AttachResult::OpenEditor
-            // The CLI attach sets `switcher_enabled: false`, so Ctrl+Space
-            // reaches the pane and this never fires; it is here so adding a
-            // frontend-serviced result can't silently fall through.
-            | AttachResult::OpenSwitcher => {
-                info!("Detached from session");
-            }
-            AttachResult::SessionEnded => {
-                info!("Session ended");
-            }
-            AttachResult::Error(e) => {
-                eprintln!("Attach error: {}", e);
-            }
-        },
-        Err(e) => {
-            eprintln!("Failed to attach: {}", e);
-        }
-    }
+    .await;
+    finish_attach(result.map(|outcome| outcome.result));
 }
 
 /// Attach to a session on a remote server over the backend's WebSocket
@@ -245,24 +232,9 @@ async fn execute_remote_attach(
     query: &str,
     editor_triggers: Vec<Vec<u8>>,
 ) {
-    match claude_commander_core::tmux::attach_backend_session(backend, query, editor_triggers).await
-    {
-        Ok(outcome) => match outcome.result {
-            AttachResult::Detached
-            | AttachResult::SwitchToShell
-            | AttachResult::SwitchToReview
-            | AttachResult::OpenEditor
-            | AttachResult::OpenSwitcher => info!("Detached from remote session"),
-            AttachResult::SessionEnded => info!("Remote session ended"),
-            AttachResult::Error(e) => eprintln!("Attach error: {e}"),
-        },
-        // A miss or an ambiguous query (the server's 409, naming the
-        // candidates) never reached a session, so the command failed.
-        Err(e) => {
-            eprintln!("Failed to attach: {e}");
-            std::process::exit(1);
-        }
-    }
+    let result =
+        claude_commander_core::tmux::attach_backend_session(backend, query, editor_triggers).await;
+    finish_attach(result.map(|outcome| outcome.result));
 }
 
 #[tokio::main]
@@ -541,7 +513,7 @@ async fn main() -> Result<()> {
                 }
                 None => {
                     eprintln!("Session not found or has no live tmux session: {}", session);
-                    eprintln!("Use 'claude-commander list' to see available sessions.");
+                    eprintln!("{}", claude_commander_core::cli::LIST_HINT);
                     std::process::exit(1);
                 }
             }
