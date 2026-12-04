@@ -304,19 +304,9 @@ mod tests {
         dir: &TempDir,
         specs: &[(&str, Option<&str>)],
     ) -> (AppState, Vec<claude_commander_core::session::SessionId>) {
-        use claude_commander_core::api::CommanderService;
         use claude_commander_core::config::storage::AppState as CoreState;
-        use claude_commander_core::config::{Config, ConfigStore, StateStore};
         use claude_commander_core::session::{Project, SessionId, WorktreeSession};
-        use claude_commander_core::telemetry::FrontendInfo;
-        use std::sync::Arc;
 
-        let mut config = Config::default();
-        config.telemetry.enabled = false;
-        // `projects_dir` defaults to the user's REAL `~/Projects`, which the
-        // repo-clone paths write into. Pin it under `dir`, matching the shared
-        // `handlers/test_support.rs` fixture.
-        config.projects_dir = Some(dir.path().join("projects"));
         let mut core = CoreState::default();
         let mut project = Project::new("p", std::path::PathBuf::from("/tmp/p"), "main");
         let pid = project.id;
@@ -340,21 +330,8 @@ mod tests {
             ids.push(sid);
         }
         core.projects.insert(pid, project);
-
-        let config_store = Arc::new(ConfigStore::with_path(
-            config,
-            dir.path().join("config.toml"),
-        ));
-        // The store's `mutate` re-reads state from disk (crash-safe write cycle),
-        // so persist the seeded state before wrapping it — otherwise the first
-        // mutation would read an empty file and drop the session.
-        let state_path = dir.path().join("state.json");
-        std::fs::write(&state_path, serde_json::to_string(&core).unwrap()).unwrap();
-        let store = Arc::new(StateStore::with_path(core, state_path));
-        let service =
-            CommanderService::new(config_store, store, FrontendInfo::new("test", "0.0.0"));
         (
-            AppState::new(service, crate::auth::AuthConfig::Disabled),
+            crate::handlers::test_support::test_state_with(dir, core),
             ids,
         )
     }

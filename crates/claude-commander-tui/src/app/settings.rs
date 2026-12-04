@@ -1681,12 +1681,10 @@ impl App {
                     // URL) is refused rather than stored — core's
                     // `invalid_allowed_host` owns that rule.
                     "mcp_allowed_hosts" => {
-                        let hosts = parse_csv_list(value);
-                        if let Some(bad) = hosts.iter().find(|h| invalid_allowed_host(h)) {
-                            self.set_status_message(format!("Not a host: {bad}"), 4);
-                            return;
+                        match self.parse_list(value, invalid_allowed_host, "a host") {
+                            Some(hosts) => mcp.allowed_hosts = hosts,
+                            None => return,
                         }
-                        mcp.allowed_hosts = hosts;
                     }
                     "server_token" => {
                         let trimmed = value.trim();
@@ -1703,12 +1701,10 @@ impl App {
                     // `invalid_cors_origin` owns that rule — or it is refused
                     // rather than stored as one that never matches.
                     "server_cors_allowed_origins" => {
-                        let origins = parse_csv_list(value);
-                        if let Some(bad) = origins.iter().find(|o| invalid_cors_origin(o)) {
-                            self.set_status_message(format!("Not an origin: {bad}"), 4);
-                            return;
+                        match self.parse_list(value, invalid_cors_origin, "an origin") {
+                            Some(origins) => server.cors_allowed_origins = origins,
+                            None => return,
                         }
-                        server.cors_allowed_origins = origins;
                     }
                     _ => {
                         warn!("Unknown server setting: {}", field_key);
@@ -1761,6 +1757,22 @@ impl App {
                 None
             }
         }
+    }
+
+    /// Parse a comma-separated list typed into the settings modal, refusing
+    /// it (and flashing "Not {noun}: <entry>") if any entry is `invalid`.
+    fn parse_list(
+        &mut self,
+        value: &str,
+        invalid: fn(&str) -> bool,
+        noun: &str,
+    ) -> Option<Vec<String>> {
+        let items = parse_csv_list(value);
+        if let Some(bad) = items.iter().find(|i| invalid(i)) {
+            self.set_status_message(format!("Not {noun}: {bad}"), 4);
+            return None;
+        }
+        Some(items)
     }
 
     /// Set a boolean General-tab setting to a typed value and persist.

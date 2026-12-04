@@ -89,10 +89,7 @@ impl std::fmt::Debug for RemoteServerConfig {
         f.debug_struct("RemoteServerConfig")
             .field("name", &self.name)
             .field("url", &self.url)
-            .field(
-                "token",
-                &self.token.as_ref().map(|_| "<redacted>").unwrap_or("None"),
-            )
+            .field("token", &super::redacted_token(&self.token))
             .finish()
     }
 }

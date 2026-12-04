@@ -56,19 +56,14 @@ pub fn session_lookup_exit<T>(
     Ok(Err(CliExit::failure(format!("{why}\n{LIST_HINT}"))))
 }
 
-/// How a CLI attach ended.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AttachEnd {
-    /// The session was left (detached, or it ended): log this, exit 0.
-    Left(&'static str),
-    /// The attach failed, or never reached a session.
-    Exit(CliExit),
-}
-
-/// Decide how a CLI attach (local or remote) ends the command. A failure to
-/// reach a session at all — a miss, or an ambiguous query such as a remote
-/// server's 409 — is a failed command, as is an error mid-attach.
-pub fn attach_exit<E: std::fmt::Display>(result: Result<AttachResult, E>) -> AttachEnd {
+/// Decide how a CLI attach (local or remote) ends the command: `Ok` with the
+/// message to log when the session was left (detached, or it ended), or the
+/// exit when it failed. A failure to reach a session at all — a miss, or an
+/// ambiguous query such as a remote server's 409 — is a failed command, as is
+/// an error mid-attach.
+pub fn attach_exit<E: std::fmt::Display>(
+    result: Result<AttachResult, E>,
+) -> Result<&'static str, CliExit> {
     match result {
         Ok(
             AttachResult::Detached
@@ -79,10 +74,10 @@ pub fn attach_exit<E: std::fmt::Display>(result: Result<AttachResult, E>) -> Att
             // reaches the pane and this never fires; it is here so adding a
             // frontend-serviced result can't silently fall through.
             | AttachResult::OpenSwitcher,
-        ) => AttachEnd::Left("Detached from session"),
-        Ok(AttachResult::SessionEnded) => AttachEnd::Left("Session ended"),
-        Ok(AttachResult::Error(e)) => AttachEnd::Exit(CliExit::failure(format!("Attach error: {e}"))),
-        Err(e) => AttachEnd::Exit(CliExit::failure(format!("Failed to attach: {e}"))),
+        ) => Ok("Detached from session"),
+        Ok(AttachResult::SessionEnded) => Ok("Session ended"),
+        Ok(AttachResult::Error(e)) => Err(CliExit::failure(format!("Attach error: {e}"))),
+        Err(e) => Err(CliExit::failure(format!("Failed to attach: {e}"))),
     }
 }
 
@@ -454,12 +449,12 @@ mod tests {
         ] {
             assert_eq!(
                 attach_exit(Ok::<_, String>(result)),
-                AttachEnd::Left("Detached from session")
+                Ok("Detached from session")
             );
         }
         assert_eq!(
             attach_exit(Ok::<_, String>(AttachResult::SessionEnded)),
-            AttachEnd::Left("Session ended")
+            Ok("Session ended")
         );
     }
 
@@ -467,7 +462,7 @@ mod tests {
     fn an_attach_error_exits_1() {
         assert_eq!(
             attach_exit(Ok::<_, String>(AttachResult::Error("pty".into()))),
-            AttachEnd::Exit(CliExit::failure("Attach error: pty"))
+            Err(CliExit::failure("Attach error: pty"))
         );
     }
 
@@ -477,7 +472,7 @@ mod tests {
         // command, not a quiet detach.
         assert_eq!(
             attach_exit::<&str>(Err("\"ab\" matches 2 sessions")),
-            AttachEnd::Exit(CliExit::failure(
+            Err(CliExit::failure(
                 "Failed to attach: \"ab\" matches 2 sessions"
             ))
         );

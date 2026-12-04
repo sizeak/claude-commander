@@ -15,7 +15,7 @@
 use claude_commander_protocol::api::SessionInfo;
 use claude_commander_viewmodel::resolve::{Resolution, resolve_session};
 
-use super::format::join_shown;
+use super::format::{display_name, join_shown};
 
 /// A session a tool's name resolved to.
 #[derive(Debug)]
@@ -45,10 +45,7 @@ pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<Resolved, String
             "No session matches \"{query}\". Use list_sessions to see what is running."
         )),
         Resolution::Ambiguous { candidates, total } => {
-            let names: Vec<String> = candidates
-                .iter()
-                .map(|s| format!("{} ({})", s.title, s.project_name))
-                .collect();
+            let names: Vec<String> = candidates.iter().map(|s| display_name(s, true)).collect();
             Err(format!(
                 "\"{query}\" matches more than one session. Did you mean {}? Ask again with the exact title.",
                 join_shown(&names, total, "or")

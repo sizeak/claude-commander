@@ -225,7 +225,7 @@ impl CommanderMcp {
             // and still return n lines.
             let pane = tool_err(
                 self.service
-                    .get_pane_content(&info.session_id.as_uuid().to_string(), Some(n))
+                    .pane_content(&info.session_id, Some(n))
                     .await,
                 &format!("read {}'s output", info.title),
             )?;
@@ -343,16 +343,12 @@ mod tests {
     /// A service seeded with stopped sessions (so no handler reaches tmux).
     fn seeded(dir: &TempDir, titles: &[&str]) -> CommanderMcp {
         let with_ids: Vec<(&str, Option<&str>)> = titles.iter().map(|t| (*t, None)).collect();
-        seeded_with_ids(dir, &with_ids)
+        seeded_at(dir, None, &with_ids)
     }
 
-    /// [`seeded`], with a chosen id for any session that names one.
-    fn seeded_with_ids(dir: &TempDir, sessions: &[(&str, Option<&str>)]) -> CommanderMcp {
-        seeded_at(dir, None, sessions)
-    }
-
-    /// [`seeded_with_ids`], with every session's worktree (and the project's
-    /// repository) at `repo` when given, rather than a path that does not exist.
+    /// [`seeded`], with a chosen id for any session that names one, and every
+    /// session's worktree (and the project's repository) at `repo` when given,
+    /// rather than a path that does not exist.
     fn seeded_at(
         dir: &TempDir,
         repo: Option<&std::path::Path>,
@@ -505,8 +501,9 @@ mod tests {
     #[tokio::test]
     async fn get_session_reports_ambiguous_ids_and_unicode_titles() {
         let dir = TempDir::new().unwrap();
-        let mcp = seeded_with_ids(
+        let mcp = seeded_at(
             &dir,
+            None,
             &[
                 ("One", Some("3fa91111-0000-4000-8000-000000000000")),
                 ("Two", Some("3fa92222-0000-4000-8000-000000000000")),

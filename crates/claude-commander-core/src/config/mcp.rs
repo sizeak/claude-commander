@@ -288,10 +288,7 @@ impl std::fmt::Debug for McpConfig {
             .field("enabled", &self.enabled)
             .field("bind", &self.bind)
             .field("port", &self.port)
-            .field(
-                "token",
-                &self.token.as_ref().map(|_| "<redacted>").unwrap_or("None"),
-            )
+            .field("token", &super::redacted_token(&self.token))
             .field("allowed_hosts", &self.allowed_hosts)
             .finish()
     }

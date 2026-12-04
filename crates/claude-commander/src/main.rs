@@ -52,8 +52,8 @@ fn session_or_exit<T>(lookup: claude_commander_core::Result<Option<T>>, query: &
 /// ([`claude_commander_core::cli::attach_exit`]).
 fn finish_attach<E: std::fmt::Display>(result: std::result::Result<AttachResult, E>) {
     match claude_commander_core::cli::attach_exit(result) {
-        claude_commander_core::cli::AttachEnd::Left(msg) => info!("{msg}"),
-        claude_commander_core::cli::AttachEnd::Exit(exit) => exit_with(exit),
+        Ok(msg) => info!("{msg}"),
+        Err(exit) => exit_with(exit),
     }
 }
 

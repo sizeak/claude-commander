@@ -66,7 +66,7 @@ impl std::fmt::Debug for EmbeddedServerStatus {
                 .field("url", url)
                 .field(
                     "token",
-                    &token.as_ref().map(|_| "<redacted>").unwrap_or("None"),
+                    &claude_commander_core::config::redacted_token(token),
                 )
                 .field("mcp_failure", mcp_failure)
                 .finish(),

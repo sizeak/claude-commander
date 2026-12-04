@@ -182,17 +182,6 @@ impl ServerOverrides {
     }
 }
 
-impl ServerConfig {
-    /// The configured CORS origins that no browser request can match (see
-    /// [`invalid_cors_origin`]), in order.
-    pub fn invalid_cors_origins(&self) -> impl Iterator<Item = &str> {
-        self.cors_allowed_origins
-            .iter()
-            .map(String::as_str)
-            .filter(|o| invalid_cors_origin(o))
-    }
-}
-
 /// Whether a CORS allowlist entry can never match a browser's `Origin` header.
 ///
 /// The server turns each entry into a `HeaderValue` and `tower-http`'s
@@ -254,10 +243,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("auto_start", &self.auto_start)
             .field("bind", &self.bind)
             .field("port", &self.port)
-            .field(
-                "token",
-                &self.token.as_ref().map(|_| "<redacted>").unwrap_or("None"),
-            )
+            .field("token", &super::redacted_token(&self.token))
             .field("tls_cert_path", &self.tls_cert_path)
             .field("tls_key_path", &self.tls_key_path)
             .field("cors_allowed_origins", &self.cors_allowed_origins)
@@ -320,14 +306,6 @@ mod tests {
         ] {
             assert!(invalid_cors_origin(bad), "{bad:?} should be refused");
         }
-        let cfg = ServerConfig {
-            cors_allowed_origins: vec!["https://a.example".into(), "a.example".into()],
-            ..Default::default()
-        };
-        assert_eq!(
-            cfg.invalid_cors_origins().collect::<Vec<_>>(),
-            ["a.example"]
-        );
     }
 
     #[test]

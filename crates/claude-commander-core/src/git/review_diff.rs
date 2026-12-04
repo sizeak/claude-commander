@@ -16,7 +16,7 @@ use std::process::Stdio;
 use tracing::warn;
 use xxhash_rust::xxh3::Xxh3;
 
-use super::diff::untracked_patch_and_count;
+use super::diff::{list_untracked, untracked_patch_of};
 use crate::error::{GitError, Result};
 
 /// A composed review diff, plus whether it is the diff the caller actually
@@ -88,29 +88,33 @@ impl ComposedDiff {
 /// reviewed marks) against it, so a swallowed git failure would silently delete
 /// the user's review feedback.
 pub async fn compose_review_diff(worktree: &Path, base: &str) -> Result<ComposedDiff> {
-    compose(worktree, base, None).await
+    compose_review_diff_within(worktree, base, None).await
 }
 
 /// [`compose_review_diff`] for a caller that will cut the result to `budget`
-/// bytes anyway: once the composition reaches that size, no further untracked
-/// file is diffed (the tracked half is always whole). The result is then marked
-/// incomplete, so it must never be used to prune per-file review state.
+/// bytes anyway (`None` is no budget): once the composition reaches that size,
+/// no further untracked file is diffed (the tracked half is always whole). The
+/// result is then marked incomplete, so it must never be used to prune per-file
+/// review state.
 pub async fn compose_review_diff_within(
     worktree: &Path,
     base: &str,
-    budget: usize,
+    budget: Option<usize>,
 ) -> Result<ComposedDiff> {
-    compose(worktree, base, Some(budget)).await
-}
-
-async fn compose(worktree: &Path, base: &str, budget: Option<usize>) -> Result<ComposedDiff> {
     // Force standard `a/`/`b/` prefixes so the parser is independent of the
     // user's `diff.mnemonicPrefix` config (which would emit `i/`/`w/`/`c/`).
-    let (mut diff, degraded_to_head) =
-        diff_against_base(worktree, base, &["--src-prefix=a/", "--dst-prefix=b/"]).await?;
+    let (tracked, listing) = tokio::join!(
+        diff_against_base(worktree, base, &["--src-prefix=a/", "--dst-prefix=b/"]),
+        list_untracked(worktree),
+    );
+    let (mut diff, degraded_to_head) = tracked?;
 
-    let untracked =
-        untracked_patch_and_count(worktree, budget.map(|b| b.saturating_sub(diff.len()))).await;
+    let untracked = untracked_patch_of(
+        worktree,
+        listing,
+        budget.map(|b| b.saturating_sub(diff.len())),
+    )
+    .await;
     if !untracked.patch.is_empty() {
         if !diff.is_empty() && !diff.ends_with('\n') {
             diff.push('\n');
@@ -1386,19 +1390,23 @@ index 0000000..2222222
         assert_eq!(whole.untracked, UntrackedCoverage::Complete);
 
         // The tracked half alone fills the budget: no untracked file is diffed.
-        let tracked_only = compose_review_diff_within(p, "HEAD", 1).await.unwrap();
+        let tracked_only = compose_review_diff_within(p, "HEAD", Some(1))
+            .await
+            .unwrap();
         assert!(tracked_only.raw.contains("+v2"), "{}", tracked_only.raw);
         assert!(!tracked_only.raw.contains("new file mode"));
         assert_eq!(tracked_only.untracked, UntrackedCoverage::OverBudget);
 
         // Room for the tracked half and a little more: one untracked file, then stop.
         let budget = tracked_only.raw.len() + 1;
-        let partial = compose_review_diff_within(p, "HEAD", budget).await.unwrap();
+        let partial = compose_review_diff_within(p, "HEAD", Some(budget))
+            .await
+            .unwrap();
         assert_eq!(partial.raw.matches("new file mode").count(), 1);
         assert_eq!(partial.untracked, UntrackedCoverage::OverBudget);
 
         // A budget the whole composition fits in changes nothing.
-        let roomy = compose_review_diff_within(p, "HEAD", 1 << 20)
+        let roomy = compose_review_diff_within(p, "HEAD", Some(1 << 20))
             .await
             .unwrap();
         assert_eq!(roomy, whole);

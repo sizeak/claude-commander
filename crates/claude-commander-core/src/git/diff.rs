@@ -271,7 +271,7 @@ impl UntrackedPatch {
 /// The worktree's untracked (and not ignored) files, or `None` when git cannot
 /// enumerate them. Shared by the untracked patch and the diffstat summary, so
 /// the two count the same files.
-async fn list_untracked(path: &Path) -> Option<Vec<String>> {
+pub(crate) async fn list_untracked(path: &Path) -> Option<Vec<String>> {
     let out = git_command()
         .current_dir(path)
         .args(["ls-files", "--others", "--exclude-standard"])
@@ -311,9 +311,19 @@ pub(crate) async fn untracked_patch_and_count(
     path: &Path,
     budget: Option<usize>,
 ) -> UntrackedPatch {
+    untracked_patch_of(path, list_untracked(path).await, budget).await
+}
+
+/// [`untracked_patch_and_count`] over a listing ([`list_untracked`]) the caller
+/// already took, so it can run beside other git work.
+pub(crate) async fn untracked_patch_of(
+    path: &Path,
+    files: Option<Vec<String>>,
+    budget: Option<usize>,
+) -> UntrackedPatch {
     // Can't even enumerate: report incompleteness, since untracked files may
     // well exist and would look "absent" to a pruning caller.
-    let Some(files) = list_untracked(path).await else {
+    let Some(files) = files else {
         return UntrackedPatch::default();
     };
     let count = files.len();

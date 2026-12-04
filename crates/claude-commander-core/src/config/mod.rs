@@ -35,6 +35,12 @@ pub use server::{
 /// `StateStore` keeps a single public path.
 pub use store::{atomic_write, open_lock_file};
 
+/// How a `Debug` impl shows an optional credential: its presence, never its
+/// value.
+pub fn redacted_token(token: &Option<String>) -> &'static str {
+    token.as_ref().map_or("None", |_| "<redacted>")
+}
+
 /// Write `contents` to `path` atomically, restricting the file to owner
 /// read/write (`0o600`) on Unix. The config file carries remote-server bearer
 /// tokens, so it must not be group/world-readable — and a mid-write crash must

@@ -662,7 +662,7 @@ impl CommanderService {
             AgentState::Unknown
         };
 
-        let diff_stat = session_diff_stat(&found).await;
+        let diff_stat = diff_stat_at(&found.worktree_path, ReviewBase::of(&found)).await;
 
         let pane_content = if found.status.is_active() && lines.is_some() {
             let n = lines.map(clamp_log_lines);
@@ -707,11 +707,9 @@ impl CommanderService {
         let Some(base) = review_ref_at(&worktree, base).await else {
             return Ok(None);
         };
-        let composed = match budget {
-            Some(budget) => compose_review_diff_within(&worktree, &base, budget).await?,
-            None => compose_review_diff(&worktree, &base).await?,
-        };
-        Ok(Some(composed))
+        Ok(Some(
+            compose_review_diff_within(&worktree, &base, budget).await?,
+        ))
     }
 
     pub async fn get_pane_content(
@@ -719,15 +717,31 @@ impl CommanderService {
         query: &str,
         lines: Option<usize>,
     ) -> Result<Option<String>> {
-        let state = self.store.read().await;
-        let Some(session) = find_session(&state, query)? else {
+        let id = find_session(&*self.store.read().await, query)?.map(|s| s.id);
+        match id {
+            Some(id) => self.pane_content(&id, lines).await,
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::get_pane_content`] for a session already resolved to its id;
+    /// `None` when no session has it (or its pane cannot be captured).
+    pub async fn pane_content(
+        &self,
+        session_id: &SessionId,
+        lines: Option<usize>,
+    ) -> Result<Option<String>> {
+        let tmux_name = self
+            .store
+            .read()
+            .await
+            .sessions
+            .get(session_id)
+            .map(|s| s.tmux_session_name.clone());
+        let Some(tmux_name) = tmux_name else {
             return Ok(None);
         };
-        let tmux_name = session.tmux_session_name.clone();
-        drop(state);
-
-        let n = lines.map(clamp_log_lines);
-        capture_pane(&self.manager.tmux, &tmux_name, n).await
+        capture_pane(&self.manager.tmux, &tmux_name, lines.map(clamp_log_lines)).await
     }
 
     /// Resolve a session query (full UUID, ID prefix, or exact title) to its
@@ -3315,17 +3329,6 @@ async fn capture_pane(
     Ok(Some(executor.execute(&args).await?))
 }
 
-/// A session's diffstat summary, or `None` when its worktree is not on disk.
-///
-/// Resolves the base exactly as the review view does — prefer the PR target
-/// branch, then the captured fork point, then HEAD — and passes it through the
-/// merge-base so the stat counts only this branch's changes (not changes the
-/// base accrued since the fork). Keeps the CLI diffstat consistent with the
-/// review diff.
-async fn session_diff_stat(session: &WorktreeSession) -> Option<String> {
-    diff_stat_at(&session.worktree_path, ReviewBase::of(session)).await
-}
-
 /// The git ref a session's diff is taken against, or `None` when its worktree
 /// is not on disk. Shared by every per-session diff reader
 /// ([`CommanderService::diff_stat`], [`CommanderService::review_diff`]) so
@@ -3338,7 +3341,13 @@ async fn review_ref_at(worktree: &Path, base: ReviewBase) -> Option<String> {
 }
 
 /// The diffstat summary of `worktree` against `base`, resolved by
-/// [`review_ref_at`].
+/// [`review_ref_at`], or `None` when the worktree is not on disk.
+///
+/// The base is resolved exactly as the review view does — prefer the PR target
+/// branch, then the captured fork point, then HEAD — and passed through the
+/// merge-base so the stat counts only this branch's changes (not changes the
+/// base accrued since the fork). Keeps the CLI diffstat consistent with the
+/// review diff.
 async fn diff_stat_at(worktree: &Path, base: ReviewBase) -> Option<String> {
     let base = review_ref_at(worktree, base).await?;
     diff_stat_summary(worktree, &base).await

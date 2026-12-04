@@ -74,7 +74,7 @@ fn spans_projects(sessions: &[&SessionInfo]) -> bool {
         .any(|w| w[0].project_id != w[1].project_id)
 }
 
-fn display_name(info: &SessionInfo, with_project: bool) -> String {
+pub(crate) fn display_name(info: &SessionInfo, with_project: bool) -> String {
     if with_project {
         format!("{} ({})", info.title, info.project_name)
     } else {
@@ -311,7 +311,7 @@ pub fn session_detail(
 ) -> (String, Value) {
     let activity = Activity::classify(info.status, agent);
     let mut lines = vec![
-        format!("{} ({})", info.title, info.project_name),
+        display_name(info, true),
         format!("Status: {}.", label(activity)),
         format!("Branch: {}.", info.branch),
         format!("Program: {}.", info.program),
@@ -407,7 +407,7 @@ pub fn cap_diff(diff: &str, whole: bool) -> String {
             if shown == 0 {
                 // The first line alone is over the cap: show what fits of it
                 // rather than an answer with no diff in it at all.
-                out.push_str(prefix_within(line, MAX_DIFF_BYTES - 1));
+                out.push_str(&line[..line.floor_char_boundary(MAX_DIFF_BYTES - 1)]);
                 out.push('\n');
                 out.push_str(&format!(
                     "[diff truncated: showing part of the first of {total} lines]\n"
@@ -426,19 +426,6 @@ pub fn cap_diff(diff: &str, whole: bool) -> String {
         ));
     }
     out
-}
-
-/// The longest prefix of `s` that is at most `max` bytes and ends on a char
-/// boundary.
-fn prefix_within(s: &str, max: usize) -> &str {
-    if s.len() <= max {
-        return s;
-    }
-    let end = (0..=max)
-        .rev()
-        .find(|&i| s.is_char_boundary(i))
-        .unwrap_or(0);
-    &s[..end]
 }
 
 /// The `list_projects` answer: at most [`MAX_LIST`] projects, then "N more".
