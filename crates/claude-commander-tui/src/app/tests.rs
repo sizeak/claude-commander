@@ -1431,18 +1431,10 @@ async fn optional_rows_open_empty_over_their_placeholder() {
     }
 }
 
-/// The microphone picker's "system default" entry is a typed `None`, not the
-/// string `(default)`: a device whose real id is spelled `(default)` is kept
-/// as that device, both when stored and when the picker is opened and
-/// committed over it.
-#[tokio::test]
-async fn microphone_named_like_the_default_is_not_the_default() {
-    use crate::app::{SettingsEditing, SettingsState};
+/// Open the Voice tab's microphone picker over a configured device.
+async fn open_microphone_picker(app: &mut App) {
+    use crate::app::SettingsState;
     use crossterm::event::KeyCode;
-
-    let mut app = make_test_app();
-    app.apply_settings_edit(SettingsTab::Voice, "stt_input_device", "(default)");
-    assert_eq!(app.config.stt.input_device.as_deref(), Some("(default)"));
 
     let rows = app.build_settings_rows(SettingsTab::Voice);
     let selected_row = rows
@@ -1461,7 +1453,37 @@ async fn microphone_named_like_the_default_is_not_the_default() {
         theme_scope: Default::default(),
         search: None,
     });
+    feed_programs_key(app, KeyCode::Enter).await;
+}
+
+/// A picker entry whose real value reads `(auto)` — here a configured,
+/// unplugged microphone — commits that value, not blank: only the typed
+/// unset entry ([`crate::app::PickerOption::unset`]) clears a setting.
+#[tokio::test]
+async fn a_picker_value_spelled_auto_is_committed_verbatim() {
+    use crossterm::event::KeyCode;
+
+    let mut app = make_test_app();
+    app.apply_settings_edit(SettingsTab::Voice, "stt_input_device", "(auto)");
+    open_microphone_picker(&mut app).await;
     feed_programs_key(&mut app, KeyCode::Enter).await;
+    assert_eq!(app.config.stt.input_device.as_deref(), Some("(auto)"));
+}
+
+/// The microphone picker's "system default" entry is a typed `None`, not the
+/// string `(default)`: a device whose real id is spelled `(default)` is kept
+/// as that device, both when stored and when the picker is opened and
+/// committed over it.
+#[tokio::test]
+async fn microphone_named_like_the_default_is_not_the_default() {
+    use crate::app::SettingsEditing;
+    use crossterm::event::KeyCode;
+
+    let mut app = make_test_app();
+    app.apply_settings_edit(SettingsTab::Voice, "stt_input_device", "(default)");
+    assert_eq!(app.config.stt.input_device.as_deref(), Some("(default)"));
+
+    open_microphone_picker(&mut app).await;
     let Modal::Settings(s) = &app.ui_state.modal else {
         panic!("expected a settings modal");
     };
@@ -12698,6 +12720,43 @@ mod workspaces {
             rgb("#010203"),
             "Work has no entry, so it wears the usual theme"
         );
+    }
+
+    /// The usual theme's `(auto)` preset entry is the typed unset entry, so
+    /// picking it clears the configured preset.
+    #[tokio::test]
+    async fn the_usual_auto_preset_is_the_unset_entry() {
+        let mut app = work_theme_tab_on("theme_scope").await;
+        app.config.theme.preset = Some("lcars".into());
+        feed(&mut app, KeyCode::Enter).await;
+        let Some(SettingsEditing::OptionPicker { options, .. }) = &settings(&app).editing else {
+            panic!("the scope row opens a picker");
+        };
+        let usual = options.iter().position(|o| o.is("@usual")).unwrap();
+        for _ in 0..usual {
+            feed(&mut app, KeyCode::Char('j')).await;
+        }
+        feed(&mut app, KeyCode::Char('k')).await; // from Work's preselection
+        feed(&mut app, KeyCode::Enter).await;
+        assert_eq!(settings(&app).theme_scope, ThemeScope::Usual);
+
+        select_row(&mut app, "preset");
+        feed(&mut app, KeyCode::Enter).await;
+        let Some(SettingsEditing::OptionPicker { options, selected }) = &settings(&app).editing
+        else {
+            panic!("the preset row opens a picker");
+        };
+        assert_eq!(options[0].label, "(auto)");
+        assert_eq!(options[0].value, None, "(auto) is the unset entry");
+        assert!(
+            options[*selected].is("lcars"),
+            "preselects the configured preset"
+        );
+        for _ in 0..*selected {
+            feed(&mut app, KeyCode::Char('k')).await;
+        }
+        feed(&mut app, KeyCode::Enter).await;
+        assert_eq!(app.config.theme.preset, None);
     }
 
     #[tokio::test]

@@ -700,9 +700,14 @@ impl App {
                 // of its own; "(auto)" is the usual theme's inherit spelling.
                 use crate::theme::PRESET_NAMES;
                 let options: Vec<PickerOption> = match scope {
+                    // "(auto)" leads PRESET_NAMES as the unset spelling, so
+                    // it is the typed unset entry rather than a value.
                     ThemeScope::Usual => PRESET_NAMES
                         .iter()
-                        .map(|s| PickerOption::plain(*s))
+                        .map(|s| match *s {
+                            "(auto)" => PickerOption::unset(*s),
+                            name => PickerOption::plain(name),
+                        })
                         .collect(),
                     ThemeScope::Workspace(_) => std::iter::once("(usual)")
                         .chain(PRESET_NAMES.iter().copied().filter(|p| *p != "(auto)"))
@@ -1954,14 +1959,8 @@ impl App {
                         // value differ only for the mic picker's device ids).
                         // The unset entry commits as blank, which every
                         // optional row reads as "unset".
-                        let chosen = options[*selected].value.clone().unwrap_or_default();
+                        let val = options[*selected].value.clone().unwrap_or_default();
                         let field_key = state.rows[state.selected_row].field_key.clone();
-                        // Treat "(auto)" as empty string for apply_settings_edit
-                        let val = if chosen == "(auto)" {
-                            String::new()
-                        } else {
-                            chosen
-                        };
                         state.editing = None;
                         if state.tab == SettingsTab::Theme {
                             if field_key == "theme_scope" {
