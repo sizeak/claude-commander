@@ -1,3 +1,4 @@
+// ignore: deprecated_member_use, see README.md "material_ui"
 import 'package:flutter/material.dart';
 
 import '../chrome/chrome_forms.dart';
@@ -95,11 +96,22 @@ class SessionListBody extends StatefulWidget {
   /// alone.
   final bool showFleetHeader;
 
+  /// Whether the list opens on the Recent slice rather than All. The phone
+  /// [PhoneShell] turns this on — on a phone the list is the whole screen, and
+  /// the sessions just worked in are what it is opened for. The wide layout
+  /// leaves it off: its fleet column sits beside the detail pane and keeps the
+  /// grouped overview.
+  ///
+  /// Recent lists active sessions only, so when every session is stopped it
+  /// opens on All instead rather than on an empty list.
+  final bool startOnRecent;
+
   const SessionListBody({
     super.key,
     this.selectedId,
     required this.onSelect,
     this.showFleetHeader = false,
+    this.startOnRecent = false,
   });
 
   @override
@@ -109,11 +121,21 @@ class SessionListBody extends StatefulWidget {
 class _SessionListBodyState extends State<SessionListBody> {
   final TextEditingController _search = TextEditingController();
   String _query = '';
-  _SessionView _view = _SessionView.all;
+
+  /// The slice on show; null until `build` decides a [SessionListBody.startOnRecent]
+  /// list's opening one, showing Recent meanwhile.
+  late _SessionView? _view = widget.startOnRecent ? null : _SessionView.all;
+  _SessionView get _shown => _view ?? _SessionView.recent;
 
   /// The active quick filter, or null for none. Tapping the active chip clears
   /// it, so it round-trips off.
   _Quick? _quick;
+
+  /// The project the list is narrowed to (a [SessionInfo.projectName]), or
+  /// null for every project. Chosen from a picker rather than typed: the search
+  /// box matches title, branch and program only (the shared scorer's field
+  /// set), and typing a project name on a phone is the slow path anyway.
+  String? _project;
 
   @override
   void dispose() {
@@ -125,6 +147,26 @@ class _SessionListBodyState extends State<SessionListBody> {
 
   void _toggleQuick(_Quick q) =>
       setState(() => _quick = _quick == q ? null : q);
+
+  /// Whether [s] survives the project filter.
+  bool _inProject(SessionInfo s) =>
+      _project == null || s.projectName == _project;
+
+  /// Whether any narrowing beyond the workspace is active — what turns an empty
+  /// list's note from "No sessions" into "No matches".
+  bool get _narrowed => _query.isNotEmpty || _quick != null || _project != null;
+
+  /// Open the project picker and apply the choice. Dismissing the sheet leaves
+  /// the filter as it was; "All projects" clears it.
+  Future<void> _pickProject(List<(String, int)> projects) async {
+    final choice = await showProjectPicker(
+      context,
+      projects: projects,
+      selected: _project,
+    );
+    if (choice == null || !mounted) return;
+    setState(() => _project = choice.project);
+  }
 
   /// The active quick filter, or null when it no longer matches anything (its
   /// chip has dropped out of the row, so it can't be cleared by hand).
@@ -155,12 +197,24 @@ class _SessionListBodyState extends State<SessionListBody> {
         // title's switcher, with their waiting counts.
         final workspace = fleet.activeWorkspace;
 
+        // The picker offers every project in the workspace, whatever is
+        // selected. A selected project that has no sessions left here (deleted,
+        // or the workspace switched under it) is dropped, for the same reason as
+        // a dead quick filter below: nothing would explain the empty list.
+        final projects = projectCounts([
+          for (final store in servers) ...store.sessionsIn(workspace),
+        ]);
+        if (!projects.any((p) => p.$1 == _project)) _project = null;
+
         // A single cross-server pass powers the header counts and the chip row.
+        // The header counts the workspace; the chips count within the selected
+        // project, so they say what tapping one would actually show.
         var active = 0, total = 0, needs = 0, working = 0, review = 0;
         for (final store in servers) {
           for (final s in store.sessionsIn(workspace)) {
             total++;
             if (s.status.isActive) active++;
+            if (!_inProject(s)) continue;
             if (_isNeedsInput(store, s)) needs++;
             if (_isWorking(store, s)) working++;
             if (_isReview(s)) review++;
@@ -174,6 +228,18 @@ class _SessionListBodyState extends State<SessionListBody> {
         // to assign during build: the value we render with is computed here, so
         // this needs no rebuild of its own.
         _quick = _liveQuick(needs: needs, working: working, review: review);
+        // Open on Recent unless it would be empty — every session stopped —
+        // then All. Decided once every server has sent its sessions — an error
+        // says nothing about a server's, so it doesn't count — and there is at
+        // least one (until then both slices are equally empty, and the first
+        // session created is an active one); kept after, so a session starting
+        // later can't swap the slice under the user. Safe to assign during
+        // build for the same reason as `_quick` above.
+        if (_view == null &&
+            total > 0 &&
+            servers.every((s) => s.snapshot != null)) {
+          _view = active > 0 ? _SessionView.recent : _SessionView.all;
+        }
 
         // Everything under the controls, shared by both framings below: it ends
         // in an `Expanded`, so it is only ever spread into a `Column`.
@@ -182,7 +248,12 @@ class _SessionListBodyState extends State<SessionListBody> {
           // it here so the row lines up with the search box either way.
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16),
-            child: _quickChips(needs: needs, working: working, review: review),
+            child: _quickChips(
+              projects: projects,
+              needs: needs,
+              working: working,
+              review: review,
+            ),
           ),
           // With several servers each group header carries its own connection
           // dot; a lone server has no group header (nor, in the phone shell,
@@ -194,7 +265,7 @@ class _SessionListBodyState extends State<SessionListBody> {
           Expanded(
             child: RefreshIndicator(
               onRefresh: fleet.refreshAll,
-              child: _view == _SessionView.recent
+              child: _shown == _SessionView.recent
                   ? _buildRecent(context, servers, workspace)
                   : _buildAll(servers, multi, workspace),
             ),
@@ -266,22 +337,33 @@ class _SessionListBodyState extends State<SessionListBody> {
       for (final view in _SessionView.values)
         ChromeSegment(
           label: view.label,
-          selected: _view == view,
+          selected: _shown == view,
           onTap: () => setState(() => _view = view),
         ),
     ],
-    note: _view == _SessionView.recent ? '↓ recency' : 'grouped',
+    note: _shown == _SessionView.recent ? '↓ recency' : 'grouped',
   );
 
   /// The quick-filter chip row. Only chips with a non-zero count show, so a
   /// filter never dead-ends on an empty set. The needs-input chip always takes
   /// the attention tint (it's the one that wants attention).
   Widget _quickChips({
+    required List<(String, int)> projects,
     required int needs,
     required int working,
     required int review,
   }) {
     final chips = <Widget>[
+      // The project chip leads and stays put, so it is always in reach rather
+      // than scrolled off behind the attention chips. Pointless with a single
+      // project to choose, unless one is already chosen (then it is the clear).
+      if (projects.length > 1 || _project != null)
+        _QuickChip(
+          label: _project ?? 'project',
+          trailing: Icons.arrow_drop_down,
+          selected: _project != null,
+          onTap: () => _pickProject(projects),
+        ),
       if (needs > 0)
         _QuickChip(
           label: '? needs input · $needs',
@@ -322,20 +404,87 @@ class _SessionListBodyState extends State<SessionListBody> {
     bool multi,
     String? workspace,
   ) {
-    return ListView(
-      padding: const EdgeInsets.only(top: 6, bottom: 12),
-      children: [
-        for (final store in servers)
-          _ServerSection(
+    final rows = <(String, Widget Function(BuildContext))>[];
+    for (final store in servers) {
+      final prefix = store.config.id;
+      if (store.snapshot == null) {
+        rows.add((
+          '$prefix/loading',
+          (context) => _ServerSection(
             store: store,
             workspace: workspace,
             showHeader: multi,
-            selectedId: widget.selectedId,
-            onSelect: widget.onSelect,
-            query: _query,
-            quick: _quick,
           ),
-      ],
+        ));
+        continue;
+      }
+      if (multi) {
+        rows.add((
+          '$prefix/header',
+          (context) => _ServerHeader(
+            store: store,
+            count: store.sessionsIn(workspace).length,
+          ),
+        ));
+      }
+      if (store.cascadePaused != null) {
+        rows.add((
+          '$prefix/cascade',
+          (context) =>
+              CommanderStoreScope(store: store, child: CascadeBanner()),
+        ));
+      }
+      var matches = 0;
+      for (final group in store.sessionsByProjectIn(workspace)) {
+        final sessions = matchingSessions(group.sessions, _query)
+            .where(
+              (session) =>
+                  _inProject(session) &&
+                  (_quick == null || _matchesQuick(_quick!, store, session)),
+            )
+            .toList();
+        if (sessions.isEmpty) continue;
+        matches += sessions.length;
+        rows.add((
+          '$prefix/project/${group.project.id}',
+          (context) => ChromeEyebrow(
+            '${group.project.name.toUpperCase()} · ${sessions.length}',
+          ),
+        ));
+        for (final (i, session) in sessions.indexed) {
+          rows.add((
+            '$prefix/session/${session.id}',
+            (context) => Padding(
+              padding: const EdgeInsets.fromLTRB(14, 0, 12, 6),
+              child: _groupedRow(
+                context,
+                store: store,
+                session: session,
+                selected: session.id == widget.selectedId,
+                position: _rowPosition(i, sessions.length),
+                onTap: () => widget.onSelect(store, session),
+              ),
+            ),
+          ));
+        }
+      }
+      if (matches == 0) {
+        rows.add((
+          '$prefix/empty',
+          (context) => _InlineNote(
+            icon: _narrowed ? Icons.search_off : Icons.inbox_outlined,
+            text: _narrowed ? 'No matches' : 'No sessions',
+          ),
+        ));
+      }
+    }
+    return ListView.builder(
+      padding: const EdgeInsets.only(top: 6, bottom: 12),
+      itemCount: rows.length,
+      itemBuilder: (context, index) => KeyedSubtree(
+        key: ValueKey(rows[index].$1),
+        child: rows[index].$2(context),
+      ),
     );
   }
 
@@ -366,6 +515,7 @@ class _SessionListBodyState extends State<SessionListBody> {
       for (final store in servers)
         for (final s in store.sessionsIn(workspace))
           if (s.status.isActive &&
+              _inProject(s) &&
               (_quick == null || _matchesQuick(_quick!, store, s)))
             (store, s),
     ];
@@ -377,12 +527,14 @@ class _SessionListBodyState extends State<SessionListBody> {
     if (pairs.isEmpty) {
       return ListView(children: [_recentEmptyState(context, servers)]);
     }
-    return ListView(
+    return ListView.builder(
       padding: const EdgeInsets.fromLTRB(12, 2, 12, 12),
-      children: [
-        // One flat run, so the position is the index in the whole list.
-        for (final (i, (store, session)) in pairs.indexed)
-          _recentRow(
+      itemCount: pairs.length,
+      itemBuilder: (context, i) {
+        final (store, session) = pairs[i];
+        return KeyedSubtree(
+          key: ValueKey('${store.config.id}/${session.id}'),
+          child: _recentRow(
             context,
             store: store,
             session: session,
@@ -390,7 +542,8 @@ class _SessionListBodyState extends State<SessionListBody> {
             position: _rowPosition(i, pairs.length),
             onTap: () => widget.onSelect(store, session),
           ),
-      ],
+        );
+      },
     );
   }
 
@@ -402,7 +555,7 @@ class _SessionListBodyState extends State<SessionListBody> {
     // Loading/error take priority over the query notes, so typing while the
     // only server is still connecting shows the spinner (as All mode does),
     // not a misleading "No matches".
-    final loading = servers.any((s) => s.snapshot == null && s.error == null);
+    final loading = servers.any((s) => !s.hasAnswered);
     if (loading) {
       return const Padding(
         padding: EdgeInsets.symmetric(vertical: 24),
@@ -419,7 +572,7 @@ class _SessionListBodyState extends State<SessionListBody> {
         color: CommanderTokens.of(context).danger,
       );
     }
-    if (_query.isNotEmpty || _quick != null) {
+    if (_narrowed) {
       return const _InlineNote(icon: Icons.search_off, text: 'No matches');
     }
     return const _InlineNote(icon: Icons.history, text: 'No recent sessions');
@@ -436,11 +589,16 @@ class _QuickChip extends StatelessWidget {
   final bool amber;
   final VoidCallback onTap;
 
+  /// An icon after the label — the project chip's dropdown caret, which says
+  /// the tap opens a picker rather than toggling.
+  final IconData? trailing;
+
   const _QuickChip({
     required this.label,
     required this.selected,
     required this.onTap,
     this.amber = false,
+    this.trailing,
   });
 
   @override
@@ -474,9 +632,19 @@ class _QuickChip extends StatelessWidget {
             borderRadius: BorderRadius.circular(20),
             border: Border.all(color: borderColor),
           ),
-          child: Text(
-            label,
-            style: t.meta(size: 10, weight: FontWeight.w600, color: textColor),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                label,
+                style: t.meta(
+                  size: 10,
+                  weight: FontWeight.w600,
+                  color: textColor,
+                ),
+              ),
+              if (trailing != null) Icon(trailing, size: 14, color: textColor),
+            ],
           ),
         ),
       ),
@@ -493,24 +661,10 @@ class _ServerSection extends StatelessWidget {
   /// The active workspace (null = Main): only its projects are listed.
   final String? workspace;
   final bool showHeader;
-  final String? selectedId;
-  final void Function(CommanderStore store, SessionInfo session) onSelect;
-
-  /// The active search query. Empty shows the full grouped list; otherwise each
-  /// group is fuzzy-filtered and emptied groups drop out.
-  final String query;
-
-  /// The active quick filter (or null), applied on top of [query].
-  final _Quick? quick;
-
   const _ServerSection({
     required this.store,
     required this.workspace,
     required this.showHeader,
-    required this.selectedId,
-    required this.onSelect,
-    required this.query,
-    required this.quick,
   });
 
   @override
@@ -556,48 +710,7 @@ class _ServerSection extends StatelessWidget {
         ),
       ];
     }
-    final groups = <ProjectSessions>[];
-    for (final g in store.sessionsByProjectIn(workspace)) {
-      var sessions = matchingSessions(g.sessions, query);
-      if (quick != null) {
-        sessions = [
-          for (final s in sessions)
-            if (_matchesQuick(quick!, store, s)) s,
-        ];
-      }
-      if (sessions.isNotEmpty) {
-        groups.add(ProjectSessions(project: g.project, sessions: sessions));
-      }
-    }
-    final filtering = query.isNotEmpty || quick != null;
-    return [
-      if (store.cascadePaused != null) const CascadeBanner(),
-      if (groups.isEmpty)
-        _InlineNote(
-          icon: filtering ? Icons.search_off : Icons.inbox_outlined,
-          text: filtering ? 'No matches' : 'No sessions',
-        )
-      else
-        for (final group in groups) ...[
-          ChromeEyebrow(
-            '${group.project.name.toUpperCase()} · ${group.sessions.length}',
-          ),
-          // Each project group is its own run, so a row's position is its index
-          // within the group rather than within the whole server section.
-          for (final (i, session) in group.sessions.indexed)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 12, 6),
-              child: _groupedRow(
-                context,
-                store: store,
-                session: session,
-                selected: session.id == selectedId,
-                position: _rowPosition(i, group.sessions.length),
-                onTap: () => onSelect(store, session),
-              ),
-            ),
-        ],
-    ];
+    return const [];
   }
 }
 
@@ -618,6 +731,74 @@ Future<void> openSessionDetail(
     ),
   );
   // A lifecycle action bumps the change feed, so the list refreshes itself.
+}
+
+/// What the project picker returned: a project name, or null for "All
+/// projects". Wrapped so that dismissing the sheet (a null *result*) is
+/// distinguishable from choosing to clear the filter.
+typedef ProjectChoice = ({String? project});
+
+/// The fleet list's project picker: "All projects" then every project in
+/// [projects] (name, session count), the [selected] one checked. Resolves to
+/// null when dismissed without a choice.
+Future<ProjectChoice?> showProjectPicker(
+  BuildContext context, {
+  required List<(String, int)> projects,
+  required String? selected,
+}) {
+  final total = projects.fold(0, (sum, p) => sum + p.$2);
+  return showModalBottomSheet<ProjectChoice>(
+    context: context,
+    builder: (context) {
+      Widget option(String? project, String label, int count) => ListTile(
+        leading: Icon(
+          project == null ? Icons.all_inclusive : Icons.folder_outlined,
+        ),
+        title: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+        trailing: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('$count'),
+            const SizedBox(width: 8),
+            Icon(
+              Icons.check,
+              color: project == selected ? null : Colors.transparent,
+            ),
+          ],
+        ),
+        selected: project == selected,
+        onTap: () =>
+            Navigator.of(context).pop<ProjectChoice>((project: project)),
+      );
+      return SafeArea(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                'Filter by project',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+            ),
+            // The sheet is height-capped, so a long project list scrolls inside
+            // it rather than overflowing.
+            Flexible(
+              child: ListView(
+                shrinkWrap: true,
+                children: [
+                  option(null, 'All projects', total),
+                  for (final (name, count) in projects)
+                    option(name, name, count),
+                ],
+              ),
+            ),
+          ],
+        ),
+      );
+    },
+  );
 }
 
 /// Resolve the server to act on for a per-server action (create/projects/

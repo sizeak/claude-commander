@@ -1,3 +1,4 @@
+// ignore: deprecated_member_use, see README.md "material_ui"
 import 'package:flutter/material.dart';
 
 import '../chrome/chrome.dart';
@@ -71,6 +72,7 @@ class _PhoneShellState extends State<PhoneShell> {
           children: [
             SessionListBody(
               showFleetHeader: true,
+              startOnRecent: true,
               onSelect: (store, session) =>
                   openSessionDetail(context, store, session),
             ),

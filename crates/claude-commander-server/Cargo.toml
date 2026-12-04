@@ -23,6 +23,10 @@ name = "claude-commander-server"
 path = "src/main.rs"
 
 [dependencies]
+# Pure client logic shared with the TUI and the Flutter client: the session
+# editor's model/plan for the snapshot routes, and session-name resolution and
+# activity classification for the MCP tools.
+claude-commander-viewmodel = { path = "../claude-commander-viewmodel" }
 # The server never does host audio I/O — playback/capture is the client's job —
 # so drop core's default `audio` feature and its ALSA-linked rodio/cpal/hound.
 claude-commander-core = { path = "../claude-commander-core", default-features = false }
@@ -58,9 +62,6 @@ rmcp = { version = "=3.12.1", optional = true, default-features = false, feature
     "macros",
     "transport-streamable-http-server",
 ] }
-# Session-name resolution and activity classification for the MCP tools — pure
-# client logic shared with the TUI palette and the Flutter client.
-claude-commander-viewmodel = { path = "../claude-commander-viewmodel", optional = true }
 
 # Error handling
 thiserror = { workspace = true }
@@ -77,7 +78,7 @@ clap = { version = "4.6", features = ["derive"] }
 # listener and its rmcp dependency entirely. Whether it *runs* is `[mcp] enabled`.
 default = ["mcp"]
 tls = ["dep:axum-server"]
-mcp = ["dep:rmcp", "dep:claude-commander-viewmodel"]
+mcp = ["dep:rmcp"]
 
 [dev-dependencies]
 # Shared hermetic-server + git/tmux harness for the integration tests. This is a

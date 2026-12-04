@@ -15,6 +15,7 @@ import 'package:claude_commander_client/state/commander_store_scope.dart';
 import 'package:claude_commander_client/state/fleet_store.dart';
 import 'package:claude_commander_client/theme/theme_data.dart';
 import 'package:claude_commander_client/theme/tokens.dart';
+// ignore: deprecated_member_use, see README.md "material_ui"
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -174,10 +175,12 @@ void main() {
       expect(fleet.activeWorkspace, 'Work');
     });
 
-    testWidgets('the Recent view is scoped too', (tester) async {
+    // The phone opens on Recent, so the tests above cover its scoping; this
+    // one switches to the grouped view.
+    testWidgets('the All view is scoped too', (tester) async {
       seedTwoWorkspaces();
       await pumpPhone(tester);
-      await tester.tap(find.text('Recent'));
+      await tester.tap(find.text('All'));
       await tester.pumpAndSettle();
       expect(find.text('Main task'), findsOneWidget);
       expect(find.text('Work task'), findsNothing);

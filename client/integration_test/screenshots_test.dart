@@ -21,6 +21,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:claude_commander_client/main.dart';
+import 'package:claude_commander_client/pages/edit_session_dialog.dart';
 import 'package:claude_commander_client/pages/phone_shell.dart';
 import 'package:claude_commander_client/server_config.dart';
 import 'package:claude_commander_client/services/commander_api.dart';
@@ -28,6 +29,7 @@ import 'package:claude_commander_client/services/pref_store.dart';
 import 'package:claude_commander_client/src/rust/frb_generated.dart';
 import 'package:claude_commander_client/state/fleet_store.dart';
 import 'package:claude_commander_client/theme/theme_controller.dart';
+// ignore: deprecated_member_use, see README.md "material_ui"
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -37,6 +39,7 @@ import 'package:xterm/xterm.dart';
 const _baseUrl = String.fromEnvironment('CC_E2E_BASE_URL');
 const _token = String.fromEnvironment('CC_E2E_TOKEN');
 const _shotDir = String.fromEnvironment('CC_SHOT_DIR');
+const _editOnly = bool.fromEnvironment('CC_SHOT_EDIT_ONLY');
 
 /// The session the screenshots focus on. Seeded by the fixture with the demo
 /// agent in its "working" state, so the terminal has live-looking output.
@@ -196,6 +199,11 @@ void main() {
 
     // ---- phone: the fleet list ----
     await waitFor(tester, find.text(_focusSession));
+    // The phone opens on Recent; the README's shot is the grouped All view,
+    // and only its rows carry the state word as a text of its own, which the
+    // wait below looks for.
+    await tester.tap(find.text('All'));
+    await settle(tester);
     // Every seeded session present means the snapshot fetch finished, so the
     // capture can't catch a half-populated list.
     for (final title in const [
@@ -215,10 +223,35 @@ void main() {
           find.text('waiting').evaluate().isNotEmpty,
       reason: 'live agent states arrived',
     );
-    await shoot(tester, 'client-sessions');
+    if (!_editOnly) await shoot(tester, 'client-sessions');
 
     // ---- phone: the agent terminal ----
     await tapRow(tester, _focusSession);
+
+    // ---- phone: edit settings and the fresh-restart warning ----
+    await tester.tap(find.byTooltip('Manage session'));
+    await waitFor(tester, find.text('Edit session'));
+    await tester.tap(find.text('Edit session'));
+    await waitFor(tester, find.byType(EditSessionDialog));
+    await shoot(tester, 'client-edit-session');
+    final program = find.widgetWithText(
+      DropdownButtonFormField<String>,
+      'Program',
+    );
+    await tester.tap(program);
+    await settle(tester);
+    await tester.tap(find.text('Codex').last);
+    await settle(tester);
+    await tester.tap(find.widgetWithText(FilledButton, 'Save'));
+    await waitFor(tester, find.text('Restart session?'));
+    await shoot(tester, 'client-edit-session-warning');
+    await tester.tap(find.widgetWithText(TextButton, 'Back'));
+    await settle(tester);
+    await waitFor(tester, find.widgetWithText(TextButton, 'Cancel'));
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await settle(tester);
+    expect(find.byType(EditSessionDialog), findsNothing);
+    if (_editOnly) return;
     // The detail page's hero button and its pane snapshot's "Live" button both
     // open the agent terminal; either will do, so match the icon rather than a
     // label. The hero comes first in paint order.
@@ -256,6 +289,13 @@ void main() {
           find.text(_focusSession).evaluate().isNotEmpty,
       reason: 'the fleet list re-rendered in LCARS',
     );
+    // Re-inflating the shell reset the list to the phone's Recent default; the
+    // shot is "the same fleet list" as client-sessions, so go back to All.
+    // LCARS upper-cases the segment label as it does the row titles.
+    await tester.tap(
+      find.textContaining(RegExp(r'^all$', caseSensitive: false)),
+    );
+    await settle(tester);
     await shoot(tester, 'client-lcars');
     // Back to the default for the desktop shot: the desktop layout is worth
     // showing in the theme most people run.

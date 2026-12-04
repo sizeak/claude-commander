@@ -14,6 +14,7 @@ import 'package:claude_commander_client/state/commander_store_scope.dart';
 import 'package:claude_commander_client/state/fleet_store.dart';
 import 'package:claude_commander_client/theme/theme_data.dart';
 import 'package:claude_commander_client/theme/tokens.dart';
+// ignore: deprecated_member_use, see README.md "material_ui"
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -68,6 +69,14 @@ void main() {
     // No persistent detail pane in the narrow layout.
     expect(find.text('Select a session'), findsNothing);
     expect(find.byType(SessionDetailBody), findsNothing);
+  });
+
+  // The phone opens its fleet list on Recent (see `phone_shell_test.dart`);
+  // the wide layout's fleet column keeps the grouped overview.
+  testWidgets('wide layout opens the fleet list on All', (tester) async {
+    await pumpWide(tester);
+    expect(find.text('grouped'), findsOneWidget);
+    expect(find.text('↓ recency'), findsNothing);
   });
 
   /// A phone held sideways clears [kWideBreakpoint] on width alone — a Pixel 8a

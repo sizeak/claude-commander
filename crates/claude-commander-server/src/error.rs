@@ -72,6 +72,17 @@ impl ApiError {
             | CoreError::Session(SessionError::TmuxSessionNotFound(_))
             | CoreError::Session(SessionError::FileNotInDiff(_)) => StatusCode::NOT_FOUND,
 
+            // A review-diff selection naming a file that isn't there is a 404;
+            // one whose only problem is a stale `@hash` is a conflict with the
+            // file's current content (409).
+            CoreError::Session(SessionError::FileSelectionRejected { missing, .. }) => {
+                if missing.is_empty() {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::NOT_FOUND
+                }
+            }
+
             // Conflicting existing state → 409.
             CoreError::Session(SessionError::AlreadyExists(_))
             | CoreError::Session(SessionError::InvalidState(_))
@@ -102,12 +113,15 @@ impl ApiError {
             // Bad client input → 400.
             CoreError::Session(SessionError::InvalidName { .. })
             | CoreError::Session(SessionError::InvalidProgram(_))
+            | CoreError::Session(SessionError::InvalidEdit(_))
             | CoreError::Session(SessionError::InvalidImage(_))
             // A refused clone source/destination name is the client's mistake, not
             // a git failure — which is exactly why core gives it its own variant.
             // Its message is redacted at construction (`clone_source_rejected`),
             // so rendering it here cannot echo a credential back.
-            | CoreError::Git(GitError::CloneSourceRejected(_)) => StatusCode::BAD_REQUEST,
+            | CoreError::Git(
+                GitError::CloneSourceRejected(_) | GitError::CodeHostHostnameRejected(_),
+            ) => StatusCode::BAD_REQUEST,
 
             // A missing backing tool → 503 (the service is unavailable, and the
             // user can fix it by installing the thing). `gh` joins tmux here for
@@ -117,7 +131,9 @@ impl ApiError {
             // distinction core went to the trouble of making.
             CoreError::Tmux(TmuxError::NotInstalled)
             | CoreError::Tmux(TmuxError::ServerNotRunning)
-            | CoreError::Git(GitError::GhUnavailable) => StatusCode::SERVICE_UNAVAILABLE,
+            | CoreError::Git(
+                GitError::CodeHostCliUnavailable { .. },
+            ) => StatusCode::SERVICE_UNAVAILABLE,
 
             // Everything else (git failures, IO, persistence, cascade, other
             // tmux/TUI/TTS/config errors) is an internal server error.
@@ -164,6 +180,21 @@ mod tests {
         assert_eq!(err.kind(), "session");
     }
 
+    /// A stale `@hash` alone is a conflict with the file's current content; a
+    /// named file that isn't in the diff at all is a 404 even beside one.
+    #[test]
+    fn file_selection_rejected_is_409_when_only_stale_else_404() {
+        let rejected = |missing: &[&str], changed: &[&str]| {
+            ApiError(CoreError::Session(SessionError::FileSelectionRejected {
+                missing: missing.iter().map(|s| s.to_string()).collect(),
+                changed: changed.iter().map(|s| s.to_string()).collect(),
+            }))
+            .status()
+        };
+        assert_eq!(rejected(&[], &["b.rs"]), StatusCode::CONFLICT);
+        assert_eq!(rejected(&["a.rs"], &["b.rs"]), StatusCode::NOT_FOUND);
+    }
+
     #[test]
     fn already_exists_maps_to_409() {
         let err = ApiError(CoreError::Session(SessionError::AlreadyExists("x".into())));
@@ -200,6 +231,12 @@ mod tests {
     #[test]
     fn invalid_program_maps_to_400() {
         let err = ApiError(CoreError::Session(SessionError::InvalidProgram("p".into())));
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn invalid_edit_maps_to_400() {
+        let err = ApiError(CoreError::Session(SessionError::InvalidEdit("e".into())));
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
     }
 
@@ -270,13 +307,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn rejected_code_host_hostname_maps_to_400() {
+        let rejected = ApiError(CoreError::Git(GitError::CodeHostHostnameRejected(
+            "bad host".into(),
+        )));
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(rejected.kind(), "git");
+    }
+
     /// A missing `gh` is a 503, not a 500: core carved `GhUnavailable` out of
     /// `OperationFailed` so a frontend could render "install the GitHub CLI" as its
     /// own state, and flattening it here would throw that distinction away for
     /// every remote client. Same treatment as a missing tmux.
     #[test]
     fn missing_gh_maps_to_503_like_missing_tmux() {
-        let err = ApiError(CoreError::Git(GitError::GhUnavailable));
+        let err = ApiError(CoreError::Git(GitError::CodeHostCliUnavailable {
+            provider: claude_commander_protocol::hosting::CodeHostProvider::Github,
+        }));
         assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(err.kind(), "git");
         // A clone that timed out is still a genuine failure → 500.
@@ -286,8 +334,7 @@ mod tests {
         );
     }
 
-    /// A repo listing that overran is a 500 carrying its own reason, **not** the
-    /// 503 a missing `gh` gets.
+    /// A repo listing that overran is a 500 carrying its own precise reason.
     ///
     /// The client maps 503 to `Unavailable`, which frontends word as "install gh
     /// on the server" — actively wrong for a user whose working `gh` just had a
@@ -296,14 +343,12 @@ mod tests {
     /// budget longer than the server's `gh` budget, so the server wins the race
     /// and answers with this instead of the client reporting a transport timeout.
     #[test]
-    fn a_timed_out_repo_listing_is_a_500_not_the_503_for_a_missing_gh() {
-        let err = ApiError(CoreError::Git(GitError::RepoListTimedOut { secs: 90 }));
+    fn a_timed_out_repo_listing_is_a_500_with_its_own_reason() {
+        let err = ApiError(CoreError::Git(GitError::RepoListTimedOut {
+            provider: claude_commander_protocol::hosting::CodeHostProvider::Github,
+            secs: 90,
+        }));
         assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert_ne!(
-            err.status(),
-            ApiError(CoreError::Git(GitError::GhUnavailable)).status(),
-            "a slow listing must not be reported as a missing gh"
-        );
         assert!(
             err.0.to_string().contains("timed out"),
             "the body must carry the real reason: {}",
