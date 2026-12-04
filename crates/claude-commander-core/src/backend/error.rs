@@ -157,7 +157,10 @@ mod tests {
         });
         match BackendError::from(e) {
             BackendError::InvalidRequest(msg) => {
-                assert!(msg.contains(&format!("{id} (fix auth)")), "{msg}")
+                assert!(
+                    msg.contains(&format!("{} (fix auth)", id.as_uuid())),
+                    "{msg}"
+                )
             }
             other => panic!("expected InvalidRequest, got {other:?}"),
         }

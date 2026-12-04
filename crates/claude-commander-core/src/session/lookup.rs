@@ -287,7 +287,8 @@ mod tests {
         let err = find_session(&state, "abcd").unwrap_err();
         let msg = err.to_string();
         assert!(
-            msg.contains("abcd1111 (fix auth)") && msg.contains("abcd2222 (login page)"),
+            msg.contains(&format!("{ABCD_1} (fix auth)"))
+                && msg.contains(&format!("{ABCD_2} (login page)")),
             "the error must name every candidate: {msg}"
         );
 
@@ -427,6 +428,34 @@ mod tests {
         let mut want = vec![a.id, b.id];
         want.sort_by_key(|id| *id.as_uuid());
         assert_eq!(ids, want);
+    }
+
+    #[test]
+    fn an_id_named_by_an_ambiguity_message_resolves_exactly() {
+        // The message is what an operator copies from; `find_session_exact`
+        // (CLI delete/keep-alive, `?exact=true`) takes no prefix, so the id
+        // it names must be the full one — and two ids sharing their first
+        // eight characters must still print differently.
+        let state = make_state(vec![
+            session_with_id("dup", "abcd1234-0000-4000-8000-000000000001"),
+            session_with_id("dup", "abcd1234-0000-4000-8000-000000000002"),
+        ]);
+        let msg = find_session_exact(&state, "dup").unwrap_err().to_string();
+        let ids: Vec<&str> = msg
+            .split_once(" sessions: ")
+            .expect("message lists candidates")
+            .1
+            .split(", ")
+            .map(|c| c.split(' ').next().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2, "{msg}");
+        assert_ne!(ids[0], ids[1], "candidates must be distinguishable: {msg}");
+        for id in ids {
+            let s = find_session_exact(&state, id)
+                .expect("lookup errored")
+                .unwrap_or_else(|| panic!("{id} from {msg:?} did not resolve"));
+            assert_eq!(s.id.as_uuid().to_string(), id);
+        }
     }
 
     #[test]

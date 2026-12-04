@@ -124,7 +124,7 @@ fn ambiguous_message(query: &str, candidates: &[SessionCandidate]) -> String {
     let mut names = candidates
         .iter()
         .take(AMBIGUOUS_SHOWN)
-        .map(|c| format!("{} ({})", c.id, c.title))
+        .map(|c| format!("{} ({})", c.id.as_uuid(), c.title))
         .collect::<Vec<_>>()
         .join(", ");
     let hidden = candidates.len().saturating_sub(AMBIGUOUS_SHOWN);
@@ -369,7 +369,9 @@ mod tests {
         };
         assert_eq!(
             err.to_string(),
-            "\"0000\" matches 2 sessions: 00000000 (fix auth), 00000000 (login)"
+            "\"0000\" matches 2 sessions: \
+             00000000-0000-0000-0000-000000000001 (fix auth), \
+             00000000-0000-0000-0000-000000000002 (login)"
         );
     }
 

@@ -374,7 +374,8 @@ mod tests {
         assert_eq!(value["error"]["kind"], "session");
         let msg = value["error"]["message"].as_str().unwrap();
         assert!(
-            msg.contains("abcd1111 (fix auth)") && msg.contains("abcd2222 (login)"),
+            msg.contains(&format!("{ABCD_1} (fix auth)"))
+                && msg.contains(&format!("{ABCD_2} (login)")),
             "the message must name the candidates: {msg}"
         );
     }
@@ -406,7 +407,7 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let msg = value["error"]["message"].as_str().unwrap();
         assert!(
-            msg.contains("abcd1111 (dup)") && msg.contains("abcd2222 (dup)"),
+            msg.contains(&format!("{ABCD_1} (dup)")) && msg.contains(&format!("{ABCD_2} (dup)")),
             "{msg}"
         );
     }
