@@ -45,9 +45,24 @@ pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<Resolved, String
             "No session matches \"{query}\". Use list_sessions to see what is running."
         )),
         Resolution::Ambiguous { candidates, total } => {
-            let names: Vec<String> = candidates.iter().map(|s| display_name(s, true)).collect();
+            // Saying a shared title again would only repeat this answer, so
+            // same-titled candidates are named by branch, which resolves.
+            let shared_title = candidates
+                .iter()
+                .enumerate()
+                .any(|(i, a)| candidates[..i].iter().any(|b| b.title == a.title));
+            let (names, ask): (Vec<String>, _) = if shared_title {
+                let names = candidates
+                    .iter()
+                    .map(|s| format!("{} ({}, branch {})", s.title, s.project_name, s.branch))
+                    .collect();
+                (names, "the branch")
+            } else {
+                let names = candidates.iter().map(|s| display_name(s, true)).collect();
+                (names, "the exact title")
+            };
             Err(format!(
-                "\"{query}\" matches more than one session. Did you mean {}? Ask again with the exact title.",
+                "\"{query}\" matches more than one session. Did you mean {}? Ask again with {ask}.",
                 join_shown(&names, total, "or")
             ))
         }
@@ -80,6 +95,31 @@ mod tests {
         assert!(msg.contains("Did you mean"), "{msg}");
         assert!(msg.contains("Login bug (webapp)"), "{msg}");
         assert!(msg.contains(" or "), "{msg}");
+    }
+
+    /// Candidates that share a title can't be told apart by saying the title
+    /// again, so the answer names each one's branch, and the branch resolves.
+    #[test]
+    fn same_titled_candidates_are_told_apart_by_branch() {
+        let mut a = info("Login bug", "webapp", SessionStatus::Running);
+        a.branch = "login-bug".into();
+        let mut b = info("Login bug", "mobile", SessionStatus::Running);
+        b.branch = "login-bug-2".into();
+        let sessions = vec![a, b];
+
+        let msg = resolve(&sessions, "login bug").unwrap_err();
+        assert!(
+            msg.contains("Login bug (webapp, branch login-bug)"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("Login bug (mobile, branch login-bug-2)"),
+            "{msg}"
+        );
+        assert!(msg.contains("Ask again with the branch"), "{msg}");
+
+        let found = resolve(&sessions, "login-bug-2").unwrap();
+        assert_eq!(found.info.project_name, "mobile");
     }
 
     /// Past the cap the answer still says how many more matched, so a long
