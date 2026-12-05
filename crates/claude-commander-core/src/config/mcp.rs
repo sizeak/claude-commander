@@ -133,6 +133,7 @@ impl McpAccess {
 /// token = "..."
 /// allowed_hosts = ["localhost", "127.0.0.1", "::1", "commander.example.com"]
 /// access = "read"
+/// include_remote_servers = false
 /// ```
 ///
 /// Unknown keys are ignored rather than rejected, so a config written for a
@@ -164,6 +165,10 @@ pub struct McpConfig {
     /// Whether the tools that change things are served ([`McpAccess`]).
     /// Defaults to read-only.
     pub access: McpAccess,
+    /// Also answer about the sessions on every `[[remote_servers]]` entry, not
+    /// only this machine's. Off by default: it extends the MCP token's reach to
+    /// every remote server this config holds a token for.
+    pub include_remote_servers: bool,
 }
 
 impl Default for McpConfig {
@@ -175,6 +180,7 @@ impl Default for McpConfig {
             token: None,
             allowed_hosts: default_allowed_hosts(),
             access: McpAccess::Read,
+            include_remote_servers: false,
         }
     }
 }
@@ -329,6 +335,7 @@ impl std::fmt::Debug for McpConfig {
             .field("token", &super::redacted_token(&self.token))
             .field("allowed_hosts", &self.allowed_hosts)
             .field("access", &self.access)
+            .field("include_remote_servers", &self.include_remote_servers)
             .finish()
     }
 }
@@ -352,6 +359,10 @@ mod tests {
         assert_eq!(cfg.port, 7880);
         assert!(cfg.token.is_none());
         assert_eq!(cfg.allowed_hosts, ["localhost", "127.0.0.1", "::1"]);
+        assert!(
+            !cfg.include_remote_servers,
+            "extending the MCP token's reach to remote servers must be opt-in"
+        );
     }
 
     #[test]
@@ -373,11 +384,12 @@ mod tests {
         std::fs::write(
             &path,
             "[mcp]\nenabled = true\nbind = \"0.0.0.0\"\nport = 9001\ntoken = \"t\"\n\
-             allowed_hosts = [\"cc.example.com\"]\n",
+             allowed_hosts = [\"cc.example.com\"]\ninclude_remote_servers = true\n",
         )
         .unwrap();
         let cfg = super::super::Config::load_from_path(&path).unwrap().mcp;
         assert!(cfg.enabled);
+        assert!(cfg.include_remote_servers);
         assert_eq!(cfg.bind.to_string(), "0.0.0.0");
         assert_eq!(cfg.port, 9001);
         assert_eq!(cfg.token.as_deref(), Some("t"));

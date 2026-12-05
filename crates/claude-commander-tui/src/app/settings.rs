@@ -410,6 +410,13 @@ impl App {
                         self.config.mcp.access.allows_write(),
                         ToggleKey::McpWriteTools,
                     ),
+                    // Extends the MCP token's reach to every remote server, so
+                    // it is opt-in (docs/mcp.md, "Remote servers").
+                    SettingsRow::toggle(
+                        "MCP Includes Remote Servers",
+                        self.config.mcp.include_remote_servers,
+                        ToggleKey::McpIncludeRemoteServers,
+                    ),
                     SettingsRow::text(
                         "MCP Bind Address",
                         self.config.mcp.bind.to_string(),
@@ -1882,6 +1889,7 @@ impl App {
             ToggleKey::SttPauseMedia => self.config.stt.pause_media = value,
             ToggleKey::TelemetryEnabled => self.config.telemetry.enabled = value,
             ToggleKey::ServerAutoStart => self.config.server.auto_start = value,
+            ToggleKey::McpIncludeRemoteServers => self.config.mcp.include_remote_servers = value,
             ToggleKey::McpEnabled => {
                 let mcp = McpConfig {
                     enabled: value,

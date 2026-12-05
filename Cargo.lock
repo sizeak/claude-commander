@@ -892,6 +892,7 @@ dependencies = [
  "clap",
  "claude-commander-core",
  "claude-commander-protocol",
+ "claude-commander-remote",
  "claude-commander-test-support",
  "claude-commander-viewmodel",
  "futures",

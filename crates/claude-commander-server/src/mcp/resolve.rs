@@ -12,10 +12,15 @@
 //! guess is heard rather than relayed as fact. For an action (the write tools)
 //! a guess is not enough: acting on the wrong session is worse than asking, so
 //! [`resolve_confident`] answers a guess with "did you mean" too.
+//!
+//! The sessions searched are every server's at once (see
+//! [`super::backends`]), so a remote candidate is always named with its
+//! server, and same-titled candidates on different servers are told apart.
 
 use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
 use claude_commander_viewmodel::resolve::{Resolution, resolve_project, resolve_session};
 
+use super::backends::ServerLabels;
 use super::format::{self, display_name, join_shown};
 
 /// A session a tool's name resolved to.
@@ -31,8 +36,13 @@ pub struct Resolved {
 /// answer for a name that matched none or several.
 /// The query is trimmed once here, so every answer quotes the name as the
 /// matcher saw it rather than with a transcription's padding.
-pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<Resolved, String> {
+pub fn resolve(
+    sessions: &[SessionInfo],
+    labels: &ServerLabels,
+    query: &str,
+) -> Result<Resolved, String> {
     let query = query.trim();
+    let server = |s: &SessionInfo| labels.session(&s.session_id);
     match resolve_session(sessions, query) {
         Resolution::Found(info) => Ok(Resolved {
             info: info.clone(),
@@ -40,25 +50,36 @@ pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<Resolved, String
         }),
         Resolution::Guessed(info) => Ok(Resolved {
             info: info.clone(),
-            note: Some(format!("Taking \"{query}\" to mean {}.", info.title)),
+            note: Some(format!(
+                "Taking \"{query}\" to mean {}.",
+                display_name(info, false, server(info))
+            )),
         }),
         Resolution::NotFound => Err(no_session_matches(query)),
         Resolution::Ambiguous { candidates, total } => {
-            Err(ambiguous_sessions(query, &candidates, total))
+            Err(ambiguous_sessions(query, &candidates, total, labels))
         }
     }
 }
 
 /// [`resolve`] for a tool that acts on the session: only a confident match
 /// resolves, and a guess is answered with "did you mean", never acted on.
-pub fn resolve_confident(sessions: &[SessionInfo], query: &str) -> Result<SessionInfo, String> {
+pub fn resolve_confident(
+    sessions: &[SessionInfo],
+    labels: &ServerLabels,
+    query: &str,
+) -> Result<SessionInfo, String> {
     let query = query.trim();
     match resolve_session(sessions, query) {
         Resolution::Found(info) => Ok(info.clone()),
-        Resolution::Guessed(info) => Err(not_sure(query, &info.title, "title")),
+        Resolution::Guessed(info) => Err(not_sure(
+            query,
+            &display_name(info, false, labels.session(&info.session_id)),
+            "title",
+        )),
         Resolution::NotFound => Err(no_session_matches(query)),
         Resolution::Ambiguous { candidates, total } => {
-            Err(ambiguous_sessions(query, &candidates, total))
+            Err(ambiguous_sessions(query, &candidates, total, labels))
         }
     }
 }
@@ -110,21 +131,43 @@ fn not_sure(query: &str, name: &str, exact: &str) -> String {
     )
 }
 
-fn ambiguous_sessions(query: &str, candidates: &[&SessionInfo], total: usize) -> String {
+fn ambiguous_sessions(
+    query: &str,
+    candidates: &[&SessionInfo],
+    total: usize,
+    labels: &ServerLabels,
+) -> String {
+    let server = |s: &SessionInfo| labels.session(&s.session_id);
     // Saying a shared title again would only repeat this answer, so
-    // same-titled candidates are named by branch, which resolves.
-    let shared_title = candidates
-        .iter()
-        .enumerate()
-        .any(|(i, a)| candidates[..i].iter().any(|b| b.title == a.title));
-    let (names, ask): (Vec<String>, _) = if shared_title {
+    // same-titled candidates are named by branch, which resolves —
+    // unless the branch is shared too (one repository cloned on two
+    // servers), when only the id tells them apart.
+    let shares = |same: fn(&SessionInfo, &SessionInfo) -> bool| {
+        candidates
+            .iter()
+            .enumerate()
+            .any(|(i, a)| candidates[..i].iter().any(|b| same(a, b)))
+    };
+    let named_by = |extra: fn(&SessionInfo) -> String| {
+        candidates
+            .iter()
+            .map(|s| {
+                let mut parts = vec![s.project_name.clone(), extra(s)];
+                parts.extend(server(s).map(|n| format!("on {n}")));
+                format!("{} ({})", s.title, parts.join(", "))
+            })
+            .collect::<Vec<_>>()
+    };
+    let (names, ask) = if shares(|a, b| a.title == b.title && a.branch == b.branch) {
+        let id = |s: &SessionInfo| format!("id {}", &s.session_id.as_uuid().to_string()[..8]);
+        (named_by(id), "the id")
+    } else if shares(|a, b| a.title == b.title) {
+        (named_by(|s| format!("branch {}", s.branch)), "the branch")
+    } else {
         let names = candidates
             .iter()
-            .map(|s| format!("{} ({}, branch {})", s.title, s.project_name, s.branch))
+            .map(|s| display_name(s, true, server(s)))
             .collect();
-        (names, "the branch")
-    } else {
-        let names = candidates.iter().map(|s| display_name(s, true)).collect();
         (names, "the exact title")
     };
     format!(
@@ -138,6 +181,10 @@ mod tests {
     use super::*;
     use crate::mcp::format::tests::info;
     use claude_commander_protocol::session::SessionStatus;
+
+    fn resolve(sessions: &[SessionInfo], query: &str) -> Result<Resolved, String> {
+        super::resolve(sessions, &ServerLabels::default(), query)
+    }
 
     fn fixture() -> Vec<SessionInfo> {
         vec![
@@ -186,6 +233,56 @@ mod tests {
         assert_eq!(found.info.project_name, "mobile");
     }
 
+    /// The same title on two servers is told apart by server, and when the
+    /// branch is shared too (one repository on both), by id — which resolves.
+    #[test]
+    fn a_cross_server_ambiguity_names_each_server() {
+        let mine = info("Login bug", "webapp", SessionStatus::Running);
+        let mut theirs = info("Login bug", "webapp", SessionStatus::Running);
+        theirs.branch = "login-bug-2".into();
+        let mut labels = ServerLabels::default();
+        labels.insert_session(theirs.session_id, "buildbox");
+        let sessions = vec![mine.clone(), theirs.clone()];
+
+        let msg = super::resolve(&sessions, &labels, "login bug").unwrap_err();
+        assert!(
+            msg.contains("Login bug (webapp, branch login-bug) or Login bug (webapp, branch login-bug-2, on buildbox)"),
+            "{msg}"
+        );
+
+        theirs.branch = mine.branch.clone();
+        let sessions = vec![mine, theirs.clone()];
+        let msg = super::resolve(&sessions, &labels, "login bug").unwrap_err();
+        let id = theirs.session_id.as_uuid().to_string()[..8].to_string();
+        assert!(
+            msg.contains(&format!("Login bug (webapp, id {id}, on buildbox)")),
+            "{msg}"
+        );
+        assert!(msg.contains("Ask again with the id"), "{msg}");
+        let found = super::resolve(&sessions, &labels, &id).unwrap();
+        assert_eq!(found.info.session_id, theirs.session_id);
+
+        // Distinct titles across servers: each remote one carries its server.
+        let other = info("Login page", "webapp", SessionStatus::Running);
+        labels.insert_session(other.session_id, "devbox");
+        let sessions = vec![sessions[0].clone(), other];
+        let msg = super::resolve(&sessions, &labels, "login").unwrap_err();
+        assert!(msg.contains("Login page (webapp, on devbox)"), "{msg}");
+    }
+
+    /// A guess names the server too, so a wrong one is heard.
+    #[test]
+    fn a_guessed_remote_session_names_its_server() {
+        let theirs = info("MCP server", "commander", SessionStatus::Running);
+        let mut labels = ServerLabels::default();
+        labels.insert_session(theirs.session_id, "buildbox");
+        let guessed = super::resolve(&[theirs], &labels, "mcp srvr").unwrap();
+        assert_eq!(
+            guessed.note.as_deref(),
+            Some("Taking \"mcp srvr\" to mean MCP server (on buildbox).")
+        );
+    }
+
     /// Past the cap the answer still says how many more matched, so a long
     /// list is not mistaken for the whole of it.
     #[test]
@@ -223,6 +320,10 @@ mod tests {
         assert!(ambiguous.starts_with("\"login\" matches"), "{ambiguous}");
     }
 
+    fn resolve_confident(sessions: &[SessionInfo], query: &str) -> Result<SessionInfo, String> {
+        super::resolve_confident(sessions, &ServerLabels::default(), query)
+    }
+
     /// For an action, a guess is offered back, never taken; a confident match
     /// (here, an all-words one) still resolves, and ambiguity still asks.
     #[test]
@@ -246,6 +347,27 @@ mod tests {
             resolve_confident(&fixture(), "zzzz qqqq")
                 .unwrap_err()
                 .starts_with("No session matches")
+        );
+    }
+
+    /// An action's guess and ambiguity name each remote candidate's server,
+    /// so the user can tell which machine would have been acted on.
+    #[test]
+    fn an_action_on_a_remote_name_names_its_server() {
+        let mine = info("Login bug", "webapp", SessionStatus::Running);
+        let theirs = info("Login page", "webapp", SessionStatus::Running);
+        let mut labels = ServerLabels::default();
+        labels.insert_session(theirs.session_id, "buildbox");
+        let sessions = vec![mine, theirs];
+        let ambiguous = super::resolve_confident(&sessions, &labels, "login").unwrap_err();
+        assert!(
+            ambiguous.contains("Login page (webapp, on buildbox)"),
+            "{ambiguous}"
+        );
+        let guessed = super::resolve_confident(&sessions, &labels, "logn page").unwrap_err();
+        assert!(
+            guessed.contains("Did you mean Login page (on buildbox)?"),
+            "{guessed}"
         );
     }
 

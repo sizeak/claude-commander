@@ -96,14 +96,61 @@ instead, so a supervisor sees the failure.
 | `token` | generated | Bearer token clients must send. Must differ from `[server] token`: MCP is not started if they match, and while MCP is enabled the settings modal will not save a `[server] token` equal to it. |
 | `allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | `Host` header values accepted (DNS-rebinding protection). An entry without a port matches any port. An empty list means the loopback default, never "any host". |
 | `access` | `"read"` | `"read"` serves the read tools only; `"write"` adds the [write tools](#write-tools). Any other value fails the config load. |
+| `include_remote_servers` | `false` | Also answer about the sessions on every `[[remote_servers]]` entry. See [Remote servers](#remote-servers). |
 
 The settings modal's **Server** tab edits everything except the token
-(`access` is the **MCP Write Tools** toggle). Its
+(`access` is the **MCP Write Tools** toggle, `include_remote_servers` the **MCP
+Includes Remote Servers** one). Its
 port and token checks use the values in `config.toml`; `CC_SERVER_*`
 overrides are checked when the server starts.
 
 Builds that don't want MCP at all can drop it (and its `rmcp` dependency) with
 the server crate's `mcp` feature: `default-features = false`.
+
+## Remote servers
+
+With `include_remote_servers = true`, the tools also cover every
+`[[remote_servers]]` entry in the same `config.toml` — the servers the TUI
+already shows in its tree. There is no second list:
+
+```toml
+[mcp]
+enabled = true
+include_remote_servers = true
+
+[[remote_servers]]
+name = "buildbox"
+url = "http://buildbox:7878"
+token = "..."
+```
+
+- **Labelled by server.** A remote session is named with its server — "Login fix
+  (webapp, on buildbox)" — and this machine's are unlabelled. The structured JSON
+  carries a `server` field, `null` for this machine's.
+- **One set of names.** Names resolve across every server. A name that fits
+  sessions on two servers is answered with both, each with its server; when the
+  titles and branches match too (one repository on both machines), with ids.
+- **Routed.** `get_session`, `read_session_output` and `get_session_diff` ask the
+  server that owns the session.
+- **Never blocked by one server.** Every server is read at once, and a remote that
+  errors or takes longer than 3 seconds is left out of that answer, which ends by
+  saying so: "buildbox is unreachable, so its sessions are not included." A
+  question about one remote session waits up to 10 seconds for it.
+- **No recursion.** A remote server reports only its own sessions, so the tools
+  cover this machine and each configured remote, never a remote's remotes.
+
+A remote session's diff comes from that server's preview, so it is measured
+against the same base as the TUI's preview pane rather than the review view's.
+
+The listener connects to the remotes itself when it starts, with the tokens in
+`[[remote_servers]]`, so changes to that list, like every `[mcp]` setting, need
+a restart.
+
+**This extends the MCP token's reach to every remote server.** Anyone holding
+`[mcp] token` can then ask about every configured server's sessions — their
+titles, terminal output and diffs — not only this machine's, which is why it is
+off by default. The [write tools](#write-tools) act on this machine's sessions
+only.
 
 ## Claude Code
 

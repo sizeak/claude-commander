@@ -247,6 +247,31 @@ impl CommanderBackend for LocalBackend {
         Ok(self.service.branch_diff(&id).await?)
     }
 
+    async fn projects_and_sessions(
+        &self,
+    ) -> BResult<(
+        Vec<claude_commander_protocol::api::ProjectInfo>,
+        Vec<claude_commander_protocol::api::SessionInfo>,
+    )> {
+        Ok(self.service.projects_and_sessions().await)
+    }
+
+    async fn session_diff_stat(&self, id: SessionId) -> BResult<Option<String>> {
+        Ok(self.service.diff_stat(&id).await?)
+    }
+
+    async fn session_full_diff(
+        &self,
+        id: SessionId,
+        budget: Option<usize>,
+    ) -> BResult<Option<crate::git::ComposedDiff>> {
+        Ok(self.service.review_diff(&id, budget).await?)
+    }
+
+    async fn session_pane(&self, id: SessionId, lines: usize) -> BResult<Option<String>> {
+        Ok(self.service.pane_content(&id, Some(lines)).await?)
+    }
+
     async fn list_branches(&self, project: ProjectId, fetch: bool) -> BResult<Vec<BranchInfo>> {
         // `list_branches` opens a gix repo → `!Send`; route through `run_local`.
         let svc = self.service.clone();
@@ -657,6 +682,37 @@ mod tests {
         assert_eq!(snap.projects[0].id, pid);
         assert_eq!(snap.sessions.len(), 1);
         assert_eq!(snap.sessions[0].session_id, sid);
+    }
+
+    /// The answer-shaped reads use the service's direct paths: one locked read
+    /// for the lists, and a session with no worktree on disk has no diff and
+    /// no pane rather than an error.
+    #[tokio::test]
+    async fn answer_reads_delegate_to_the_service() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let be = backend(&dir);
+        let project = Project::new("repo", dir.path().join("repo"), "main");
+        let pid = project.id;
+        // A worktree path under the temp dir that is never created.
+        let session =
+            WorktreeSession::new(pid, "task", "task", dir.path().join("missing"), "claude");
+        let sid = session.id;
+        be.service()
+            .store()
+            .mutate(move |state| {
+                state.add_project(project);
+                state.add_session(session);
+            })
+            .await
+            .unwrap();
+        let (projects, sessions) = be.projects_and_sessions().await.unwrap();
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].id, pid);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].session_id, sid);
+        assert_eq!(be.session_diff_stat(sid).await.unwrap(), None);
+        assert_eq!(be.session_full_diff(sid, Some(10)).await.unwrap(), None);
+        assert_eq!(be.session_pane(SessionId::new(), 5).await.unwrap(), None);
     }
 
     #[tokio::test]

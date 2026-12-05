@@ -14,8 +14,9 @@ use std::net::SocketAddr;
 use std::path::Path;
 
 use claude_commander_core::api::CommanderService;
+use claude_commander_core::backend::{RemoteBackendFactory, no_remote_backends};
 use claude_commander_core::config::{
-    McpConfig, McpConflict, McpConflictKind, ServerConfig, ServerOverrides,
+    McpConfig, McpConflict, McpConflictKind, RemoteServerConfig, ServerConfig, ServerOverrides,
 };
 use tokio::task::JoinHandle;
 
@@ -275,8 +276,45 @@ pub fn mcp_url(addr: SocketAddr) -> String {
     format!("{}{MCP_PATH}", server_url(addr))
 }
 
+/// The remote servers the MCP listener may also answer about, and how to
+/// reach them.
+///
+/// `factory` is the binary's remote client (`claude_commander_remote`),
+/// injected exactly as the TUI's `App` gets its own, so neither this crate's
+/// library nor core depends on the client stack. The listener consults
+/// `servers` only when `[mcp] include_remote_servers` is on.
+#[derive(Clone)]
+pub struct McpRemotes {
+    /// The `[[remote_servers]]` entries.
+    pub servers: Vec<RemoteServerConfig>,
+    pub factory: RemoteBackendFactory,
+}
+
+impl McpRemotes {
+    /// No remote servers: MCP answers about this machine only.
+    pub fn none() -> Self {
+        Self {
+            servers: Vec::new(),
+            factory: no_remote_backends(),
+        }
+    }
+}
+
+/// [`start_with_remotes`] with no remote servers, so MCP answers about this
+/// machine only whatever `[mcp] include_remote_servers` says.
+pub async fn start(
+    service: CommanderService,
+    cfg: &ServerConfig,
+    auth: AuthConfig,
+    mcp: &McpConfig,
+    overrides: &ServerOverrides,
+) -> Result<EmbeddedServer, StartError> {
+    start_with_remotes(service, cfg, auth, mcp, overrides, McpRemotes::none()).await
+}
+
 /// Bind the configured address and serve the API on a background task — and,
-/// when `mcp.enabled`, the MCP listener on its own address beside it.
+/// when `mcp.enabled`, the MCP listener on its own address beside it, covering
+/// `remotes` too when `[mcp] include_remote_servers` is on.
 ///
 /// The `service` is shared with the caller, so this deliberately does **not**
 /// start background loops or the hibernation loop — a frontend that already runs
@@ -295,12 +333,13 @@ pub fn mcp_url(addr: SocketAddr) -> String {
 ///
 /// `overrides` says which of `cfg`'s values did not come from config.toml
 /// (see [`mcp_preflight`]).
-pub async fn start(
+pub async fn start_with_remotes(
     service: CommanderService,
     cfg: &ServerConfig,
     auth: AuthConfig,
     mcp: &McpConfig,
     overrides: &ServerOverrides,
+    remotes: McpRemotes,
 ) -> Result<EmbeddedServer, StartError> {
     check_no_auth_bind(cfg.bind, matches!(auth, AuthConfig::Disabled))
         .map_err(StartError::UnauthenticatedBind)?;
@@ -323,7 +362,7 @@ pub async fn start(
     }
     let mcp = match mcp_auth {
         Ok(None) => McpState::Off,
-        Ok(Some(auth)) => match serve_mcp(service, mcp, auth).await {
+        Ok(Some(auth)) => match serve_mcp(service, mcp, auth, &remotes).await {
             Ok(listener) => McpState::Serving(listener),
             Err(e) => McpState::Failed(e),
         },
@@ -399,6 +438,7 @@ async fn serve_mcp(
     service: CommanderService,
     cfg: &McpConfig,
     auth: AuthConfig,
+    remotes: &McpRemotes,
 ) -> Result<Listener, StartError> {
     let (listener, addr) = bind(SocketAddr::new(cfg.bind, cfg.port)).await?;
     for bad in cfg.invalid_allowed_hosts() {
@@ -407,7 +447,7 @@ async fn serve_mcp(
              and will never match a request"
         );
     }
-    let app = crate::mcp::router(service, cfg, auth);
+    let app = crate::mcp::router(service, cfg, auth, remotes);
     let task = tokio::spawn(async move {
         if let Err(e) = axum::serve(listener, app).await {
             tracing::error!("MCP listener stopped: {e}");
@@ -422,6 +462,7 @@ async fn serve_mcp(
     _service: CommanderService,
     _cfg: &McpConfig,
     _auth: AuthConfig,
+    _remotes: &McpRemotes,
 ) -> Result<Listener, StartError> {
     unreachable!("mcp_preflight returns None without the `mcp` feature")
 }

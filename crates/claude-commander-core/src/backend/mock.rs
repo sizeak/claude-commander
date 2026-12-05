@@ -134,6 +134,15 @@ pub struct MockBackend {
     /// one to its snapshot (and bumps the change feed), so a test sees the
     /// effect a real backend would have.
     workspace_calls: Mutex<Vec<MockWorkspaceCall>>,
+    /// Per-session payloads served by [`Self::preview`], set by
+    /// [`Self::set_preview`]; a session without one answers `NotFound`.
+    previews: Mutex<HashMap<SessionId, PreviewData>>,
+    /// Sessions passed to [`Self::preview`] (and so to the trait's
+    /// preview-backed default reads), for routing asserts.
+    previewed: Mutex<Vec<SessionId>>,
+    /// When set, the queries ([`Self::snapshot`], [`Self::agent_states`],
+    /// [`Self::preview`]) sleep this long first: a slow server.
+    delay: Mutex<Option<std::time::Duration>>,
     conn_tx: watch::Sender<ConnectionState>,
     conn_rx: watch::Receiver<ConnectionState>,
     gen_tx: watch::Sender<u64>,
@@ -193,6 +202,9 @@ impl MockBackend {
             ensured_ids: Mutex::new(HashMap::new()),
             project_add_workspaces: Mutex::new(Vec::new()),
             workspace_calls: Mutex::new(Vec::new()),
+            previews: Mutex::new(HashMap::new()),
+            previewed: Mutex::new(Vec::new()),
+            delay: Mutex::new(None),
             conn_tx,
             conn_rx,
             gen_tx,
@@ -205,6 +217,29 @@ impl MockBackend {
     pub fn set_connection(&self, state: ConnectionState) {
         let _ = self.conn_tx.send(state);
         self.gen_tx.send_modify(|g| *g = g.wrapping_add(1));
+    }
+
+    /// Serve `preview` for session `id` from [`Self::preview`].
+    pub fn set_preview(&self, id: SessionId, preview: PreviewData) {
+        self.previews.lock().unwrap().insert(id, preview);
+    }
+
+    /// Sessions passed to [`Self::preview`], in call order.
+    pub fn previewed_sessions(&self) -> Vec<SessionId> {
+        self.previewed.lock().unwrap().clone()
+    }
+
+    /// Make the queries take `delay` before answering (a slow server).
+    pub fn set_delay(&self, delay: std::time::Duration) {
+        *self.delay.lock().unwrap() = Some(delay);
+    }
+
+    /// Wait out any [`Self::set_delay`].
+    async fn pause(&self) {
+        let delay = *self.delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
     }
 
     /// Make every query fail with `Unavailable` (a downed server).
@@ -448,11 +483,13 @@ impl CommanderBackend for MockBackend {
     }
 
     async fn snapshot(&self) -> BResult<Snapshot> {
+        self.pause().await;
         self.guard()?;
         Ok(self.snapshot.lock().unwrap().clone())
     }
 
     async fn agent_states(&self, fresh: bool) -> BResult<AgentStatesSnapshot> {
+        self.pause().await;
         self.agent_states_calls.lock().unwrap().push(fresh);
         let gate = self.fresh_states_gate.lock().unwrap().clone();
         if fresh && let Some(gate) = gate {
@@ -471,8 +508,19 @@ impl CommanderBackend for MockBackend {
         Ok(None)
     }
 
-    async fn preview(&self, _target: PreviewTarget) -> BResult<PreviewData> {
-        self.unimpl()
+    async fn preview(&self, target: PreviewTarget) -> BResult<PreviewData> {
+        self.pause().await;
+        self.guard()?;
+        let PreviewTarget::Session { id, .. } = target else {
+            return self.unimpl();
+        };
+        self.previewed.lock().unwrap().push(id);
+        self.previews
+            .lock()
+            .unwrap()
+            .get(&id)
+            .cloned()
+            .ok_or(BackendError::NotFound)
     }
 
     async fn branch_diff(&self, _id: SessionId) -> BResult<String> {
