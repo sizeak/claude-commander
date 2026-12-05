@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use claude_commander_client::{
-    ConnectionFeed, PollConfig, Poller, RemoteClient, RemoteServerSpec, spawn_poller,
+    ConnectionFeed, PollConfig, Poller, RemoteClient, RemoteServerSpec, SecretString, spawn_poller,
 };
 use claude_commander_core::api::{
     AgentStatesSnapshot, BranchInfo, CreateOptions, CreateSessionOpts, DiffSide, NewComment,
@@ -25,9 +25,10 @@ use claude_commander_core::api::{
 };
 use claude_commander_core::backend::{
     AttachConnection, AttachKind, BResult, BackendCapabilities, BackendChangeFeed,
-    BackendDescriptor, BackendKind, CommanderBackend, ConnectionState,
+    BackendDescriptor, BackendKind, CommanderBackend, ConnectionState, RemoteBackendFactory,
 };
 use claude_commander_core::comment::{ApplyOutcome, Comment};
+use claude_commander_core::config::RemoteServerConfig;
 use claude_commander_core::session::{ProjectId, ScanResult, SessionId};
 use claude_commander_protocol::api::ReviewedFileMark;
 use claude_commander_protocol::github::{CloneJob, CloneJobId, CloneRequest, GithubRepo};
@@ -58,6 +59,24 @@ impl RemoteBackend {
     /// not here, so the TUI can show a "connecting" server row immediately.
     pub fn new(spec: RemoteServerSpec) -> BResult<Self> {
         Self::with_config(spec, PollConfig::default())
+    }
+
+    /// [`Self::new`] for one `[[remote_servers]]` config entry: the one mapping
+    /// from config to client that every frontend (the TUI's tree, the CLI's
+    /// `--remote`, the MCP listener) shares.
+    pub fn from_config(cfg: &RemoteServerConfig) -> BResult<Self> {
+        Self::new(RemoteServerSpec {
+            name: cfg.name.clone(),
+            base_url: cfg.url.clone(),
+            token: cfg.token.clone().map(SecretString::new),
+        })
+    }
+
+    /// The [`RemoteBackendFactory`] a frontend injects into core-facing code
+    /// (the TUI's `App`, the MCP listener) so that code never depends on this
+    /// crate: [`Self::from_config`], boxed as a `CommanderBackend`.
+    pub fn factory() -> RemoteBackendFactory {
+        Arc::new(|cfg| Ok(Arc::new(Self::from_config(cfg)?) as Arc<dyn CommanderBackend>))
     }
 
     /// Like [`Self::new`], with an explicit poll cadence + backoff (tests inject
