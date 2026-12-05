@@ -1215,6 +1215,7 @@ fn server_tab_has_mcp_rows_but_never_the_mcp_token() {
     let keys: Vec<SettingKey> = rows.iter().map(|r| r.key).collect();
     for key in [
         SettingKey::from(ToggleKey::McpEnabled),
+        ToggleKey::McpIncludeRemoteServers.into(),
         ServerKey::McpBind.into(),
         ServerKey::McpPort.into(),
         ServerKey::McpAllowedHosts.into(),
@@ -1261,6 +1262,29 @@ fn mcp_settings_edits_round_trip_into_config() {
     assert!(row.placeholder);
     app.apply_settings_edit(ServerKey::McpAllowedHosts, row.editor_initial_value());
     assert!(app.config.mcp.allowed_hosts.is_empty());
+}
+
+/// The remote-servers toggle sits with the other MCP rows, starts off (the
+/// default), and flips `[mcp] include_remote_servers` without touching the
+/// rest of the table.
+#[test]
+fn mcp_include_remote_servers_toggle_round_trips_into_config() {
+    let mut app = make_test_app();
+    let rows = app.build_settings_rows(SettingsTab::Server);
+    let at = |key: SettingKey| rows.iter().position(|r| r.key == key).unwrap();
+    let toggle = at(ToggleKey::McpIncludeRemoteServers.into());
+    assert_eq!(
+        toggle,
+        at(ToggleKey::McpEnabled.into()) + 1,
+        "beside Enable MCP"
+    );
+    assert!(!app.config.mcp.include_remote_servers);
+
+    app.apply_bool_setting(ToggleKey::McpIncludeRemoteServers, true);
+    assert!(app.config.mcp.include_remote_servers);
+    assert!(!app.config.mcp.enabled, "only the one field changes");
+    app.apply_bool_setting(ToggleKey::McpIncludeRemoteServers, false);
+    assert!(!app.config.mcp.include_remote_servers);
 }
 
 /// Open the settings modal on `tab` with the `key` row selected and press
