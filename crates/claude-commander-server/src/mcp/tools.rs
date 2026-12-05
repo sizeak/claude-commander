@@ -1,4 +1,6 @@
-//! The MCP tool surface: read-only questions about sessions and projects.
+//! The MCP tool surface: questions about sessions and projects, and — only
+//! when `[mcp] access = "write"` — the few actions a remote client may take
+//! (send a session a message; create, restart or stop a session).
 //!
 //! Every handler is a thin call into [`CommanderService`] followed by a
 //! [`format`](super::format) function. Failures a caller can act on (an unknown
@@ -10,8 +12,11 @@ use std::sync::Arc;
 
 use claude_commander_core::agent::strip_ansi;
 use claude_commander_core::api::CommanderService;
+use claude_commander_core::backend::run_local;
+use claude_commander_core::config::McpAccess;
 use claude_commander_core::git::UntrackedCoverage;
-use claude_commander_protocol::api::SessionInfo;
+use claude_commander_core::session::message::normalize_message;
+use claude_commander_protocol::api::{CreateSessionOpts, SessionInfo};
 use claude_commander_viewmodel::resolve::match_projects;
 use rmcp::{
     ErrorData, ServerHandler,
@@ -23,7 +28,9 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::format;
-use super::resolve::{Resolved, resolve};
+use super::resolve::{
+    Resolved, no_project_matches, resolve, resolve_confident, resolve_project_confident,
+};
 
 /// What the server tells a connecting model about itself.
 const INSTRUCTIONS: &str = "\
@@ -33,6 +40,14 @@ tools to answer questions about what those sessions are doing. For a general \
 \"what's going on\" or \"does anything need me\" question, call `overview` \
 first. Refer to sessions by their title. Answers are written to be read \
 aloud; keep relaying them brief.";
+
+/// Appended to [`INSTRUCTIONS`] when the write tools are served.
+const WRITE_INSTRUCTIONS: &str = "\
+ You can also act: `send_message` types a message into a session's agent and \
+submits it, `create_session` starts a new session in a project, and \
+`restart_session` and `kill_session` restart or stop one (stopping keeps its \
+worktree and branch). These take an exact name; if the answer asks \"did you \
+mean\", confirm with the user rather than guessing.";
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListSessionsArgs {
@@ -67,21 +82,77 @@ pub struct DiffArgs {
     pub full: bool,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SendMessageArgs {
+    /// The session's exact title, branch, or id.
+    pub session: String,
+    /// The message to type into the session's agent, then submit. Plain text;
+    /// newlines are kept. At most 2000 characters.
+    pub message: String,
+}
+
+/// `deny_unknown_fields`: the agent program, its permission mode and any
+/// arguments are the user's configuration, never a caller's. A call that tries
+/// to name one is refused outright rather than having it silently dropped.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateSessionArgs {
+    /// The project (repository) to start the session in, by name.
+    pub project: String,
+    /// What the new session's agent should do: its first prompt.
+    pub prompt: String,
+    /// A short title for the session. When omitted, the first words of the
+    /// prompt are used.
+    #[serde(default)]
+    pub title: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ActOnSessionArgs {
+    /// The session's exact title, branch, or id.
+    pub session: String,
+}
+
 /// The MCP server handler. Cheap to clone — the service is `Arc`-backed and
 /// the router is shared — which matters because the stateless transport clones
 /// one per request.
 #[derive(Clone)]
 pub struct CommanderMcp {
     service: CommanderService,
+    access: McpAccess,
     tool_router: Arc<ToolRouter<Self>>,
 }
 
 impl CommanderMcp {
-    pub fn new(service: CommanderService) -> Self {
+    /// The handler for `access`: the read tools, plus the write tools only at
+    /// [`McpAccess::Write`]. Below that they are not registered at all — not
+    /// listed, and a call to one is an unknown tool — rather than registered
+    /// and refused, so a client is never offered something it cannot do.
+    pub fn new(service: CommanderService, access: McpAccess) -> Self {
+        let mut tool_router = Self::read_tool_router();
+        if access.allows_write() {
+            tool_router += Self::write_tool_router();
+        }
         Self {
             service,
-            tool_router: Arc::new(Self::tool_router()),
+            access,
+            tool_router: Arc::new(tool_router),
         }
+    }
+
+    /// Act on the session `name` *confidently* resolves to (a guess is asked
+    /// about, not acted on): `body`'s answer for it, or why it did not resolve.
+    async fn act_on_session<F, Fut>(&self, name: &str, body: F) -> Result<CallToolResult, ErrorData>
+    where
+        F: FnOnce(SessionInfo) -> Fut,
+        Fut: Future<Output = Answer>,
+    {
+        answer(async {
+            let sessions = tool_err(self.service.list_sessions(true).await, "look up sessions")?;
+            let info = resolve_confident(&sessions, name).map_err(|message| text(message, None))?;
+            body(info).await
+        })
+        .await
     }
 
     /// Answer a question about the session `name` resolves to: `body`'s answer
@@ -125,25 +196,26 @@ fn text(body: impl Into<String>, structured: Option<Value>) -> CallToolResult {
 
 /// A service failure as a tool-level error the model should relay rather than
 /// retry blindly: "Could not {what}: {error}".
-fn tool_err<T>(result: claude_commander_core::Result<T>, what: &str) -> Answer<T> {
+fn tool_err<T, E: std::fmt::Display>(result: Result<T, E>, what: &str) -> Answer<T> {
     result.map_err(|e| {
         CallToolResult::error(vec![ContentBlock::text(format!("Could not {what}: {e}"))])
     })
 }
 
-/// The answer when a `project` filter matches no project: the projects there
-/// are, or that there are none.
-fn no_project_matches(query: &str, projects: &[String]) -> String {
-    if projects.is_empty() {
-        return format!("No project matches \"{query}\". There are no projects.");
-    }
-    format!(
-        "No project matches \"{query}\". Projects: {}.",
-        format::join_words(projects, "and", Some(format::MAX_LIST))
-    )
+/// A service call whose future is not `Send` (it holds a gix repository across
+/// an await), run on its own thread as the HTTP handlers run it
+/// ([`run_local`]), its failure answered as [`tool_err`] does.
+async fn on_local<T, F, Fut>(service: &CommanderService, what: &str, call: F) -> Answer<T>
+where
+    F: FnOnce(CommanderService) -> Fut + Send + 'static,
+    Fut: Future<Output = claude_commander_core::Result<T>>,
+    T: Send + 'static,
+{
+    let service = service.clone();
+    tool_err(run_local(move || call(service)).await, what)
 }
 
-#[tool_router]
+#[tool_router(router = read_tool_router)]
 impl CommanderMcp {
     #[tool(
         description = "Summary of every session: how many need input, are working, are idle or are stopped, which ones need the user, and open pull requests. Use this first for any general status question."
@@ -289,6 +361,161 @@ impl CommanderMcp {
     }
 }
 
+#[tool_router(router = write_tool_router)]
+impl CommanderMcp {
+    #[tool(
+        description = "Type a message into a session's agent and submit it, as if the user had typed it. Delivered at once, even if the agent is busy. Plain text only.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn send_message(
+        &self,
+        Parameters(SendMessageArgs { session, message }): Parameters<SendMessageArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        // A refused message is refused before the name is looked up, so the
+        // answer is about the message whatever the name.
+        if let Err(rejection) = normalize_message(&message) {
+            return Ok(text(rejection.to_string(), None));
+        }
+        self.act_on_session(&session, |info| async move {
+            if !info.status.is_active() {
+                return Ok(text(
+                    format!(
+                        "{} is stopped, so it can't take a message. Restart it with restart_session first.",
+                        info.title
+                    ),
+                    None,
+                ));
+            }
+            tool_err(
+                self.service.send_message(&info.session_id, &message).await,
+                &format!("send to {}", info.title),
+            )?;
+            Ok(text(
+                format!("Sent to {}.", info.title),
+                Some(serde_json::json!({ "id": info.session_id, "title": info.title })),
+            ))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Start a new session in a project, running the user's default agent with the given prompt. Takes the project's name, the prompt, and optionally a short title.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            open_world_hint = false
+        )
+    )]
+    async fn create_session(
+        &self,
+        Parameters(CreateSessionArgs {
+            project,
+            prompt,
+            title,
+        }): Parameters<CreateSessionArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        answer(async {
+            let prompt = normalize_message(&prompt)
+                .map_err(|r| text(format!("{} (the prompt)", r), None))?;
+            let projects = self.service.list_projects().await;
+            let project = resolve_project_confident(&projects, &project)
+                .map_err(|message| text(message, None))?;
+            let title = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map_or_else(|| format::title_from_prompt(&prompt), str::to_string);
+            // The configured default program, and nothing a caller chose:
+            // `program`, `mode`, `effort` and `model` stay unset.
+            let opts = CreateSessionOpts {
+                project_path: project.repo_path.clone(),
+                title: title.clone(),
+                program: None,
+                initial_prompt: Some(prompt),
+                effort: None,
+                mode: None,
+                model: None,
+                base_branch: None,
+                section: None,
+                stack_parent: None,
+            };
+            let what = format!("start a session in {}", project.name);
+            let id = on_local(&self.service, &what, |service| async move {
+                service.create_session(opts).await
+            })
+            .await?;
+            Ok(text(
+                format!("Started {title} in {}.", project.name),
+                Some(serde_json::json!({ "id": id, "title": title, "project": project.name })),
+            ))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Restart a session's agent (a stopped session is started again, resuming its conversation where the agent supports it).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn restart_session(
+        &self,
+        Parameters(ActOnSessionArgs { session }): Parameters<ActOnSessionArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.act_on_session(&session, |info| async move {
+            let id = info.session_id;
+            on_local(
+                &self.service,
+                &format!("restart {}", info.title),
+                move |service| async move { service.restart_session(&id).await },
+            )
+            .await?;
+            Ok(text(format!("Restarted {}.", info.title), None))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Stop a session: its agent and terminal are killed, but its worktree and branch are kept, so restart_session brings it back.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn kill_session(
+        &self,
+        Parameters(ActOnSessionArgs { session }): Parameters<ActOnSessionArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        self.act_on_session(&session, |info| async move {
+            if !info.status.is_active() {
+                return Ok(text(format!("{} is already stopped.", info.title), None));
+            }
+            let id = info.session_id;
+            on_local(
+                &self.service,
+                &format!("stop {}", info.title),
+                move |service| async move { service.kill_session(&id).await },
+            )
+            .await?;
+            Ok(text(
+                format!(
+                    "Stopped {}. Its worktree and branch are kept; restart_session brings it back.",
+                    info.title
+                ),
+                None,
+            ))
+        })
+        .await
+    }
+}
+
 impl CommanderMcp {
     /// The sessions of every project whose name contains `query`, or the answer
     /// explaining that none matched — told apart from a project that matched
@@ -321,6 +548,16 @@ impl CommanderMcp {
     }
 }
 
+/// The instructions for `access`: the write tools are mentioned only when they
+/// are served.
+fn instructions(access: McpAccess) -> String {
+    if access.allows_write() {
+        format!("{INSTRUCTIONS}{WRITE_INSTRUCTIONS}")
+    } else {
+        INSTRUCTIONS.to_string()
+    }
+}
+
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for CommanderMcp {
     /// `serverInfo` is the embedding application's identity (the TUI binary,
@@ -329,7 +566,7 @@ impl ServerHandler for CommanderMcp {
         let app = self.service.frontend();
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(&app.name, &app.version))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(instructions(self.access))
     }
 }
 
@@ -379,7 +616,7 @@ mod tests {
         }
         core.projects.insert(pid, project);
         let state = crate::handlers::test_support::test_state_with(dir, core);
-        CommanderMcp::new(state.service)
+        CommanderMcp::new(state.service, McpAccess::Read)
     }
 
     fn body(result: &CallToolResult) -> String {
@@ -625,7 +862,7 @@ mod tests {
             core.projects.insert(project.id, project);
         }
         let state = crate::handlers::test_support::test_state_with(&dir, core);
-        let mcp = CommanderMcp::new(state.service);
+        let mcp = CommanderMcp::new(state.service, McpAccess::Read);
         let list = |project: &str| {
             let mcp = mcp.clone();
             let project = Some(project.to_string());
@@ -668,7 +905,7 @@ mod tests {
     async fn list_sessions_with_no_projects_says_so() {
         let dir = TempDir::new().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let mcp = CommanderMcp::new(state.service);
+        let mcp = CommanderMcp::new(state.service, McpAccess::Read);
         let result = mcp
             .list_sessions(Parameters(ListSessionsArgs {
                 project: Some("webapp".into()),
@@ -689,10 +926,7 @@ mod tests {
         assert_eq!(body(&result), "1 project: commander (1 session).");
     }
 
-    #[test]
-    fn exactly_the_read_tools_are_registered() {
-        let dir = TempDir::new().unwrap();
-        let mcp = seeded(&dir, &[]);
+    fn tool_names(mcp: &CommanderMcp) -> Vec<String> {
         let mut names: Vec<String> = mcp
             .tool_router
             .list_all()
@@ -700,16 +934,375 @@ mod tests {
             .map(|t| t.name.to_string())
             .collect();
         names.sort();
-        assert_eq!(
-            names,
-            [
-                "get_session",
-                "get_session_diff",
-                "list_projects",
-                "list_sessions",
-                "overview",
-                "read_session_output",
-            ]
+        names
+    }
+
+    const READ_TOOLS: [&str; 6] = [
+        "get_session",
+        "get_session_diff",
+        "list_projects",
+        "list_sessions",
+        "overview",
+        "read_session_output",
+    ];
+    const WRITE_TOOLS: [&str; 4] = [
+        "create_session",
+        "kill_session",
+        "restart_session",
+        "send_message",
+    ];
+
+    /// At the default `access = "read"` the write tools are not registered:
+    /// not listed, and not callable.
+    #[test]
+    fn exactly_the_read_tools_are_registered() {
+        let dir = TempDir::new().unwrap();
+        let mcp = seeded(&dir, &[]);
+        assert_eq!(tool_names(&mcp), READ_TOOLS);
+        for name in WRITE_TOOLS {
+            assert!(!mcp.tool_router.has_route(name), "{name}");
+        }
+        assert!(
+            !mcp.get_info()
+                .instructions
+                .unwrap()
+                .contains("send_message")
         );
+    }
+
+    /// At `access = "write"` the four write tools join the read ones, each
+    /// annotated so a client knows to ask before calling it: none read-only,
+    /// none open-world, and the two that stop an agent marked destructive.
+    #[test]
+    fn write_access_adds_the_write_tools_with_their_annotations() {
+        let dir = TempDir::new().unwrap();
+        let mcp = with_access(seeded(&dir, &[]), McpAccess::Write);
+        let mut expected: Vec<&str> = READ_TOOLS.iter().chain(&WRITE_TOOLS).copied().collect();
+        expected.sort();
+        assert_eq!(tool_names(&mcp), expected);
+        for (name, destructive) in [
+            ("send_message", false),
+            ("create_session", false),
+            ("restart_session", true),
+            ("kill_session", true),
+        ] {
+            let tool = mcp.tool_router.get(name).unwrap();
+            let a = tool.annotations.as_ref().expect(name);
+            assert_eq!(a.read_only_hint, Some(false), "{name}");
+            assert_eq!(a.destructive_hint, Some(destructive), "{name}");
+            assert_eq!(a.open_world_hint, Some(false), "{name}");
+        }
+        assert!(
+            mcp.get_info()
+                .instructions
+                .unwrap()
+                .contains("send_message")
+        );
+    }
+
+    /// `create_session` takes no program, mode or arguments: its schema
+    /// forbids any field beyond project, prompt and title, and a call naming
+    /// one fails to parse rather than having it dropped.
+    #[test]
+    fn create_session_accepts_no_program_override() {
+        let dir = TempDir::new().unwrap();
+        let mcp = with_access(seeded(&dir, &[]), McpAccess::Write);
+        let schema = &mcp.tool_router.get("create_session").unwrap().input_schema;
+        let mut props: Vec<&String> = schema["properties"].as_object().unwrap().keys().collect();
+        props.sort();
+        assert_eq!(props, ["project", "prompt", "title"]);
+        assert_eq!(schema["additionalProperties"], serde_json::json!(false));
+        for extra in ["program", "mode", "args"] {
+            let args = serde_json::json!({ "project": "p", "prompt": "x", extra: "bash" });
+            assert!(
+                serde_json::from_value::<CreateSessionArgs>(args).is_err(),
+                "{extra} must be refused"
+            );
+        }
+    }
+
+    fn with_access(mcp: CommanderMcp, access: McpAccess) -> CommanderMcp {
+        CommanderMcp::new(mcp.service, access)
+    }
+
+    async fn send(mcp: &CommanderMcp, session: &str, message: &str) -> String {
+        body(
+            &mcp.send_message(Parameters(SendMessageArgs {
+                session: session.into(),
+                message: message.into(),
+            }))
+            .await
+            .unwrap(),
+        )
+    }
+
+    /// A message that is not plain, sendable text is refused with a reason,
+    /// whatever session it names.
+    #[tokio::test]
+    async fn send_message_refuses_empty_control_and_overlong_text() {
+        let dir = TempDir::new().unwrap();
+        let mcp = with_access(seeded(&dir, &["MCP server"]), McpAccess::Write);
+        assert_eq!(
+            send(&mcp, "MCP server", "  \n ").await,
+            "The message is empty."
+        );
+        assert!(
+            send(&mcp, "MCP server", "stop\x03")
+                .await
+                .contains("control character"),
+        );
+        let long = "a".repeat(claude_commander_core::session::message::MAX_MESSAGE_CHARS + 1);
+        assert!(send(&mcp, "MCP server", &long).await.contains("too long"));
+    }
+
+    /// A name the matcher only guessed, or one that matches several sessions,
+    /// is asked about — never acted on.
+    #[tokio::test]
+    async fn write_tools_ask_about_a_guessed_or_ambiguous_name() {
+        let dir = TempDir::new().unwrap();
+        let mcp = with_access(
+            seeded(&dir, &["MCP server", "Login bug", "Login page"]),
+            McpAccess::Write,
+        );
+        let guessed = send(&mcp, "mcp srvr", "hello").await;
+        assert!(
+            guessed.starts_with("\"mcp srvr\" is not an exact match. Did you mean MCP server?"),
+            "{guessed}"
+        );
+        let ambiguous = send(&mcp, "login", "hello").await;
+        assert!(ambiguous.contains("Did you mean"), "{ambiguous}");
+
+        for (name, tool) in [("mcp srvr", "restart"), ("login", "kill")] {
+            let args = Parameters(ActOnSessionArgs {
+                session: name.into(),
+            });
+            let answer = body(&match tool {
+                "restart" => mcp.restart_session(args).await.unwrap(),
+                _ => mcp.kill_session(args).await.unwrap(),
+            });
+            assert!(answer.contains("Did you mean"), "{tool}: {answer}");
+        }
+        // Nothing was started: every session is still stopped.
+        let sessions = mcp.service.list_sessions(true).await.unwrap();
+        assert!(sessions.iter().all(|s| !s.status.is_active()));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_session_cannot_take_a_message_or_be_stopped_again() {
+        let dir = TempDir::new().unwrap();
+        let mcp = with_access(seeded(&dir, &["MCP server"]), McpAccess::Write);
+        assert_eq!(
+            send(&mcp, "MCP server", "hello").await,
+            "MCP server is stopped, so it can't take a message. Restart it with restart_session first."
+        );
+        let killed = body(
+            &mcp.kill_session(Parameters(ActOnSessionArgs {
+                session: "MCP server".into(),
+            }))
+            .await
+            .unwrap(),
+        );
+        assert_eq!(killed, "MCP server is already stopped.");
+    }
+
+    async fn create(mcp: &CommanderMcp, project: &str, title: Option<&str>) -> String {
+        body(
+            &mcp.create_session(Parameters(CreateSessionArgs {
+                project: project.into(),
+                prompt: "Look into the hung tmux server".into(),
+                title: title.map(String::from),
+            }))
+            .await
+            .unwrap(),
+        )
+    }
+
+    /// A project named loosely is asked about rather than created in.
+    #[tokio::test]
+    async fn create_session_asks_about_an_unsure_project() {
+        let dir = TempDir::new().unwrap();
+        let mut core = CoreState::default();
+        for name in ["webapp", "web tools", "commander"] {
+            let p = Project::new(name, dir.path().join(name), "main");
+            core.projects.insert(p.id, p);
+        }
+        let state = crate::handlers::test_support::test_state_with(&dir, core);
+        let mcp = CommanderMcp::new(state.service, McpAccess::Write);
+        let web = create(&mcp, "web", None).await;
+        assert!(web.contains("matches more than one project"), "{web}");
+        assert!(web.contains("webapp") && web.contains("web tools"), "{web}");
+        assert!(
+            create(&mcp, "comandr", None)
+                .await
+                .contains("Did you mean commander?")
+        );
+        assert!(
+            create(&mcp, "nothing", None)
+                .await
+                .starts_with("No project matches")
+        );
+        assert!(mcp.service.list_sessions(true).await.unwrap().is_empty());
+    }
+
+    // --- Live: a real repository and an isolated tmux server ---------------
+
+    /// A service over a real repository whose default program is a stand-in
+    /// agent, with every tmux command on a throwaway server (`test_state`'s
+    /// `tmux_tmpdir`), and the write tools served. Returns the handler, the
+    /// project's name and the default program, plus the temp dirs to hold.
+    ///
+    /// The stand-in is a script named `codex` that ignores its arguments and
+    /// runs bash: named so the harness accepts a launch prompt (a program that
+    /// doesn't is refused one, `validate_program_flags`), and bash so what is
+    /// typed into it shows up in the pane as it runs.
+    async fn live() -> Option<(CommanderMcp, String, String, TempDir, TempDir, TempDir)> {
+        if !claude_commander_test_support::tmux_available().await {
+            eprintln!("Skipping test: tmux not available");
+            return None;
+        }
+        let (repo_dir, repo) = claude_commander_test_support::create_test_repo().await;
+        let (data, worktrees) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+        let service = claude_commander_test_support::test_state(&data, &worktrees).service;
+        let bin = data.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let agent = bin.join("codex");
+        std::fs::write(&agent, "#!/bin/sh\nexec bash --norc --noprofile\n").unwrap();
+        std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let agent = agent.display().to_string();
+        let mut config = service.read_config();
+        config.default_program = Some(agent.clone());
+        service.update_config(config).unwrap();
+        service.add_project(repo, None).await.unwrap();
+        let project = service.list_projects().await.remove(0).name;
+        Some((
+            CommanderMcp::new(service, McpAccess::Write),
+            project,
+            agent,
+            repo_dir,
+            data,
+            worktrees,
+        ))
+    }
+
+    async fn pane(
+        mcp: &CommanderMcp,
+        id: &claude_commander_protocol::session::SessionId,
+    ) -> String {
+        mcp.service
+            .pane_content(id, Some(50))
+            .await
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    /// Poll the pane until it shows `needle` (bash may take a moment to run
+    /// what it was sent).
+    async fn wait_for_pane(
+        mcp: &CommanderMcp,
+        id: &claude_commander_protocol::session::SessionId,
+        needle: &str,
+    ) -> String {
+        let mut last = String::new();
+        for _ in 0..50 {
+            last = pane(mcp, id).await;
+            if last.contains(needle) {
+                return last;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        panic!("pane never showed {needle:?}:\n{last}");
+    }
+
+    /// The whole write surface against a real session: create runs the
+    /// configured default program, send_message types and submits (a
+    /// multi-line message as one paste, a busy pane included), kill keeps
+    /// the worktree, restart brings the session back.
+    #[tokio::test]
+    async fn write_tools_drive_a_real_session() {
+        let Some((mcp, project, agent, _repo, _data, _wt)) = live().await else {
+            return;
+        };
+
+        let created = create(&mcp, &project, Some("Live check")).await;
+        assert_eq!(created, format!("Started Live check in {project}."));
+        let info = mcp.service.list_sessions(true).await.unwrap().remove(0);
+        assert_eq!(info.title, "Live check");
+        assert_eq!(info.program, agent, "the configured default program, only");
+        let id = info.session_id;
+
+        assert_eq!(
+            send(&mcp, "Live check", "echo cc-one-$((40+2))").await,
+            "Sent to Live check."
+        );
+        wait_for_pane(&mcp, &id, "cc-one-42").await;
+
+        // Two lines pasted as one: neither runs until the single Enter, then
+        // both do.
+        assert_eq!(
+            send(&mcp, "live check", "echo cc-two-$((1+1)) \\\n  cc-three").await,
+            "Sent to Live check."
+        );
+        wait_for_pane(&mcp, &id, "cc-two-2 cc-three").await;
+
+        // A busy pane is still sent to at once, not held for it to settle:
+        // the agent's own input handling decides what to do with it.
+        send(&mcp, "Live check", "sleep 3").await;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            send(&mcp, "Live check", "echo cc-after-$((2*3))").await,
+            "Sent to Live check."
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        wait_for_pane(&mcp, &id, "cc-after-6").await;
+
+        let worktree = mcp
+            .service
+            .store()
+            .read()
+            .await
+            .get_session(&id)
+            .unwrap()
+            .worktree_path
+            .clone();
+        let killed = body(
+            &mcp.kill_session(Parameters(ActOnSessionArgs {
+                session: "Live check".into(),
+            }))
+            .await
+            .unwrap(),
+        );
+        assert!(killed.starts_with("Stopped Live check."), "{killed}");
+        let info = mcp.service.list_sessions(true).await.unwrap().remove(0);
+        assert!(!info.status.is_active(), "{:?}", info.status);
+        assert!(worktree.is_dir(), "kill must keep the worktree");
+
+        let restarted = body(
+            &mcp.restart_session(Parameters(ActOnSessionArgs {
+                session: "Live check".into(),
+            }))
+            .await
+            .unwrap(),
+        );
+        assert_eq!(restarted, "Restarted Live check.");
+        let info = mcp.service.list_sessions(true).await.unwrap().remove(0);
+        assert!(info.status.is_active(), "{:?}", info.status);
+
+        mcp.service.kill_session(&id).await.unwrap();
+    }
+
+    /// With no title, the session is named from the prompt's first words.
+    #[tokio::test]
+    async fn create_session_titles_from_the_prompt() {
+        let Some((mcp, project, _agent, _repo, _data, _wt)) = live().await else {
+            return;
+        };
+        let created = create(&mcp, &project, None).await;
+        assert_eq!(
+            created,
+            format!("Started Look into the hung tmux server in {project}.")
+        );
+        let info = mcp.service.list_sessions(true).await.unwrap().remove(0);
+        mcp.service.kill_session(&info.session_id).await.unwrap();
     }
 }

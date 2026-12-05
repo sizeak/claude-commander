@@ -52,7 +52,12 @@ use tools::CommanderMcp;
 /// rmcp parses anything. The Host-rejection logger sits inside it, so only an
 /// authenticated client's misconfiguration is logged, not a LAN scanner's.
 pub fn router(service: CommanderService, cfg: &McpConfig, auth: AuthConfig) -> Router {
-    let handler = CommanderMcp::new(service);
+    if cfg.access.allows_write() {
+        tracing::info!(
+            "MCP write tools enabled ([mcp] access = \"write\"): clients can message, create, restart and stop sessions"
+        );
+    }
+    let handler = CommanderMcp::new(service, cfg.access);
     let allowed_hosts = cfg.effective_allowed_hosts();
     let transport = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)

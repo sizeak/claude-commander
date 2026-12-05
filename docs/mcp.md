@@ -3,16 +3,18 @@
 Claude Commander can expose its sessions to any [Model Context
 Protocol](https://modelcontextprotocol.io) client, so you can ask Claude — in the
 app, by voice, or in Claude Code — "does anything need me?" or "what is the login
-fix doing?" and get a short spoken-style answer.
+fix doing?" and get a short spoken-style answer. With write access turned on, you
+can also have it act: "ask the login fix to check on the hung tmux", "start a
+session in webapp to update the README".
 
 It is an extra listener inside the Commander server. It runs only while the server
 runs, on its own port, serves nothing but `/mcp`, and has its own bearer token.
 
 ## Tools
 
-Every tool is read-only and answers in a few plain sentences (session titles, not
-ids), with the details a model needs for a follow-up call alongside as structured
-JSON.
+Every tool answers in a few plain sentences (session titles, not ids), with the
+details a model needs for a follow-up call alongside as structured JSON. The read
+tools are always served:
 
 | Tool | What it answers |
 |---|---|
@@ -27,6 +29,42 @@ Sessions are named loosely: an exact title or id, an id prefix, a title or branc
 with different punctuation ("mcp-server" for "MCP server"), all the words of a
 title, or a fuzzy match. A name that fits several sessions gets a "did you mean …?"
 answer listing them rather than a guess.
+
+### Write tools
+
+Only with `[mcp] access = "write"` (the default is `"read"`). At `"read"` these
+tools are not registered at all: a client never sees them in `tools/list`, and
+calling one is an unknown-tool error.
+
+| Tool | What it does |
+|---|---|
+| `send_message` | Types `message` into a session's agent and presses Enter, at once — even while the agent is mid-turn; the agent's own input handling decides what that means (Claude Code queues it). |
+| `create_session` | Starts a session in `project` with `prompt` as its first prompt, and an optional `title` (otherwise the prompt's first few words). |
+| `restart_session` | Restarts a session's agent; a stopped session is started again. |
+| `kill_session` | Stops a session's agent and terminal. Its worktree and branch are kept, so `restart_session` brings it back. |
+
+There is deliberately no tool to delete a session, change config, attach, or send
+raw keys.
+
+- **Exact names only.** A write tool acts only on a confident match (exact title
+  or id, id prefix, punctuation-insensitive title or branch, or all the words of
+  one). A name only the fuzzy tier matched gets "… is not an exact match. Did you
+  mean …?" instead of being acted on. Projects are matched by name the same way.
+- **The default program, nothing else.** `create_session` runs your configured
+  default program (the first `[[programs]]` entry, else `default_program`). It has
+  no parameter for a program, permission mode or arguments, and a call that names
+  one is refused.
+- **Text, not keys.** `send_message` takes plain text of up to 2000 characters.
+  Control characters other than newline and tab are refused, so a message cannot
+  press Escape or Ctrl-C. A multi-line message is delivered as one bracketed
+  paste, so its line breaks are line breaks in the agent's input rather than early
+  submits; this relies on the agent having enabled bracketed paste, which agent
+  TUIs do (a program that has not would receive each line as it is typed). A
+  stopped session is answered with a suggestion to restart it.
+- **Annotated for confirmation.** All four carry `readOnlyHint: false` and
+  `openWorldHint: false`; `restart_session` and `kill_session` also carry
+  `destructiveHint: true`. Clients such as Claude use these to ask you before
+  calling a tool.
 
 ## Enabling it
 
@@ -57,8 +95,10 @@ instead, so a supervisor sees the failure.
 | `port` | `7880` | Its own port — never the API's: MCP is not started on `[server] port`, and while MCP is enabled the settings modal will not save one. |
 | `token` | generated | Bearer token clients must send. Must differ from `[server] token`: MCP is not started if they match, and while MCP is enabled the settings modal will not save a `[server] token` equal to it. |
 | `allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | `Host` header values accepted (DNS-rebinding protection). An entry without a port matches any port. An empty list means the loopback default, never "any host". |
+| `access` | `"read"` | `"read"` serves the read tools only; `"write"` adds the [write tools](#write-tools). Any other value fails the config load. |
 
-The settings modal's **Server** tab edits everything except the token. Its
+The settings modal's **Server** tab edits everything except the token
+(`access` is the **MCP Write Tools** toggle). Its
 port and token checks use the values in `config.toml`; `CC_SERVER_*`
 overrides are checked when the server starts.
 
@@ -78,6 +118,12 @@ claude mcp add --transport http commander http://127.0.0.1:7880/mcp \
   sessions runs programs on this machine. The MCP token is meant to be handed to a
   third party (a connector, a portal), so it opens only `/mcp`, and the API never
   accepts it.
+- **Read-only unless you say otherwise.** With `access = "write"` the MCP token
+  can type into your agents and start, restart and stop sessions — and an agent
+  you can type into can run commands in its worktree. Turn it on only when the
+  token's holders (and everything that can reach the port) are trusted that far.
+  It still cannot delete a session, choose a program or its flags, change config,
+  or attach.
 - **Separate port, one path.** The MCP port serves only `/mcp`; every other path is
   a 401 without the token and a 404 with it. A tunnel routed to it cannot reach
   `/api`, `/ws/attach` or the web UI.

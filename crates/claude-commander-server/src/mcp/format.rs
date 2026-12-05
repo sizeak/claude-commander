@@ -28,6 +28,35 @@ pub const MAX_OUTPUT_LINES: usize = 200;
 pub const MAX_DIFF_LINES: usize = 400;
 pub const MAX_DIFF_BYTES: usize = 40_000;
 
+/// The most words, and characters, of a prompt [`title_from_prompt`] keeps.
+const TITLE_WORDS: usize = 6;
+const TITLE_CHARS: usize = 50;
+
+/// A session title for a `create_session` given none: the prompt's first
+/// line, cut to its first few words and at a word boundary, so it reads well
+/// spoken back and makes a sensible branch name.
+pub fn title_from_prompt(prompt: &str) -> String {
+    let line = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    let mut title = String::new();
+    for word in line.split_whitespace().take(TITLE_WORDS) {
+        let next = title.chars().count() + usize::from(!title.is_empty()) + word.chars().count();
+        if next > TITLE_CHARS {
+            break;
+        }
+        if !title.is_empty() {
+            title.push(' ');
+        }
+        title.push_str(word);
+    }
+    if title.is_empty() {
+        // A single over-long first word: cut it rather than return nothing.
+        title = line.trim().chars().take(TITLE_CHARS).collect();
+    }
+    title
+        .trim_end_matches(|c: char| c.is_ascii_punctuation())
+        .to_string()
+}
+
 /// How an activity is spoken in a sentence ("Status: needs input").
 fn label(activity: Activity) -> &'static str {
     match activity {
@@ -769,5 +798,26 @@ pub(crate) mod tests {
         assert!(!text.contains(&format!("p{MAX_LIST} ")), "{text}");
         assert_eq!(json["projects"].as_array().unwrap().len(), MAX_LIST);
         assert_eq!(json["total"], MAX_LIST + 3);
+    }
+
+    #[test]
+    fn a_title_is_the_prompts_first_words() {
+        assert_eq!(
+            title_from_prompt("Check on the hung tmux server in the login session, please."),
+            "Check on the hung tmux server"
+        );
+        assert_eq!(
+            title_from_prompt("\n  Fix the build.\nThen test."),
+            "Fix the build"
+        );
+        assert_eq!(
+            title_from_prompt(&"x".repeat(80)),
+            "x".repeat(TITLE_CHARS),
+            "one long word is cut, not dropped"
+        );
+        let long_words = "internationalisation-related refactoring considerations everywhere";
+        let title = title_from_prompt(long_words);
+        assert!(title.chars().count() <= TITLE_CHARS, "{title}");
+        assert_eq!(title, "internationalisation-related refactoring");
     }
 }

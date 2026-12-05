@@ -403,6 +403,7 @@ state_sync_interval_ms = 2000
 # port = 7880                    # its own port, never [server] port; serves only /mcp
 # token = "..."                  # its own token, generated and written here on first run
 # allowed_hosts = ["localhost", "127.0.0.1", "::1"]  # add a tunnel's hostname here
+# access = "read"                # "write" adds send_message, create/restart/kill_session
 ```
 
 ### Serving this machine (`[server]`)

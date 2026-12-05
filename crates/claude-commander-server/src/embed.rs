@@ -1145,6 +1145,85 @@ mod tests {
         );
     }
 
+    /// `[mcp] access` decides what `tools/list` offers over the wire: at the
+    /// default "read" no write tool is listed and calling one is a JSON-RPC
+    /// error (an unknown tool), never a session acted on; at "write" all four
+    /// are listed.
+    #[cfg(feature = "mcp")]
+    #[tokio::test]
+    async fn access_decides_whether_the_write_tools_are_served() {
+        use claude_commander_core::config::McpAccess;
+        const LIST: &str = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#;
+        const SEND: &str = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"send_message","arguments":{"session":"x","message":"hi"}}}"#;
+        const WRITE_TOOLS: [&str; 4] = [
+            "send_message",
+            "create_session",
+            "restart_session",
+            "kill_session",
+        ];
+        for access in [McpAccess::Read, McpAccess::Write] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = crate::handlers::test_support::test_state(&dir);
+            let mcp = McpConfig {
+                access,
+                ..mcp_cfg("mcp-token")
+            };
+            let server = start(
+                state.service.clone(),
+                &api_cfg(),
+                AuthConfig::Token("admin".into()),
+                &mcp,
+                &ServerOverrides::default(),
+            )
+            .await
+            .unwrap();
+            let url = server.mcp_url().unwrap();
+            let client = reqwest::Client::new();
+            let rpc = async |body: &'static str| -> serde_json::Value {
+                mcp_post(&client, &url, body)
+                    .bearer_auth("mcp-token")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap()
+            };
+            rpc(INIT).await;
+            let list = rpc(LIST).await;
+            let names: Vec<&str> = list["result"]["tools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{list}"))
+                .iter()
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            let call = rpc(SEND).await;
+            match access {
+                McpAccess::Read => {
+                    for tool in WRITE_TOOLS {
+                        assert!(!names.contains(&tool), "{tool} listed at read: {names:?}");
+                    }
+                    assert!(names.contains(&"overview"), "{names:?}");
+                    assert!(call["error"].is_object(), "{call}");
+                    assert!(call["result"].is_null(), "{call}");
+                }
+                McpAccess::Write => {
+                    for tool in WRITE_TOOLS {
+                        assert!(names.contains(&tool), "{tool} missing at write: {names:?}");
+                    }
+                    // Served: the call is answered (no such session), not refused.
+                    assert!(call["error"].is_null(), "{call}");
+                    assert!(
+                        call["result"]["content"][0]["text"]
+                            .as_str()
+                            .is_some_and(|t| t.starts_with("No session matches")),
+                        "{call}"
+                    );
+                }
+            }
+        }
+    }
+
     /// The MCP listener never runs without its token, on any bind — off
     /// loopback it is the only gate, since the tunnel's hop is plain HTTP from
     /// another machine — and `start` never invents one: settling it is

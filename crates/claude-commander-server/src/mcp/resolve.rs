@@ -7,15 +7,16 @@
 //! module owns only the MCP tools' wording.
 //!
 //! An ambiguous name is answered with a "did you mean" list rather than a
-//! guess: these tools read state today, and will act on it later. A name only
-//! the fuzzy tier matched does resolve, but the answer opens by saying which
-//! session it was taken to mean, so a wrong guess is heard rather than relayed
-//! as fact.
+//! guess. For a question, a name only the fuzzy tier matched does resolve, but
+//! the answer opens by saying which session it was taken to mean, so a wrong
+//! guess is heard rather than relayed as fact. For an action (the write tools)
+//! a guess is not enough: acting on the wrong session is worse than asking, so
+//! [`resolve_confident`] answers a guess with "did you mean" too.
 
-use claude_commander_protocol::api::SessionInfo;
-use claude_commander_viewmodel::resolve::{Resolution, resolve_session};
+use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
+use claude_commander_viewmodel::resolve::{Resolution, resolve_project, resolve_session};
 
-use super::format::{display_name, join_shown};
+use super::format::{self, display_name, join_shown};
 
 /// A session a tool's name resolved to.
 #[derive(Debug)]
@@ -41,32 +42,95 @@ pub fn resolve(sessions: &[SessionInfo], query: &str) -> Result<Resolved, String
             info: info.clone(),
             note: Some(format!("Taking \"{query}\" to mean {}.", info.title)),
         }),
-        Resolution::NotFound => Err(format!(
-            "No session matches \"{query}\". Use list_sessions to see what is running."
-        )),
+        Resolution::NotFound => Err(no_session_matches(query)),
         Resolution::Ambiguous { candidates, total } => {
-            // Saying a shared title again would only repeat this answer, so
-            // same-titled candidates are named by branch, which resolves.
-            let shared_title = candidates
-                .iter()
-                .enumerate()
-                .any(|(i, a)| candidates[..i].iter().any(|b| b.title == a.title));
-            let (names, ask): (Vec<String>, _) = if shared_title {
-                let names = candidates
-                    .iter()
-                    .map(|s| format!("{} ({}, branch {})", s.title, s.project_name, s.branch))
-                    .collect();
-                (names, "the branch")
-            } else {
-                let names = candidates.iter().map(|s| display_name(s, true)).collect();
-                (names, "the exact title")
-            };
+            Err(ambiguous_sessions(query, &candidates, total))
+        }
+    }
+}
+
+/// [`resolve`] for a tool that acts on the session: only a confident match
+/// resolves, and a guess is answered with "did you mean", never acted on.
+pub fn resolve_confident(sessions: &[SessionInfo], query: &str) -> Result<SessionInfo, String> {
+    let query = query.trim();
+    match resolve_session(sessions, query) {
+        Resolution::Found(info) => Ok(info.clone()),
+        Resolution::Guessed(info) => Err(not_sure(query, &info.title, "title")),
+        Resolution::NotFound => Err(no_session_matches(query)),
+        Resolution::Ambiguous { candidates, total } => {
+            Err(ambiguous_sessions(query, &candidates, total))
+        }
+    }
+}
+
+/// The project `query` confidently names, or the answer explaining why it
+/// names none — a guess included, since a project is only named to act in it.
+pub fn resolve_project_confident(
+    projects: &[ProjectInfo],
+    query: &str,
+) -> Result<ProjectInfo, String> {
+    let query = query.trim();
+    match resolve_project(projects, query) {
+        Resolution::Found(p) => Ok(p.clone()),
+        Resolution::Guessed(p) => Err(not_sure(query, &p.name, "name")),
+        Resolution::NotFound => {
+            let names: Vec<String> = projects.iter().map(|p| p.name.clone()).collect();
+            Err(no_project_matches(query, &names))
+        }
+        Resolution::Ambiguous { candidates, total } => {
+            let names: Vec<String> = candidates.iter().map(|p| p.name.clone()).collect();
             Err(format!(
-                "\"{query}\" matches more than one session. Did you mean {}? Ask again with {ask}.",
+                "\"{query}\" matches more than one project. Did you mean {}? Ask again with the exact name.",
                 join_shown(&names, total, "or")
             ))
         }
     }
+}
+
+/// The answer when a project name matches no project: the projects there
+/// are, or that there are none.
+pub fn no_project_matches(query: &str, projects: &[String]) -> String {
+    if projects.is_empty() {
+        return format!("No project matches \"{query}\". There are no projects.");
+    }
+    format!(
+        "No project matches \"{query}\". Projects: {}.",
+        format::join_words(projects, "and", Some(format::MAX_LIST))
+    )
+}
+
+fn no_session_matches(query: &str) -> String {
+    format!("No session matches \"{query}\". Use list_sessions to see what is running.")
+}
+
+/// A guess offered back rather than acted on.
+fn not_sure(query: &str, name: &str, exact: &str) -> String {
+    format!(
+        "\"{query}\" is not an exact match. Did you mean {name}? Ask again with the exact {exact}."
+    )
+}
+
+fn ambiguous_sessions(query: &str, candidates: &[&SessionInfo], total: usize) -> String {
+    // Saying a shared title again would only repeat this answer, so
+    // same-titled candidates are named by branch, which resolves.
+    let shared_title = candidates
+        .iter()
+        .enumerate()
+        .any(|(i, a)| candidates[..i].iter().any(|b| b.title == a.title));
+    let (names, ask): (Vec<String>, _) = if shared_title {
+        let names = candidates
+            .iter()
+            .map(|s| format!("{} ({}, branch {})", s.title, s.project_name, s.branch))
+            .collect();
+        (names, "the branch")
+    } else {
+        let names = candidates.iter().map(|s| display_name(s, true)).collect();
+        (names, "the exact title")
+    };
+    format!(
+        "\"{query}\" matches more than one session. Did you mean {}? Ask again with {ask}.",
+        join_shown(&names, total, "or")
+    )
 }
 
 #[cfg(test)]
@@ -157,6 +221,76 @@ mod tests {
         );
         let ambiguous = resolve(&fixture(), " login ").unwrap_err();
         assert!(ambiguous.starts_with("\"login\" matches"), "{ambiguous}");
+    }
+
+    /// For an action, a guess is offered back, never taken; a confident match
+    /// (here, an all-words one) still resolves, and ambiguity still asks.
+    #[test]
+    fn an_action_asks_about_a_guess_instead_of_taking_it() {
+        let msg = resolve_confident(&fixture(), "mcp srvr").unwrap_err();
+        assert_eq!(
+            msg,
+            "\"mcp srvr\" is not an exact match. Did you mean MCP server? \
+             Ask again with the exact title."
+        );
+        assert_eq!(
+            resolve_confident(&fixture(), "mcp").unwrap().title,
+            "MCP server"
+        );
+        assert!(
+            resolve_confident(&fixture(), "login")
+                .unwrap_err()
+                .contains("Did you mean")
+        );
+        assert!(
+            resolve_confident(&fixture(), "zzzz qqqq")
+                .unwrap_err()
+                .starts_with("No session matches")
+        );
+    }
+
+    fn project(name: &str) -> ProjectInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": claude_commander_protocol::session::ProjectId::new(),
+            "name": name,
+            "repo_path": format!("/r/{name}"),
+            "main_branch": "main",
+            "session_ids": [],
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_project_resolves_only_when_named_confidently() {
+        let projects = [
+            project("webapp"),
+            project("web tools"),
+            project("commander"),
+        ];
+        assert_eq!(
+            resolve_project_confident(&projects, " Commander ")
+                .unwrap()
+                .name,
+            "commander"
+        );
+        assert_eq!(
+            resolve_project_confident(&projects, "web").unwrap_err(),
+            "\"web\" matches more than one project. Did you mean webapp or web tools? \
+             Ask again with the exact name."
+        );
+        assert_eq!(
+            resolve_project_confident(&projects, "comandr").unwrap_err(),
+            "\"comandr\" is not an exact match. Did you mean commander? \
+             Ask again with the exact name."
+        );
+        assert_eq!(
+            resolve_project_confident(&projects, "zzzz").unwrap_err(),
+            "No project matches \"zzzz\". Projects: webapp, web tools and commander."
+        );
+        assert_eq!(
+            resolve_project_confident(&[], "zzzz").unwrap_err(),
+            "No project matches \"zzzz\". There are no projects."
+        );
     }
 
     #[test]
