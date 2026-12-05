@@ -338,6 +338,42 @@ impl TmuxExecutor {
         Ok(())
     }
 
+    /// Paste `text` into a session's pane as one paste: through a uniquely
+    /// named tmux buffer, then `paste-buffer -p -r -d`. Used for text that
+    /// typing would mangle — a newline typed into a pane is Enter, so a
+    /// multi-line message would submit at its first line break.
+    ///
+    /// Per tmux(1) 3.7c, `paste-buffer`: `-p` wraps the paste in bracketed
+    /// paste codes *if the application has requested bracketed paste mode*,
+    /// so an agent TUI reads the newlines as line breaks in its input; `-r`
+    /// keeps each LF as LF rather than the default replacement with CR (Enter);
+    /// `-d` deletes the buffer afterwards. Checked against a pane that enables
+    /// mode 2004 and dumps its input: it receives `ESC[200~`, the text with its
+    /// LFs and tabs intact, then `ESC[201~`. Sends no Enter.
+    pub async fn paste_text(&self, session_name: &str, text: &str) -> Result<()> {
+        let buffer = format!("cc-paste-{}", uuid::Uuid::new_v4().simple());
+        self.execute(&["set-buffer", "-b", &buffer, "--", text])
+            .await?;
+        let pasted = self
+            .execute(&[
+                "paste-buffer",
+                "-p",
+                "-r",
+                "-d",
+                "-b",
+                &buffer,
+                "-t",
+                session_name,
+            ])
+            .await;
+        if pasted.is_err() {
+            // `-d` only runs on a paste that happened; don't leave the
+            // message sitting in the server's buffer list.
+            let _ = self.execute(&["delete-buffer", "-b", &buffer]).await;
+        }
+        pasted.map(|_| ())
+    }
+
     /// Configure the status bar for a CC tmux session.
     ///
     /// Shows branch name, optional PR badge, and key hints. Style is set by
@@ -611,6 +647,74 @@ mod tests {
             "error connecting to /tmp/tmux-1001/default (Connection refused)"
         ));
         assert!(!stderr_means_session_absent("some unrelated tmux error"));
+    }
+
+    /// `paste_text` delivers text as one bracketed paste with its newlines and
+    /// tabs intact — no LF turned into the CR that is Enter — so an agent that
+    /// asked for bracketed paste reads the whole message as input, and only
+    /// the Enter sent after it submits. The pane is a stand-in that requests
+    /// bracketed paste (mode 2004) and records the raw bytes it receives. On a
+    /// throwaway tmux server (`TMUX_TMPDIR` under a temp dir, `$TMUX`
+    /// stripped); skipped where tmux is not installed.
+    #[tokio::test]
+    async fn paste_text_is_one_bracketed_paste_with_newlines_intact() {
+        if std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .is_err()
+        {
+            eprintln!("Skipping test: tmux not available");
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let sockets = dir.path().join("tmux");
+        std::fs::create_dir_all(&sockets).unwrap();
+        let tmux = TmuxExecutor::new().with_tmux_tmpdir(Some(sockets));
+        let text = "echo one\n\techo two";
+        let expected = format!("\x1b[200~{text}\x1b[201~\r");
+        let out = dir.path().join("received");
+        let recorder = format!(
+            "sh -c 'stty raw -echo; printf \"\\033[?2004h\"; head -c {} > {}; sleep 30'",
+            expected.len(),
+            out.display()
+        );
+        tmux.create_session("cc-paste", dir.path(), Some(&recorder))
+            .await
+            .unwrap();
+        // Wait for the pane to have asked for bracketed paste, or tmux sends
+        // the paste without its brackets.
+        let mut asked = false;
+        for _ in 0..50 {
+            let flag = tmux
+                .execute(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    "cc-paste",
+                    "#{bracket_paste_flag}",
+                ])
+                .await
+                .unwrap();
+            if flag.trim() == "1" {
+                asked = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(asked, "the recorder never enabled bracketed paste");
+
+        tmux.paste_text("cc-paste", text).await.unwrap();
+        tmux.send_keys("cc-paste", "Enter").await.unwrap();
+        let mut received = Vec::new();
+        for _ in 0..50 {
+            received = std::fs::read(&out).unwrap_or_default();
+            if received.len() >= expected.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(String::from_utf8_lossy(&received), expected);
+        tmux.kill_session("cc-paste").await.unwrap();
     }
 
     // Integration tests would require tmux to be installed

@@ -9,6 +9,7 @@ pub mod board;
 mod branch_reconcile;
 pub mod lookup;
 mod manager;
+pub mod message;
 pub mod section;
 mod types;
 pub mod workspace;

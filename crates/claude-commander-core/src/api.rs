@@ -1073,6 +1073,78 @@ impl CommanderService {
         Ok(path)
     }
 
+    /// Type `text` into the session's agent pane and submit it, now, whatever
+    /// the agent is doing — the agent's own input handling decides what a
+    /// message mid-turn means (Claude Code queues it).
+    ///
+    /// For a remote caller (the MCP `send_message` tool) relaying what the
+    /// user asked: unlike [`Self::apply_comments`] it is not held for a
+    /// permission prompt, since the user may be answering exactly that. The
+    /// text must be plain ([`normalize_message`](crate::session::message::normalize_message)),
+    /// and the session running: a stopped one is
+    /// [`SessionError::InvalidState`], with no pane to type into.
+    pub async fn send_message(&self, id: &SessionId, message: &str) -> Result<()> {
+        let text = crate::session::message::normalize_message(message)?;
+        let (tmux_name, kind) = {
+            let state = self.store.read().await;
+            let s = state.sessions.get(id).ok_or(SessionError::NotFound(*id))?;
+            if !s.status.is_active() {
+                return Err(SessionError::InvalidState(*id).into());
+            }
+            (
+                s.tmux_session_name.clone(),
+                AgentKind::from_program(&s.program),
+            )
+        };
+        self.telemetry.feature("session.send_message");
+        self.submit_to_agent(id, &tmux_name, kind, &text).await
+    }
+
+    /// Deliver `text` to the agent in `tmux_name` and press Enter: the one
+    /// prompt-delivery path ([`Self::send_message`], [`Self::apply_comments`]).
+    ///
+    /// Single-line text is typed literally (`send-keys -l`, so nothing in it is
+    /// read as a key name); text with a newline or tab is pasted as one
+    /// bracketed paste ([`TmuxExecutor::paste_text`](crate::tmux::TmuxExecutor::paste_text)),
+    /// so its line breaks don't submit early.
+    async fn submit_to_agent(
+        &self,
+        session_id: &SessionId,
+        tmux_name: &str,
+        kind: AgentKind,
+        text: &str,
+    ) -> Result<()> {
+        let tmux = &self.manager.tmux;
+        if crate::session::message::needs_paste(text) {
+            tmux.paste_text(tmux_name, text).await?;
+        } else {
+            tmux.send_keys_literal(tmux_name, text).await?;
+        }
+        // Some harnesses (Codex) fold an Enter that arrives in the same terminal
+        // read as the preceding text into the paste instead of submitting it,
+        // leaving the prompt unsent in the composer; wait for the harness to
+        // drain the text so the Enter lands as its own keystroke. See
+        // AgentKind::submit_key_delay.
+        if let Some(delay) = kind.submit_key_delay() {
+            tokio::time::sleep(delay).await;
+        }
+        tmux.send_keys(tmux_name, "Enter").await?;
+
+        // Delivering a prompt flips an idle agent back to working without
+        // attaching or changing status, so bump last_active_at: a concurrent
+        // hibernation pass then sees a fresh stamp and won't kill the session we
+        // just handed work to (its still_hibernatable re-check compares stamps).
+        let sid = *session_id;
+        self.store
+            .mutate(move |state| {
+                if let Some(session) = state.get_session_mut(&sid) {
+                    session.touch();
+                }
+            })
+            .await?;
+        Ok(())
+    }
+
     /// Base directory for the temp files handed to the agent by path (pasted
     /// images, comment-apply briefs).
     ///
@@ -1725,7 +1797,9 @@ impl CommanderService {
         }
     }
 
+    /// Stop a session's tmux sessions, keeping its worktree and branch.
     pub async fn kill_session(&self, id: &SessionId) -> Result<()> {
+        self.telemetry.feature("session.kill");
         self.manager.kill_session(id, false).await
     }
 
@@ -2200,33 +2274,12 @@ impl CommanderService {
             return Ok(ApplyOutcome::Deferred { path, count });
         }
 
-        // Inject the pointer prompt (literal text, then Enter to submit).
+        // Inject the pointer prompt and submit it.
         let prompt = format!(
             "Review the comments in {} and address them.",
             path.display()
         );
-        self.manager.tmux.send_keys(&tmux_name, &prompt).await?;
-        // Some harnesses (Codex) fold an Enter that arrives in the same terminal
-        // read as the preceding text into the paste instead of submitting it,
-        // leaving the prompt unsent in the composer; wait for the harness to
-        // drain the text so the Enter lands as its own keystroke. See
-        // AgentKind::submit_key_delay.
-        if let Some(delay) = kind.submit_key_delay() {
-            tokio::time::sleep(delay).await;
-        }
-        self.manager.tmux.send_keys(&tmux_name, "Enter").await?;
-
-        // Delivering a prompt flips an idle agent back to working without
-        // attaching or changing status, so bump last_active_at: a concurrent
-        // hibernation pass then sees a fresh stamp and won't kill the session we
-        // just handed work to (its still_hibernatable re-check compares stamps).
-        let sid = *session_id;
-        self.store
-            .mutate(move |state| {
-                if let Some(session) = state.get_session_mut(&sid) {
-                    session.touch();
-                }
-            })
+        self.submit_to_agent(session_id, &tmux_name, kind, &prompt)
             .await?;
 
         // Mark the delivered comments applied.
