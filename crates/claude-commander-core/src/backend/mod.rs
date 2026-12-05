@@ -730,6 +730,14 @@ pub trait CommanderBackend: Send + Sync {
     /// Mark a batch of sessions unread (paired with [`Self::mark_read`]).
     async fn mark_unread(&self, ids: Vec<SessionId>) -> BResult<()>;
 
+    /// Type `message` into the session's agent and submit it, at once, whatever
+    /// the agent is doing (core's `CommanderService::send_message`). The text
+    /// must meet [`claude_commander_protocol::message::normalize_message`]'s
+    /// rules; a refused one is [`BackendError::InvalidRequest`], and a stopped
+    /// session has no pane to type into. No default: the message has to reach
+    /// the session's owning host, so every backend routes it there.
+    async fn send_message(&self, id: SessionId, message: String) -> BResult<()>;
+
     /// Upload a pasted image (PNG bytes) for a session and inject its file path
     /// into the agent pane. Only meaningful for backends whose
     /// [`Self::capabilities`] set `client_side_image_paste` (i.e. remote): the

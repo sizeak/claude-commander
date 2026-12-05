@@ -318,6 +318,13 @@ impl CommanderBackend for RemoteBackend {
             .await
             .map_err(into_backend_error)
     }
+    async fn send_message(&self, id: SessionId, message: String) -> BResult<()> {
+        self.client
+            .send_message(id, message)
+            .await
+            .map_err(into_backend_error)
+    }
+
     async fn paste_image(&self, id: SessionId, png: Vec<u8>) -> BResult<()> {
         self.client
             .paste_image(id, png)
@@ -1043,6 +1050,27 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, BackendError::NotFound), "got {err:?}");
+    }
+
+    /// `send_message` crosses the wire to the session's owning server: an
+    /// unknown session is its 404, and a refused message never leaves.
+    #[tokio::test]
+    async fn send_message_routes_to_the_server() {
+        let (addr, _service, _d, _w) = serve_disabled().await;
+        let backend = RemoteBackend::with_config(spec(addr, None), idle_config()).unwrap();
+        let err = backend
+            .send_message(SessionId::new(), "hello".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::NotFound), "got {err:?}");
+        let err = backend
+            .send_message(SessionId::new(), "\x1b[A".into())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, BackendError::InvalidRequest(_)),
+            "got {err:?}"
+        );
     }
 
     #[tokio::test]

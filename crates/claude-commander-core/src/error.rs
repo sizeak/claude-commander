@@ -50,10 +50,10 @@ pub enum SessionError {
     InvalidProgram(String),
 
     /// A message for a session's agent that is not plain, sendable text
-    /// ([`crate::session::message::normalize_message`]). Its own `Display` is
+    /// ([`claude_commander_protocol::message::normalize_message`]). Its own `Display` is
     /// already a sentence, so it is shown as-is.
     #[error("{0}")]
-    InvalidMessage(#[from] crate::session::message::MessageRejection),
+    InvalidMessage(#[from] claude_commander_protocol::message::MessageRejection),
 
     /// A session-editor draft the planner refused (an empty name, a section,
     /// base or program that isn't on offer). Deliberately not
@@ -187,8 +187,8 @@ impl From<crate::session::SetBaseRejection> for Error {
 }
 
 /// The same hop for a refused agent message.
-impl From<crate::session::message::MessageRejection> for Error {
-    fn from(e: crate::session::message::MessageRejection) -> Self {
+impl From<claude_commander_protocol::message::MessageRejection> for Error {
+    fn from(e: claude_commander_protocol::message::MessageRejection) -> Self {
         Error::Session(SessionError::InvalidMessage(e))
     }
 }

@@ -91,6 +91,7 @@ impl From<CoreError> for BackendError {
                 SessionError::InvalidName { .. }
                 | SessionError::InvalidProgram(_)
                 | SessionError::InvalidEdit(_)
+                | SessionError::InvalidMessage(_)
                 | SessionError::FileSelectionRejected { .. }
                 | SessionError::Ambiguous { .. },
             ) => BackendError::InvalidRequest(err.to_string()),

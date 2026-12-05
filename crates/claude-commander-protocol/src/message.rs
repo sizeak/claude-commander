@@ -1,5 +1,9 @@
 //! The rules for a message typed into a session's agent on someone's behalf
-//! ([`CommanderService::send_message`](crate::api::CommanderService::send_message)).
+//! (core's `CommanderService::send_message`, `POST /api/sessions/{id}/message`).
+//!
+//! A wire contract, so it lives here: the server enforces it, and a remote
+//! client checks it before sending, with one definition between them (the
+//! precedent is [`crate::paste`]).
 //!
 //! The message is text, never keystrokes: a control character (an escape, a
 //! Ctrl-C, a backspace) would let the sender drive the agent's TUI rather than
@@ -68,12 +72,6 @@ pub fn normalize_message(raw: &str) -> Result<String, MessageRejection> {
     Ok(text.to_string())
 }
 
-/// Whether `text` must be pasted rather than typed: a newline typed into a
-/// pane is Enter, and a tab is a completion key in most agent TUIs.
-pub fn needs_paste(text: &str) -> bool {
-    text.contains(['\n', '\t'])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,12 +134,5 @@ mod tests {
                 .to_string()
                 .contains("2500 characters; the limit is 2000"),
         );
-    }
-
-    #[test]
-    fn only_multi_line_or_tabbed_text_is_pasted() {
-        assert!(!needs_paste("one line"));
-        assert!(needs_paste("two\nlines"));
-        assert!(needs_paste("a\ttab"));
     }
 }

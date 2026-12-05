@@ -18,9 +18,9 @@ use claude_commander_core::api::CommanderService;
 use claude_commander_core::backend::{LocalBackend, run_local};
 use claude_commander_core::config::McpAccess;
 use claude_commander_core::git::UntrackedCoverage;
-use claude_commander_core::session::message::normalize_message;
 use claude_commander_core::telemetry::FrontendInfo;
 use claude_commander_protocol::api::{CreateSessionOpts, ProjectInfo, SessionInfo};
+use claude_commander_protocol::message::normalize_message;
 use claude_commander_protocol::session::AgentState;
 use claude_commander_viewmodel::resolve::match_projects;
 use rmcp::{
@@ -1435,7 +1435,7 @@ mod tests {
                 .await
                 .contains("control character"),
         );
-        let long = "a".repeat(claude_commander_core::session::message::MAX_MESSAGE_CHARS + 1);
+        let long = "a".repeat(claude_commander_protocol::message::MAX_MESSAGE_CHARS + 1);
         assert!(send(&mcp, "MCP server", &long).await.contains("too long"));
     }
 

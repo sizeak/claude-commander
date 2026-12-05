@@ -316,6 +316,11 @@ impl CommanderBackend for LocalBackend {
         Ok(run_local(move || async move { svc.restart_session(&id).await }).await?)
     }
 
+    /// Not gix-backed, so no `run_local`: delivery is tmux and a store write.
+    async fn send_message(&self, id: SessionId, message: String) -> BResult<()> {
+        Ok(self.service.send_message(&id, &message).await?)
+    }
+
     async fn restart_session_fresh(&self, id: SessionId) -> BResult<()> {
         let svc = self.service.clone();
         Ok(run_local(move || async move { svc.restart_session_fresh(&id).await }).await?)
@@ -786,6 +791,25 @@ mod tests {
             .unwrap_err();
         // The core `NotFound` classifies to the transport-neutral `NotFound`.
         assert!(matches!(err, BackendError::NotFound), "got {err:?}");
+    }
+
+    /// `send_message` classifies like the server's statuses: unknown session
+    /// not-found, a refused message an invalid request (before any tmux).
+    #[tokio::test]
+    async fn send_message_maps_missing_and_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let be = backend(&dir);
+        let err = be
+            .send_message(SessionId::new(), "hi".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BackendError::NotFound), "got {err:?}");
+        let (_pid, sid) = seed(&be).await;
+        let err = be.send_message(sid, "   ".into()).await.unwrap_err();
+        assert!(
+            matches!(&err, BackendError::InvalidRequest(m) if m.contains("empty")),
+            "got {err:?}"
+        );
     }
 
     #[tokio::test]

@@ -1080,11 +1080,11 @@ impl CommanderService {
     /// For a remote caller (the MCP `send_message` tool) relaying what the
     /// user asked: unlike [`Self::apply_comments`] it is not held for a
     /// permission prompt, since the user may be answering exactly that. The
-    /// text must be plain ([`normalize_message`](crate::session::message::normalize_message)),
+    /// text must be plain ([`normalize_message`](claude_commander_protocol::message::normalize_message)),
     /// and the session running: a stopped one is
     /// [`SessionError::InvalidState`], with no pane to type into.
     pub async fn send_message(&self, id: &SessionId, message: &str) -> Result<()> {
-        let text = crate::session::message::normalize_message(message)?;
+        let text = claude_commander_protocol::message::normalize_message(message)?;
         let (tmux_name, kind) = {
             let state = self.store.read().await;
             let s = state.sessions.get(id).ok_or(SessionError::NotFound(*id))?;
@@ -1115,7 +1115,7 @@ impl CommanderService {
         text: &str,
     ) -> Result<()> {
         let tmux = &self.manager.tmux;
-        if crate::session::message::needs_paste(text) {
+        if crate::tmux::needs_paste(text) {
             tmux.paste_text(tmux_name, text).await?;
         } else {
             tmux.send_keys_literal(tmux_name, text).await?;

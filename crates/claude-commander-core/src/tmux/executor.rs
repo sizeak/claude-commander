@@ -338,7 +338,7 @@ impl TmuxExecutor {
         Ok(())
     }
 
-    /// Paste `text` into a session's pane as one paste: through a uniquely
+    /// Paste `text` into a session's pane as one paste (see [`needs_paste`]): through a uniquely
     /// named tmux buffer, then `paste-buffer -p -r -d`. Used for text that
     /// typing would mangle — a newline typed into a pane is Enter, so a
     /// multi-line message would submit at its first line break.
@@ -548,6 +548,13 @@ fn parse_session_attached(output: &str) -> bool {
     output.trim().parse::<u32>().map(|n| n > 0).unwrap_or(true)
 }
 
+/// Whether `text` must be pasted ([`TmuxExecutor::paste_text`]) rather than
+/// typed: a newline typed into a pane is Enter, and a tab is a completion key
+/// in most agent TUIs.
+pub fn needs_paste(text: &str) -> bool {
+    text.contains(['\n', '\t'])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,6 +654,13 @@ mod tests {
             "error connecting to /tmp/tmux-1001/default (Connection refused)"
         ));
         assert!(!stderr_means_session_absent("some unrelated tmux error"));
+    }
+
+    #[test]
+    fn only_multi_line_or_tabbed_text_is_pasted() {
+        assert!(!needs_paste("one line"));
+        assert!(needs_paste("two\nlines"));
+        assert!(needs_paste("a\ttab"));
     }
 
     /// `paste_text` delivers text as one bracketed paste with its newlines and

@@ -731,6 +731,21 @@ impl RemoteClient {
         .await
     }
 
+    /// Type `message` into a session's agent and submit it
+    /// (`POST /sessions/{id}/message`). The message is checked against the
+    /// shared contract ([`claude_commander_protocol::message::normalize_message`])
+    /// first, so a refused one is a local [`ClientError::InvalidRequest`]
+    /// without a round trip; the server checks it again.
+    pub async fn send_message(&self, id: SessionId, message: String) -> ClientResult<()> {
+        claude_commander_protocol::message::normalize_message(&message)
+            .map_err(|e| ClientError::InvalidRequest(e.to_string()))?;
+        self.post_json_ok(
+            self.session_url(id, &["message"]),
+            &claude_commander_protocol::api::SendMessageRequest { message },
+        )
+        .await
+    }
+
     pub async fn mark_read(&self, id: SessionId) -> ClientResult<()> {
         self.post_empty_ok(self.session_url(id, &["read"])).await
     }
@@ -1400,6 +1415,26 @@ mod tests {
             ),
             other => panic!("expected a local InvalidRequest, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn send_message_rejects_a_refused_message_without_a_request() {
+        for message in ["  ", "stop\x03"] {
+            let err = unreachable_client()
+                .send_message(SessionId::new(), message.into())
+                .await
+                .expect_err("a refused message must not be sent");
+            assert!(
+                matches!(err, ClientError::InvalidRequest(_)),
+                "{message:?}: expected a local InvalidRequest, got {err:?}"
+            );
+        }
+        // A plain message goes to the wire (nothing listens, so it fails there).
+        let err = unreachable_client()
+            .send_message(SessionId::new(), "hello".into())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
     }
 
     /// An accepted image still goes to the wire — proving the local check gates

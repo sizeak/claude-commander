@@ -66,6 +66,9 @@ pub struct MockBackend {
     reconciled: Mutex<Vec<SessionId>>,
     /// Sessions passed to [`Self::restart_session`], for routing asserts.
     restarted: Mutex<Vec<SessionId>>,
+    /// `(session, message)` pairs passed to [`Self::send_message`], for
+    /// call-recording asserts.
+    sent_messages: Mutex<Vec<(SessionId, String)>>,
     /// Sessions passed to [`Self::restart_session_fresh`], for routing asserts.
     /// Kept separate from `restarted` so a test can tell a fresh (no-resume)
     /// restart from a resuming one — the whole point of the Reset command.
@@ -170,6 +173,7 @@ impl MockBackend {
             created: Mutex::new(Vec::new()),
             reconciled: Mutex::new(Vec::new()),
             restarted: Mutex::new(Vec::new()),
+            sent_messages: Mutex::new(Vec::new()),
             reset: Mutex::new(Vec::new()),
             program_changes: Mutex::new(Vec::new()),
             session_edits: Mutex::new(Vec::new()),
@@ -292,6 +296,12 @@ impl MockBackend {
     /// Sessions passed to [`Self::restart_session`], in call order.
     pub fn restarted_sessions(&self) -> Vec<SessionId> {
         self.restarted.lock().unwrap().clone()
+    }
+
+    /// `(session, message)` pairs passed to [`Self::send_message`], in call
+    /// order — as given, before any normalisation.
+    pub fn sent_messages(&self) -> Vec<(SessionId, String)> {
+        self.sent_messages.lock().unwrap().clone()
     }
 
     /// Sessions passed to [`Self::restart_session_fresh`], in call order.
@@ -584,6 +594,12 @@ impl CommanderBackend for MockBackend {
     async fn restart_session(&self, id: SessionId) -> BResult<()> {
         self.guard()?;
         self.restarted.lock().unwrap().push(id);
+        Ok(())
+    }
+
+    async fn send_message(&self, id: SessionId, message: String) -> BResult<()> {
+        self.guard()?;
+        self.sent_messages.lock().unwrap().push((id, message));
         Ok(())
     }
 
