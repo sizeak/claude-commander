@@ -16,6 +16,8 @@ use claude_commander_protocol::session::{AgentState, SessionId};
 use claude_commander_viewmodel::activity::Activity;
 use serde_json::{Map, Value, json};
 
+use super::backends::ServerLabels;
+
 /// How many names a group in a summary lists before "and N more".
 pub const MAX_NAMES: usize = 5;
 /// How many sessions `list_sessions` (and projects `list_projects`) lists
@@ -74,12 +76,33 @@ fn spans_projects(sessions: &[&SessionInfo]) -> bool {
         .any(|w| w[0].project_id != w[1].project_id)
 }
 
-pub(crate) fn display_name(info: &SessionInfo, with_project: bool) -> String {
-    if with_project {
-        format!("{} ({})", info.title, info.project_name)
-    } else {
-        info.title.clone()
+/// How a session is named aloud: its title, qualified by its project when
+/// `with_project`, and by its server when it is on a remote `server` — "Login
+/// fix (webapp, on buildbox)". This machine's sessions carry no server.
+pub(crate) fn display_name(info: &SessionInfo, with_project: bool, server: Option<&str>) -> String {
+    match (with_project, server) {
+        (true, Some(server)) => format!("{} ({}, on {server})", info.title, info.project_name),
+        (true, None) => format!("{} ({})", info.title, info.project_name),
+        (false, Some(server)) => format!("{} (on {server})", info.title),
+        (false, None) => info.title.clone(),
     }
+}
+
+/// The sentence naming the remote servers that could not be read, so an
+/// answer that leaves out their `what` ("sessions", "projects") says so
+/// instead of passing off a partial list as the whole: "buildbox is
+/// unreachable, so its sessions are not included." `None` when every server
+/// answered.
+pub fn unreachable(servers: &[String], what: &str) -> Option<String> {
+    let (verb, whose) = match servers.len() {
+        0 => return None,
+        1 => ("is", "its"),
+        _ => ("are", "their"),
+    };
+    Some(format!(
+        "{} {verb} unreachable, so {whose} {what} are not included.",
+        join_words(servers, "and", None)
+    ))
 }
 
 /// Join names as speech — "A", "A and B", "A, B and C" with `conj` = "and" —
@@ -145,11 +168,18 @@ fn review_phrase(decision: ReviewDecision) -> &'static str {
     }
 }
 
-fn session_json(info: &SessionInfo, activity: Activity) -> Map<String, Value> {
+/// A session for the model. `server` is the remote it is on, `null` for this
+/// machine's.
+fn session_json(
+    info: &SessionInfo,
+    activity: Activity,
+    server: Option<&str>,
+) -> Map<String, Value> {
     let mut map = Map::new();
     map.insert("id".into(), json!(info.session_id));
     map.insert("title".into(), json!(info.title));
     map.insert("project".into(), json!(info.project_name));
+    map.insert("server".into(), json!(server));
     map.insert("branch".into(), json!(info.branch));
     map.insert("activity".into(), json!(key(activity)));
     map.insert("pr_number".into(), json!(info.pr_number));
@@ -170,6 +200,7 @@ fn newest_first(sessions: &[SessionInfo]) -> Vec<&SessionInfo> {
 pub fn overview(
     sessions: &[SessionInfo],
     states: &BTreeMap<SessionId, AgentState>,
+    labels: &ServerLabels,
 ) -> (String, Value) {
     if sessions.is_empty() {
         return ("There are no sessions.".to_string(), json!({ "total": 0 }));
@@ -212,7 +243,7 @@ pub fn overview(
     for (activity, members) in listed().filter(|(_, m)| !m.is_empty()) {
         let names: Vec<String> = members
             .iter()
-            .map(|s| display_name(s, with_project))
+            .map(|s| display_name(s, with_project, labels.session(&s.session_id)))
             .collect();
         lines.push(format!(
             "{}: {}.",
@@ -231,7 +262,9 @@ pub fn overview(
             .iter()
             .map(|s| {
                 let phrase = format!("#{} {}", s.pr_number.unwrap_or_default(), s.title);
-                match pr_extras(s).as_slice() {
+                let mut extras: Vec<String> = pr_extras(s).into_iter().map(String::from).collect();
+                extras.extend(labels.session(&s.session_id).map(|n| format!("on {n}")));
+                match extras.as_slice() {
                     [] => phrase,
                     extras => format!("{phrase} ({})", extras.join(", ")),
                 }
@@ -251,7 +284,10 @@ pub fn overview(
     for (activity, members) in listed() {
         let list: Vec<Value> = members
             .iter()
-            .map(|s| Value::Object(session_json(s, *activity)))
+            .map(|s| {
+                let server = labels.session(&s.session_id);
+                Value::Object(session_json(s, *activity, server))
+            })
             .collect();
         structured.insert(key(*activity).into(), Value::Array(list));
     }
@@ -260,7 +296,10 @@ pub fn overview(
         Value::Array(
             open_prs
                 .iter()
-                .map(|s| json!({ "id": s.session_id, "title": s.title, "pr_number": s.pr_number }))
+                .map(|s| {
+                    let server = labels.session(&s.session_id);
+                    json!({ "id": s.session_id, "title": s.title, "pr_number": s.pr_number, "server": server })
+                })
                 .collect(),
         ),
     );
@@ -271,6 +310,7 @@ pub fn overview(
 pub fn session_list(
     sessions: &[SessionInfo],
     states: &BTreeMap<SessionId, AgentState>,
+    labels: &ServerLabels,
 ) -> (String, Value) {
     if sessions.is_empty() {
         return (
@@ -284,7 +324,11 @@ pub fn session_list(
     let mut items = Vec::new();
     for s in sorted.iter().take(MAX_LIST) {
         let activity = activity_of(s, states);
-        let mut parts = vec![display_name(s, with_project), label(activity).to_string()];
+        let server = labels.session(&s.session_id);
+        let mut parts = vec![
+            display_name(s, with_project, server),
+            label(activity).to_string(),
+        ];
         if let Some(pr) = pr_phrase(s) {
             parts.push(pr);
         }
@@ -292,7 +336,7 @@ pub fn session_list(
             parts.push("unread".to_string());
         }
         lines.push(format!("- {}", parts.join(" · ")));
-        items.push(Value::Object(session_json(s, activity)));
+        items.push(Value::Object(session_json(s, activity, server)));
     }
     if sorted.len() > MAX_LIST {
         lines.push(format!("…and {}.", more(sorted.len() - MAX_LIST)));
@@ -308,10 +352,11 @@ pub fn session_detail(
     info: &SessionInfo,
     agent: Option<AgentState>,
     diff_stat: Option<&str>,
+    server: Option<&str>,
 ) -> (String, Value) {
     let activity = Activity::classify(info.status, agent);
     let mut lines = vec![
-        display_name(info, true),
+        display_name(info, true, server),
         format!("Status: {}.", label(activity)),
         format!("Branch: {}.", info.branch),
         format!("Program: {}.", info.program),
@@ -327,7 +372,7 @@ pub fn session_detail(
     if info.unread {
         lines.push("It has unread output.".to_string());
     }
-    let mut map = session_json(info, activity);
+    let mut map = session_json(info, activity, server);
     map.insert("diff_stat".into(), json!(diff_stat));
     map.insert("pr_url".into(), json!(info.pr_url));
     map.insert("program".into(), json!(info.program));
@@ -429,7 +474,7 @@ pub fn cap_diff(diff: &str, whole: bool) -> String {
 }
 
 /// The `list_projects` answer: at most [`MAX_LIST`] projects, then "N more".
-pub fn project_list(projects: &[ProjectInfo]) -> (String, Value) {
+pub fn project_list(projects: &[ProjectInfo], labels: &ServerLabels) -> (String, Value) {
     if projects.is_empty() {
         return (
             "There are no projects.".to_string(),
@@ -441,10 +486,14 @@ pub fn project_list(projects: &[ProjectInfo]) -> (String, Value) {
         .iter()
         .map(|p| {
             let n = p.session_ids.len();
-            if n == 0 {
-                format!("{} (no sessions)", p.name)
+            let count = if n == 0 {
+                "no sessions".to_string()
             } else {
-                format!("{} ({})", p.name, plural(n, "session", "sessions"))
+                plural(n, "session", "sessions")
+            };
+            match labels.project(&p.id) {
+                Some(server) => format!("{} ({count}, on {server})", p.name),
+                None => format!("{} ({count})", p.name),
             }
         })
         .collect();
@@ -455,7 +504,10 @@ pub fn project_list(projects: &[ProjectInfo]) -> (String, Value) {
     );
     let items: Vec<Value> = shown
         .iter()
-        .map(|p| json!({ "id": p.id, "name": p.name, "sessions": p.session_ids.len() }))
+        .map(|p| {
+            let server = labels.project(&p.id);
+            json!({ "id": p.id, "name": p.name, "sessions": p.session_ids.len(), "server": server })
+        })
         .collect();
     (text, json!({ "projects": items, "total": projects.len() }))
 }
@@ -536,7 +588,11 @@ pub(crate) mod tests {
             (&busy, AgentState::Working),
             (&idle, AgentState::Idle),
         ]);
-        let (text, json) = overview(&[waiting, busy, idle, stopped], &st);
+        let (text, json) = overview(
+            &[waiting, busy, idle, stopped],
+            &st,
+            &ServerLabels::default(),
+        );
 
         assert!(
             text.starts_with("4 sessions: 1 needs input, 1 working, 1 idle and 1 stopped."),
@@ -574,7 +630,7 @@ pub(crate) mod tests {
             .iter()
             .map(|s| (s.session_id, AgentState::Working))
             .collect();
-        let (text, _) = overview(&sessions, &st);
+        let (text, _) = overview(&sessions, &st, &ServerLabels::default());
         assert!(
             text.contains("Working: busy 0 (proj0), busy 1 (proj1), busy 2 (proj2), busy 3 (proj3), busy 4 (proj4) and 3 more."),
             "{text}"
@@ -589,7 +645,7 @@ pub(crate) mod tests {
         let mut merged = info("Done", "p", SessionStatus::Stopped);
         merged.pr_number = Some(7);
         merged.pr_state = PrState::Merged;
-        let (text, json) = overview(&[pr, merged], &BTreeMap::new());
+        let (text, json) = overview(&[pr, merged], &BTreeMap::new(), &ServerLabels::default());
         assert!(text.contains("Open PRs: #42 Ship it (approved)."), "{text}");
         assert!(!text.contains("#7"), "{text}");
         assert_eq!(json["open_prs"][0]["pr_number"], 42);
@@ -600,18 +656,85 @@ pub(crate) mod tests {
     #[test]
     fn a_cascade_paused_session_is_paused() {
         let paused = info("Merge me", "p", SessionStatus::CascadePaused);
-        let (text, json) = overview(std::slice::from_ref(&paused), &BTreeMap::new());
+        let (text, json) = overview(
+            std::slice::from_ref(&paused),
+            &BTreeMap::new(),
+            &ServerLabels::default(),
+        );
         assert_eq!(text, "1 session: 1 paused.\nPaused: Merge me.");
         assert_eq!(json["paused_count"], 1);
         assert_eq!(json["paused"][0]["activity"], "paused");
 
-        let (detail, _) = session_detail(&paused, None, None);
+        let (detail, _) = session_detail(&paused, None, None, None);
         assert!(detail.contains("Status: paused."), "{detail}");
+    }
+
+    /// A remote session is named with its server, in the text and the JSON;
+    /// this machine's stay as they were.
+    #[test]
+    fn remote_sessions_are_labelled_with_their_server() {
+        let pid = ProjectId::new();
+        let mine = info_in("Docs", "web", pid, SessionStatus::Running);
+        let mut theirs = info_in(
+            "Login fix",
+            "webapp",
+            ProjectId::new(),
+            SessionStatus::Running,
+        );
+        theirs.pr_number = Some(3);
+        let mut labels = ServerLabels::default();
+        labels.insert_session(theirs.session_id, "buildbox");
+        let st = states(&[(&mine, AgentState::Idle), (&theirs, AgentState::Idle)]);
+        let sessions = [mine, theirs];
+
+        let (text, json) = overview(&sessions, &st, &labels);
+        assert!(text.contains("Login fix (webapp, on buildbox)"), "{text}");
+        assert!(text.contains("Docs (web)"), "{text}");
+        assert!(text.contains("#3 Login fix (on buildbox)"), "{text}");
+        let idle = json["idle"].as_array().unwrap();
+        let server_of =
+            |title: &str| idle.iter().find(|s| s["title"] == title).unwrap()["server"].clone();
+        assert_eq!(server_of("Login fix"), "buildbox");
+        assert_eq!(server_of("Docs"), Value::Null);
+
+        let (list, _) = session_list(&sessions, &st, &labels);
+        assert!(
+            list.contains("- Login fix (webapp, on buildbox) · idle"),
+            "{list}"
+        );
+
+        let (detail, json) = session_detail(&sessions[1], None, None, Some("buildbox"));
+        assert!(
+            detail.starts_with("Login fix (webapp, on buildbox)\n"),
+            "{detail}"
+        );
+        assert_eq!(json["server"], "buildbox");
+        // With one project in view the project is dropped, the server never.
+        assert_eq!(
+            display_name(&sessions[1], false, Some("buildbox")),
+            "Login fix (on buildbox)"
+        );
+    }
+
+    #[test]
+    fn unreachable_servers_are_named_in_one_sentence() {
+        assert_eq!(unreachable(&[], "sessions"), None);
+        assert_eq!(
+            unreachable(&["buildbox".into()], "sessions").unwrap(),
+            "buildbox is unreachable, so its sessions are not included."
+        );
+        assert_eq!(
+            unreachable(&["a".into(), "b".into()], "projects").unwrap(),
+            "a and b are unreachable, so their projects are not included."
+        );
     }
 
     #[test]
     fn overview_of_nothing_says_so() {
-        assert_eq!(overview(&[], &BTreeMap::new()).0, "There are no sessions.");
+        assert_eq!(
+            overview(&[], &BTreeMap::new(), &ServerLabels::default()).0,
+            "There are no sessions."
+        );
     }
 
     #[test]
@@ -619,7 +742,7 @@ pub(crate) mod tests {
         let sessions: Vec<SessionInfo> = (0..MAX_LIST + 3)
             .map(|i| info(&format!("s{i}"), "p", SessionStatus::Stopped))
             .collect();
-        let (text, json) = session_list(&sessions, &BTreeMap::new());
+        let (text, json) = session_list(&sessions, &BTreeMap::new(), &ServerLabels::default());
         assert!(text.ends_with("…and 3 more."), "{text}");
         assert_eq!(json["sessions"].as_array().unwrap().len(), MAX_LIST);
         assert_eq!(json["total"], MAX_LIST + 3);
@@ -634,6 +757,7 @@ pub(crate) mod tests {
             &s,
             Some(AgentState::WaitingForInput),
             Some("3 files changed, 10 insertions(+)"),
+            None,
         );
         assert!(text.starts_with("Fix login (web)"), "{text}");
         assert!(text.contains("Status: needs input."), "{text}");
@@ -641,7 +765,7 @@ pub(crate) mod tests {
         assert!(text.contains("PR #9 open, draft."), "{text}");
         assert!(text.contains("Changes: 3 files changed"), "{text}");
 
-        let (text, _) = session_detail(&info("x", "p", SessionStatus::Stopped), None, None);
+        let (text, _) = session_detail(&info("x", "p", SessionStatus::Stopped), None, None, None);
         assert!(text.contains("No PR yet."), "{text}");
         assert!(text.contains("No changes yet."), "{text}");
     }
@@ -742,7 +866,7 @@ pub(crate) mod tests {
               "session_ids": [] },
         ]))
         .unwrap();
-        let (text, _) = project_list(&projects);
+        let (text, _) = project_list(&projects, &ServerLabels::default());
         assert_eq!(text, "2 projects: web (2 sessions) and cli (no sessions).");
     }
 
@@ -760,7 +884,7 @@ pub(crate) mod tests {
                 .unwrap()
             })
             .collect();
-        let (text, json) = project_list(&projects);
+        let (text, json) = project_list(&projects, &ServerLabels::default());
         assert!(
             text.starts_with(&format!("{} projects: ", MAX_LIST + 3)),
             "{text}"
