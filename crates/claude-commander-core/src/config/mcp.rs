@@ -90,6 +90,39 @@ pub fn invalid_allowed_host(entry: &str) -> bool {
     !(ip_literal || dns_name)
 }
 
+/// What the MCP listener lets a client do: `[mcp] access`.
+///
+/// One switch for every tool that changes something (sending a session a
+/// message, creating, restarting or stopping a session). At [`Self::Read`]
+/// those tools are not registered at all, so a client never sees them listed
+/// and a call to one is an unknown tool. Anything other than `"read"` or
+/// `"write"` fails the config load rather than being read as either.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum McpAccess {
+    /// Questions only: the read tools.
+    #[default]
+    Read,
+    /// The read tools plus `send_message`, `create_session`,
+    /// `restart_session` and `kill_session`.
+    Write,
+}
+
+impl McpAccess {
+    /// The value as written in `config.toml`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Write => "write",
+        }
+    }
+
+    /// Whether the write tools are served.
+    pub fn allows_write(self) -> bool {
+        self == Self::Write
+    }
+}
+
 /// MCP settings, persisted as the `[mcp]` table of `config.toml`:
 ///
 /// ```toml
@@ -99,6 +132,7 @@ pub fn invalid_allowed_host(entry: &str) -> bool {
 /// port = 7880
 /// token = "..."
 /// allowed_hosts = ["localhost", "127.0.0.1", "::1", "commander.example.com"]
+/// access = "read"
 /// ```
 ///
 /// Unknown keys are ignored rather than rejected, so a config written for a
@@ -127,6 +161,9 @@ pub struct McpConfig {
     /// `"commander.example.com:443"`). An empty list falls back to the loopback
     /// default rather than accepting every host.
     pub allowed_hosts: Vec<String>,
+    /// Whether the tools that change things are served ([`McpAccess`]).
+    /// Defaults to read-only.
+    pub access: McpAccess,
 }
 
 impl Default for McpConfig {
@@ -137,6 +174,7 @@ impl Default for McpConfig {
             port: default_port(),
             token: None,
             allowed_hosts: default_allowed_hosts(),
+            access: McpAccess::Read,
         }
     }
 }
@@ -290,6 +328,7 @@ impl std::fmt::Debug for McpConfig {
             .field("port", &self.port)
             .field("token", &super::redacted_token(&self.token))
             .field("allowed_hosts", &self.allowed_hosts)
+            .field("access", &self.access)
             .finish()
     }
 }
@@ -345,21 +384,55 @@ mod tests {
         assert_eq!(cfg.allowed_hosts, ["cc.example.com"]);
     }
 
-    /// `access` was briefly a key here, before anything read it; a config that
-    /// still carries it (any value) must load, not fail the whole file.
+    /// `access` defaults to read, so a config written before the key existed
+    /// keeps every write tool off.
     #[test]
-    fn a_leftover_access_key_still_loads() {
+    fn access_defaults_to_read() {
+        assert_eq!(McpConfig::default().access, McpAccess::Read);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        for access in ["read", "create", "admin"] {
-            std::fs::write(
-                &path,
-                format!("[mcp]\nenabled = true\naccess = \"{access}\"\n"),
-            )
-            .unwrap();
+        std::fs::write(&path, "[mcp]\nenabled = true\n").unwrap();
+        let cfg = super::super::Config::load_from_path(&path).unwrap().mcp;
+        assert_eq!(cfg.access, McpAccess::Read);
+    }
+
+    #[test]
+    fn access_parses_read_and_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for (word, access) in [("read", McpAccess::Read), ("write", McpAccess::Write)] {
+            std::fs::write(&path, format!("[mcp]\naccess = \"{word}\"\n")).unwrap();
             let cfg = super::super::Config::load_from_path(&path).unwrap().mcp;
-            assert!(cfg.enabled, "{access}");
+            assert_eq!(cfg.access, access, "{word}");
+            assert_eq!(access.as_str(), word);
         }
+    }
+
+    /// Anything else is refused rather than read as some level: a typo must
+    /// not grant (or silently withhold) write access. That includes `create`
+    /// and `admin`, the values of an unreleased earlier draft of this key.
+    #[test]
+    fn an_unknown_access_value_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for word in ["Write", "admin", "create", "rw", ""] {
+            std::fs::write(&path, format!("[mcp]\naccess = \"{word}\"\n")).unwrap();
+            assert!(
+                super::super::Config::load_from_path(&path).is_err(),
+                "{word:?} must not load"
+            );
+        }
+    }
+
+    /// The level is written back lowercase, so a settings edit round-trips.
+    #[test]
+    fn access_serialises_lowercase() {
+        let cfg = McpConfig {
+            access: McpAccess::Write,
+            ..Default::default()
+        };
+        let toml = toml::to_string(&cfg).unwrap();
+        assert!(toml.contains("access = \"write\""), "{toml}");
     }
 
     /// An empty list means "allow every Host" to the transport (rmcp-3.12.1

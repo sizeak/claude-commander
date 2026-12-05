@@ -4,7 +4,8 @@ use super::colour_picker::PickerOutcome;
 use super::*;
 use claude_commander_core::config::theme::ThemeOverrides;
 use claude_commander_core::config::{
-    McpConfig, ServerConfig, default_allowed_hosts, invalid_allowed_host, invalid_cors_origin,
+    McpAccess, McpConfig, ServerConfig, default_allowed_hosts, invalid_allowed_host,
+    invalid_cors_origin,
 };
 
 impl App {
@@ -400,6 +401,14 @@ impl App {
                         "Enable MCP",
                         self.config.mcp.enabled,
                         ToggleKey::McpEnabled,
+                    ),
+                    // `[mcp] access`: two levels, so a toggle — on is
+                    // `"write"`, which serves the tools that send messages to
+                    // and create, restart or stop sessions.
+                    SettingsRow::toggle(
+                        "MCP Write Tools",
+                        self.config.mcp.access.allows_write(),
+                        ToggleKey::McpWriteTools,
                     ),
                     SettingsRow::text(
                         "MCP Bind Address",
@@ -1881,6 +1890,13 @@ impl App {
                 if !self.commit_server_tables(self.config.server.clone(), mcp) {
                     return;
                 }
+            }
+            ToggleKey::McpWriteTools => {
+                self.config.mcp.access = if value {
+                    McpAccess::Write
+                } else {
+                    McpAccess::Read
+                };
             }
         }
         self.persist_config();

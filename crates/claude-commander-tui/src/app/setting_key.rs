@@ -69,6 +69,7 @@ pub enum ToggleKey {
     // Server
     ServerAutoStart,
     McpEnabled,
+    McpWriteTools,
 }
 
 /// A General-tab text setting.

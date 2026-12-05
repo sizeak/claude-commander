@@ -1215,6 +1215,7 @@ fn server_tab_has_mcp_rows_but_never_the_mcp_token() {
     let keys: Vec<SettingKey> = rows.iter().map(|r| r.key).collect();
     for key in [
         SettingKey::from(ToggleKey::McpEnabled),
+        ToggleKey::McpWriteTools.into(),
         ServerKey::McpBind.into(),
         ServerKey::McpPort.into(),
         ServerKey::McpAllowedHosts.into(),
@@ -1229,6 +1230,30 @@ fn server_tab_has_mcp_rows_but_never_the_mcp_token() {
             r.key
         );
     }
+}
+
+/// `[mcp] access` is a two-level switch, shown as a toggle: on serves the
+/// write tools, off (the default) does not, and the edit persists.
+#[test]
+fn mcp_write_tools_toggle_sets_access() {
+    use claude_commander_core::config::McpAccess;
+    let mut app = make_test_app();
+    let row = |app: &App| {
+        app.build_settings_rows(SettingsTab::Server)
+            .into_iter()
+            .find(|r| r.key == SettingKey::from(ToggleKey::McpWriteTools))
+            .expect("MCP write tools row")
+    };
+    assert_eq!(app.config.mcp.access, McpAccess::Read);
+    assert_eq!(row(&app).kind, SettingsRowKind::Toggle(false));
+
+    app.apply_bool_setting(ToggleKey::McpWriteTools, true);
+    assert_eq!(app.config.mcp.access, McpAccess::Write);
+    assert_eq!(row(&app).kind, SettingsRowKind::Toggle(true));
+    assert_eq!(app.service.read_config().mcp.access, McpAccess::Write);
+
+    app.apply_bool_setting(ToggleKey::McpWriteTools, false);
+    assert_eq!(app.config.mcp.access, McpAccess::Read);
 }
 
 #[test]
