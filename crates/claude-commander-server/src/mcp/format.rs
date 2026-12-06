@@ -33,10 +33,13 @@ pub const MAX_DIFF_BYTES: usize = 40_000;
 /// The most words, and characters, of a prompt [`title_from_prompt`] keeps.
 const TITLE_WORDS: usize = 6;
 const TITLE_CHARS: usize = 50;
+/// The title [`title_from_prompt`] gives a prompt with no word to take one from.
+const DEFAULT_TITLE: &str = "New session";
 
 /// A session title for a `create_session` given none: the prompt's first
 /// line, cut to its first few words and at a word boundary, so it reads well
-/// spoken back and makes a sensible branch name.
+/// spoken back and makes a sensible branch name — or [`DEFAULT_TITLE`] when
+/// that line has no letter or digit.
 pub fn title_from_prompt(prompt: &str) -> String {
     let line = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     let mut title = String::new();
@@ -54,9 +57,13 @@ pub fn title_from_prompt(prompt: &str) -> String {
         // A single over-long first word: cut it rather than return nothing.
         title = line.trim().chars().take(TITLE_CHARS).collect();
     }
-    title
-        .trim_end_matches(|c: char| c.is_ascii_punctuation())
-        .to_string()
+    let title = title.trim_end_matches(|c: char| c.is_ascii_punctuation());
+    if title.chars().any(char::is_alphanumeric) {
+        title.to_string()
+    } else {
+        // Nothing but punctuation: no name to say back or to branch from.
+        DEFAULT_TITLE.to_string()
+    }
 }
 
 /// How an activity is spoken in a sentence ("Status: needs input").
@@ -951,5 +958,16 @@ pub(crate) mod tests {
         let title = title_from_prompt(long_words);
         assert!(title.chars().count() <= TITLE_CHARS, "{title}");
         assert_eq!(title, "internationalisation-related refactoring");
+    }
+
+    /// A prompt with no letter or digit in its first line would make an
+    /// empty (or all-punctuation) title, which is no name to say back or to
+    /// branch from; it falls back to a fixed one.
+    #[test]
+    fn a_title_without_a_word_falls_back() {
+        for prompt in ["?!", "...", "…", "¿¡ —", "*** ???"] {
+            assert_eq!(title_from_prompt(prompt), DEFAULT_TITLE, "{prompt:?}");
+        }
+        assert_eq!(title_from_prompt("Fix it?"), "Fix it");
     }
 }
