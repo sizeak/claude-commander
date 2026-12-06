@@ -117,6 +117,41 @@ pub struct CommanderService {
     /// [`Self::start_clone`] and polled through [`Self::clone_job`]. In-memory
     /// only — see [`CloneJobs`] for why a clone cannot outlive its process.
     clone_jobs: CloneJobs,
+    /// One turn at a time per session for [`Self::submit_to_agent`], so two
+    /// prompts sent at once are typed and entered one after the other.
+    submit_turns: SubmitTurns,
+}
+
+/// A lock per session, held while a prompt is typed into its pane and
+/// entered: without it, two concurrent sends type both texts before either
+/// Enter (the agent's submit delay is exactly that window), and the agent
+/// receives one garbled prompt.
+///
+/// Entries are weak, and dead ones are dropped whenever a turn is taken, so
+/// the map holds only the sessions with a send in flight.
+#[derive(Clone, Default)]
+struct SubmitTurns(
+    Arc<std::sync::Mutex<HashMap<SessionId, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+);
+
+impl SubmitTurns {
+    /// The lock for `id`'s turns, shared with any send already holding or
+    /// awaiting it.
+    fn for_session(&self, id: SessionId) -> Arc<tokio::sync::Mutex<()>> {
+        let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(&id).and_then(std::sync::Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        turns.insert(id, Arc::downgrade(&turn));
+        turn
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
 }
 
 /// Max entries kept in the operation ledger before the oldest are evicted.
@@ -204,6 +239,7 @@ impl CommanderService {
             background_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tmux_ok_cache: Arc::new(std::sync::Mutex::new(None)),
             clone_jobs,
+            submit_turns: SubmitTurns::default(),
         }
     }
 
@@ -1107,6 +1143,11 @@ impl CommanderService {
     /// read as a key name); text with a newline or tab is pasted as one
     /// bracketed paste ([`TmuxExecutor::paste_text`](crate::tmux::TmuxExecutor::paste_text)),
     /// so its line breaks don't submit early.
+    ///
+    /// The pane is first taken out of copy mode or any other mode
+    /// ([`TmuxExecutor::leave_modes`](crate::tmux::TmuxExecutor::leave_modes)),
+    /// or a scrolled-back pane would swallow the text. One delivery to a
+    /// session runs at a time ([`SubmitTurns`]).
     async fn submit_to_agent(
         &self,
         session_id: &SessionId,
@@ -1114,7 +1155,10 @@ impl CommanderService {
         kind: AgentKind,
         text: &str,
     ) -> Result<()> {
+        let turn = self.submit_turns.for_session(*session_id);
+        let _turn = turn.lock().await;
         let tmux = &self.manager.tmux;
+        tmux.leave_modes(tmux_name).await?;
         if crate::tmux::needs_paste(text) {
             tmux.paste_text(tmux_name, text).await?;
         } else {
@@ -6104,6 +6148,123 @@ mod tests {
             .await
             .unwrap();
         sid
+    }
+
+    /// A session whose pane records the raw bytes it receives
+    /// ([`crate::tmux::test_pane`]), on the service's isolated tmux server:
+    /// the recorder's output file and the session's id. The session's
+    /// program is `claude`, so delivery spaces each Enter from its text
+    /// (`AgentKind::submit_key_delay`).
+    async fn recording_session(
+        svc: &CommanderService,
+        dir: &tempfile::TempDir,
+        tmux_name: &str,
+    ) -> (PathBuf, SessionId) {
+        let out = crate::tmux::test_pane::start_recorder(
+            &svc.session_manager().tmux,
+            dir.path(),
+            tmux_name,
+        )
+        .await;
+        let sid = seed_session_for_tmux(svc, dir, tmux_name, SessionStatus::Running, false).await;
+        (out, sid)
+    }
+
+    /// A pane someone has scrolled back in is in copy mode, where typed keys
+    /// are copy-mode commands and Enter copies the selection: the message
+    /// would be lost. Delivery leaves every mode first — copy mode with a
+    /// tree chooser opened over it included — so the agent gets the text and
+    /// the Enter.
+    #[tokio::test]
+    async fn send_message_leaves_copy_mode_before_typing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (out, sid) = recording_session(&svc, &dir, "cc-copy-mode").await;
+        let tmux = &svc.session_manager().tmux;
+        tmux.execute(&["copy-mode", "-t", "cc-copy-mode"])
+            .await
+            .unwrap();
+        tmux.execute(&["choose-tree", "-t", "cc-copy-mode"])
+            .await
+            .unwrap();
+        let in_mode = tmux
+            .execute(&[
+                "display-message",
+                "-p",
+                "-t",
+                "cc-copy-mode",
+                "#{pane_in_mode}",
+            ])
+            .await
+            .unwrap();
+        // `pane_in_mode` counts the modes stacked on the pane.
+        assert_eq!(in_mode.trim(), "2", "the pane must start in two modes");
+
+        svc.send_message(&sid, "hello there").await.unwrap();
+        assert_eq!(
+            crate::tmux::test_pane::received(&out, 12).await,
+            "hello there\r"
+        );
+        let _ = tmux.kill_session("cc-copy-mode").await;
+    }
+
+    /// Two messages sent to one session at once are two submissions, each
+    /// typed and then entered before the other starts — never both texts
+    /// followed by both Enters, which would submit them as one line. The
+    /// `claude` program's submit delay is exactly the window an unserialised
+    /// second send would type into.
+    #[tokio::test]
+    async fn concurrent_messages_to_one_session_do_not_interleave() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (out, sid) = recording_session(&svc, &dir, "cc-concurrent").await;
+        let (a, b) = tokio::join!(
+            svc.send_message(&sid, "first message"),
+            svc.send_message(&sid, "second message"),
+        );
+        a.unwrap();
+        b.unwrap();
+        let got = crate::tmux::test_pane::received(&out, 29).await;
+        assert!(
+            got == "first message\rsecond message\r" || got == "second message\rfirst message\r",
+            "{got:?}"
+        );
+        let _ = svc
+            .session_manager()
+            .tmux
+            .kill_session("cc-concurrent")
+            .await;
+    }
+
+    /// The turn map keeps only sessions with a send in flight: a turn
+    /// nobody holds is dropped the next time any turn is taken, and two
+    /// sends to one session share a lock.
+    #[test]
+    fn submit_turns_are_shared_and_pruned() {
+        let turns = SubmitTurns::default();
+        let (a, b) = (SessionId::new(), SessionId::new());
+        let held = turns.for_session(a);
+        assert!(Arc::ptr_eq(&held, &turns.for_session(a)));
+        drop(held);
+        let _b = turns.for_session(b);
+        assert_eq!(turns.len(), 1, "a's finished turn must have been dropped");
+    }
+
+    /// A single-line message is typed literally, never read as tmux key
+    /// names: `C-c` is the three characters, not an interrupt, and `Enter`
+    /// the five letters. (apply_comments delivers through the same path.)
+    #[tokio::test]
+    async fn single_line_key_names_are_typed_literally() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (out, sid) = recording_session(&svc, &dir, "cc-literal").await;
+        svc.send_message(&sid, "C-c").await.unwrap();
+        svc.send_message(&sid, "Enter").await.unwrap();
+        assert_eq!(
+            crate::tmux::test_pane::received(&out, 10).await,
+            "C-c\rEnter\r"
+        );
+        let _ = svc.session_manager().tmux.kill_session("cc-literal").await;
     }
 
     /// Start a real tmux session with a live (long-sleeping) pane on the

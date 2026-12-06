@@ -24,6 +24,11 @@ pub const DEFAULT_MAX_CONCURRENT: usize = 16;
 /// Default command timeout
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How many rounds [`TmuxExecutor::leave_modes`] spends leaving a pane's
+/// modes. One `copy-mode -q` leaves them all; the rest cover the fallback,
+/// which leaves one at a time.
+const MAX_MODE_EXITS: usize = 4;
+
 /// Tries [`TmuxExecutor::execute_past_server_exit`] makes when it catches the
 /// tmux server mid-shutdown, and the pause between them. A server exits within
 /// milliseconds of losing its last session, so 10 × 50ms is ample.
@@ -325,6 +330,44 @@ impl TmuxExecutor {
         self.execute(&["send-keys", "-t", session_name, keys])
             .await?;
         Ok(())
+    }
+
+    /// Take the target's pane out of every mode it is in — copy mode (someone
+    /// scrolled back), a tree chooser, view mode — so that keys sent to it
+    /// reach its program rather than the mode's key table, where a typed
+    /// message would be read as copy-mode commands and its Enter would copy
+    /// a selection.
+    ///
+    /// `#{pane_in_mode}` counts the modes stacked on the pane, and
+    /// `copy-mode -q` cancels all of them (tmux(1) 3.7c, copy-mode: "-q
+    /// cancels copy mode and any other modes"); checked on a pane in copy mode
+    /// with `choose-tree` opened over it, which reads 2 and then 0. Where `-q`
+    /// is refused, `send-keys -X cancel` leaves one copy mode at a time, so
+    /// the count is re-read each round.
+    pub async fn leave_modes(&self, target: &str) -> Result<()> {
+        for _ in 0..MAX_MODE_EXITS {
+            let modes = self
+                .execute(&["display-message", "-p", "-t", target, "#{pane_in_mode}"])
+                .await?;
+            if modes.trim() == "0" {
+                return Ok(());
+            }
+            if self
+                .execute(&["copy-mode", "-q", "-t", target])
+                .await
+                .is_err()
+            {
+                self.execute(&["send-keys", "-t", target, "-X", "cancel"])
+                    .await?;
+            }
+        }
+        Err(TmuxError::CommandFailed {
+            command: format!("copy-mode -q -t {target}"),
+            stderr: format!(
+                "the pane is still in a mode after {MAX_MODE_EXITS} attempts to leave it"
+            ),
+        }
+        .into())
     }
 
     /// Send `text` to a session's pane as **literal** input (`send-keys -l`), so
