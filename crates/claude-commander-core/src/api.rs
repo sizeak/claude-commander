@@ -1150,7 +1150,32 @@ impl CommanderService {
     /// ([`TmuxExecutor::leave_modes`](crate::tmux::TmuxExecutor::leave_modes)),
     /// or a scrolled-back pane would swallow the text. One delivery to a
     /// session runs at a time ([`SubmitTurns`]).
+    ///
+    /// The delivery runs as its own task, which this awaits: dropping the
+    /// caller (a cancelled HTTP request, an MCP call given up on) detaches it
+    /// rather than stopping it between the text and the Enter, which would
+    /// leave half a message in the composer to be sent with whatever is typed
+    /// next. Once called, it runs to the end — waiting its turn included.
     async fn submit_to_agent(
+        &self,
+        session_id: &SessionId,
+        tmux_name: &str,
+        kind: AgentKind,
+        text: &str,
+    ) -> Result<()> {
+        let this = self.clone();
+        let (sid, tmux_name, text) = (*session_id, tmux_name.to_string(), text.to_string());
+        tokio::spawn(async move { this.deliver(&sid, &tmux_name, kind, &text).await })
+            .await
+            .map_err(|e| {
+                crate::error::Error::Io(std::io::Error::other(format!(
+                    "the message delivery task failed: {e}"
+                )))
+            })?
+    }
+
+    /// [`Self::submit_to_agent`]'s body, run to completion in its own task.
+    async fn deliver(
         &self,
         session_id: &SessionId,
         tmux_name: &str,
@@ -6291,6 +6316,42 @@ mod tests {
             "nothing of the refused messages may have been typed"
         );
         let _ = svc.session_manager().tmux.kill_session("cc-plain").await;
+    }
+
+    /// A caller dropped mid-delivery (an HTTP request cancelled, an MCP call
+    /// given up on) must not leave half a message: text typed into the
+    /// composer with no Enter after it, waiting to be sent along with
+    /// whatever is typed next. The caller is dropped after the text has
+    /// arrived but inside `claude`'s submit delay, before the Enter, and the
+    /// Enter must still come.
+    #[tokio::test]
+    async fn a_dropped_caller_still_completes_the_submission() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (out, sid) = recording_session(&svc, &dir, "cc-dropped").await;
+
+        // Boxed, so `drop` below drops the future itself.
+        let mut send = Box::pin(svc.send_message(&sid, "hello"));
+        let typed = async {
+            loop {
+                if std::fs::read(&out).unwrap_or_default() == b"hello" {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            result = &mut send => panic!("delivery finished before it could be dropped: {result:?}"),
+            () = typed => {}
+        }
+        drop(send);
+
+        assert_eq!(
+            crate::tmux::test_pane::received(&out, 6).await,
+            "hello\r",
+            "the Enter must follow the text even though the caller is gone"
+        );
+        let _ = svc.session_manager().tmux.kill_session("cc-dropped").await;
     }
 
     /// The turn map keeps only sessions with a send in flight: a turn
