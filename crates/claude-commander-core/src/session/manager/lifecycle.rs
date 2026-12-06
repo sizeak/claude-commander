@@ -120,7 +120,11 @@ impl SessionManager {
     /// Finalize using the provider snapshotted by the service at the beginning
     /// of the wider create operation. Direct manager callers use
     /// [`Self::finalize_session`], which snapshots at their own operation edge.
-    #[instrument(skip(self))]
+    ///
+    /// `initial_prompt` is kept out of the span: it can be a pasted secret,
+    /// and a span's fields print with every line logged inside it. Pinned by
+    /// the integration test `a_create_does_not_log_its_launch_prompt`.
+    #[instrument(skip(self, initial_prompt))]
     pub(crate) async fn finalize_session_for_provider(
         &self,
         session_id: &SessionId,
