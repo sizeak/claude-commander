@@ -176,8 +176,10 @@ impl CommanderMcp {
     }
 
     /// Act on the session `name` *confidently* resolves to, on whichever
-    /// server owns it (a guess is asked about, not acted on): `body`'s answer
-    /// for it and its owner, or why the name did not resolve.
+    /// server owns it (a loose match is asked about, not acted on): `body`'s
+    /// answer for it and its owner, or why the name did not resolve. Either
+    /// way the answer closes by naming any server that did not answer, since
+    /// a session of the same name may be there.
     async fn act_on_session<F, Fut>(&self, name: &str, body: F) -> Result<CallToolResult, ErrorData>
     where
         F: FnOnce(SessionInfo, Target) -> Fut,
@@ -188,7 +190,11 @@ impl CommanderMcp {
             let info = resolve_confident(&fleet.sessions, &fleet.labels, name)
                 .map_err(|message| text(with_unreachable(message, &fleet), None))?;
             let target = owner(&fleet, &info)?;
-            body(info, target).await
+            let mut result = body(info, target).await.unwrap_or_else(|early| early);
+            if let Some(sentence) = format::unreachable(&fleet.unreachable, "sessions") {
+                result.content.push(ContentBlock::text(sentence));
+            }
+            Ok(result)
         })
         .await
     }
@@ -1727,6 +1733,77 @@ mod tests {
         // This machine's one session was never touched: still stopped.
         let local = mcp.service.list_sessions(true).await.unwrap();
         assert!(local.iter().all(|s| !s.status.is_active()));
+    }
+
+    /// A write acts only on a name that says which session it means: the
+    /// exact title or id, an id prefix of at least the 8-character display
+    /// id, or the title or branch give or take case and punctuation. A name
+    /// that merely starts the title's words — a single letter included — or
+    /// a shorter id prefix is asked about instead.
+    #[tokio::test]
+    async fn writes_act_only_on_a_confident_name() {
+        let dir = TempDir::new().unwrap();
+        let buildbox = remote("buildbox", "webapp", &["Login fix"]);
+        let mcp = fleet_with(
+            &dir,
+            &[],
+            &[("buildbox", buildbox.clone())],
+            McpAccess::Write,
+        );
+        let id = session_named(&buildbox, "Login fix")
+            .await
+            .session_id
+            .to_string();
+        for loose in ["l", "login", "log fi", &id[..4]] {
+            let answer = send(&mcp, loose, "hello").await;
+            assert!(
+                answer.contains("is not an exact match. Did you mean Login fix (on buildbox)?"),
+                "{loose}: {answer}"
+            );
+            let restart = body(
+                &mcp.restart_session(Parameters(ActOnSessionArgs {
+                    session: loose.into(),
+                }))
+                .await
+                .unwrap(),
+            );
+            assert!(restart.contains("Did you mean"), "{loose}: {restart}");
+        }
+        assert!(buildbox.sent_messages().is_empty());
+        assert!(buildbox.restarted_sessions().is_empty());
+
+        for exact in ["Login fix", "login-fix", "LOGIN FIX", &id[..8], &id] {
+            assert_eq!(
+                send(&mcp, exact, "hello").await,
+                "Sent to Login fix on buildbox.",
+                "{exact}"
+            );
+        }
+        assert_eq!(buildbox.sent_messages().len(), 5);
+    }
+
+    /// A write whose name resolved while some server was unreachable says
+    /// so: a session of the same name may be on the server that did not
+    /// answer.
+    #[tokio::test]
+    async fn a_write_while_a_server_is_unreachable_says_so() {
+        let dir = TempDir::new().unwrap();
+        let buildbox = remote("buildbox", "webapp", &["Login fix"]);
+        let devbox = remote("devbox", "api", &[]);
+        devbox.set_failing(true);
+        let mcp = fleet_with(
+            &dir,
+            &[],
+            &[("buildbox", buildbox.clone()), ("devbox", devbox)],
+            McpAccess::Write,
+        );
+        let answer = send(&mcp, "Login fix", "hello").await;
+        assert_eq!(
+            answer,
+            "Sent to Login fix on buildbox.\n\
+             devbox is unreachable, so its sessions are not included."
+        );
+        assert_eq!(buildbox.sent_messages().len(), 1);
     }
 
     /// A write's name matching sessions on two servers is asked about, each

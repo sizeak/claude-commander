@@ -46,10 +46,14 @@ calling one is an unknown-tool error.
 There is deliberately no tool to delete a session, change config, attach, or send
 raw keys.
 
-- **Exact names only.** A write tool acts only on a confident match (exact title
-  or id, id prefix, punctuation-insensitive title or branch, or all the words of
-  one). A name only the fuzzy tier matched gets "… is not an exact match. Did you
-  mean …?" instead of being acted on. Projects are matched by name the same way.
+- **Exact names only.** A write tool acts only on a confident match: the exact
+  title or id, an id prefix of at least 8 characters (the display id), or the
+  title or branch give or take case and punctuation ("login-fix" for "Login
+  fix"). A name that only starts the title's words ("login", even "l") or only
+  fuzzy-matches gets "… is not an exact match. Did you mean …?" instead of being
+  acted on. Projects are matched by name the same way. When a remote server did
+  not answer, the answer says so even after acting, since a session of the same
+  name may be on it.
 - **The default program, nothing else.** `create_session` runs the configured
   default program (the first `[[programs]]` entry, else `default_program`) of the
   machine it starts the session on — a remote server's own, when `server` names

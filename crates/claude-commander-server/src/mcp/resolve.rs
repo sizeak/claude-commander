@@ -10,15 +10,17 @@
 //! guess. For a question, a name only the fuzzy tier matched does resolve, but
 //! the answer opens by saying which session it was taken to mean, so a wrong
 //! guess is heard rather than relayed as fact. For an action (the write tools)
-//! a guess is not enough: acting on the wrong session is worse than asking, so
-//! [`resolve_confident`] answers a guess with "did you mean" too.
+//! a loose match is not enough: acting on the wrong session is worse than
+//! asking, so [`resolve_confident`] acts only on a name that says which session
+//! it means ([`is_confident`]) and answers anything looser — a word-prefix or
+//! fuzzy match, a short id prefix — with "did you mean" instead.
 //!
 //! The sessions searched are every server's at once (see
 //! [`super::backends`]), so a remote candidate is always named with its
 //! server, and same-titled candidates on different servers are told apart.
 
 use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
-use claude_commander_viewmodel::resolve::{Resolution, resolve_project, resolve_session};
+use claude_commander_viewmodel::resolve::{Resolution, Tier, resolve_project, resolve_session};
 
 use super::backends::ServerLabels;
 use super::format::{self, display_name, join_shown};
@@ -44,7 +46,7 @@ pub fn resolve(
     let query = query.trim();
     let server = |s: &SessionInfo| labels.session(&s.session_id);
     match resolve_session(sessions, query) {
-        Resolution::Found(info) => Ok(Resolved {
+        Resolution::Found(info, _) => Ok(Resolved {
             info: info.clone(),
             note: None,
         }),
@@ -62,8 +64,27 @@ pub fn resolve(
     }
 }
 
+/// The shortest id prefix an action accepts: the 8-character display id. The
+/// id-prefix tier itself takes 4 characters with a digit, which is fine for
+/// finding a session to describe and too little to act on.
+const MIN_ACTION_ID_PREFIX: usize = 8;
+
+/// Whether a match the `tier` found for `query` is confident enough to act
+/// on: the exact title or id, the title or branch give or take case and
+/// punctuation, or an id prefix of at least [`MIN_ACTION_ID_PREFIX`]
+/// characters. A match on the start of the title's words is not — "l" or
+/// "login" starts plenty of names that were not meant.
+fn is_confident(tier: Tier, query: &str) -> bool {
+    match tier {
+        Tier::Exact | Tier::Normalised => true,
+        Tier::IdPrefix => query.chars().filter(|c| *c != '-').count() >= MIN_ACTION_ID_PREFIX,
+        Tier::AllWords => false,
+    }
+}
+
 /// [`resolve`] for a tool that acts on the session: only a confident match
-/// resolves, and a guess is answered with "did you mean", never acted on.
+/// ([`is_confident`]) resolves, and anything looser is answered with "did you
+/// mean", never acted on.
 pub fn resolve_confident(
     sessions: &[SessionInfo],
     labels: &ServerLabels,
@@ -71,8 +92,8 @@ pub fn resolve_confident(
 ) -> Result<SessionInfo, String> {
     let query = query.trim();
     match resolve_session(sessions, query) {
-        Resolution::Found(info) => Ok(info.clone()),
-        Resolution::Guessed(info) => Err(not_sure(
+        Resolution::Found(info, tier) if is_confident(tier, query) => Ok(info.clone()),
+        Resolution::Found(info, _) | Resolution::Guessed(info) => Err(not_sure(
             query,
             &display_name(info, false, labels.session(&info.session_id)),
             "title",
@@ -95,8 +116,8 @@ pub fn resolve_project_confident(
 ) -> Result<ProjectInfo, String> {
     let query = query.trim();
     match resolve_project(projects, query) {
-        Resolution::Found(p) => Ok(p.clone()),
-        Resolution::Guessed(p) => Err(not_sure(query, &p.name, "name")),
+        Resolution::Found(p, tier) if is_confident(tier, query) => Ok(p.clone()),
+        Resolution::Found(p, _) | Resolution::Guessed(p) => Err(not_sure(query, &p.name, "name")),
         Resolution::NotFound => {
             let names: Vec<String> = projects.iter().map(|p| p.name.clone()).collect();
             Err(no_project_matches(query, server, &names))
@@ -329,8 +350,10 @@ mod tests {
         super::resolve_confident(sessions, &ServerLabels::default(), query)
     }
 
-    /// For an action, a guess is offered back, never taken; a confident match
-    /// (here, an all-words one) still resolves, and ambiguity still asks.
+    /// For an action, a guess — or a name that only starts the title's
+    /// words — is offered back, never taken; a confident match (the title
+    /// give or take case and punctuation) still resolves, and ambiguity
+    /// still asks.
     #[test]
     fn an_action_asks_about_a_guess_instead_of_taking_it() {
         let msg = resolve_confident(&fixture(), "mcp srvr").unwrap_err();
@@ -340,7 +363,12 @@ mod tests {
              Ask again with the exact title."
         );
         assert_eq!(
-            resolve_confident(&fixture(), "mcp").unwrap().title,
+            resolve_confident(&fixture(), "mcp").unwrap_err(),
+            "\"mcp\" is not an exact match. Did you mean MCP server? \
+             Ask again with the exact title."
+        );
+        assert_eq!(
+            resolve_confident(&fixture(), "mcp-SERVER").unwrap().title,
             "MCP server"
         );
         assert!(
