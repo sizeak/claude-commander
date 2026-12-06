@@ -1030,7 +1030,7 @@ pub(super) fn launch_command(
     // which prints and exits. Codex is not installed here: codex-rs parses
     // with clap, which ends options at `--` as muse's clap does, but that is
     // untested against codex itself.
-    let escaped = shell_escape_single_quote(&parts.join("\n\n"));
+    let escaped = crate::tmux::shell_escape_single_quote(&parts.join("\n\n"));
     format!("{program} -- '{escaped}'")
 }
 
@@ -1042,17 +1042,13 @@ pub(super) fn program_with_session_name(program: &str, session_title: &str) -> S
     if !AgentKind::from_program(program).is_claude() || session_title.is_empty() {
         return program.to_string();
     }
-    let escaped = shell_escape_single_quote(session_title);
+    let escaped = crate::tmux::shell_escape_single_quote(session_title);
     let mut parts = program.splitn(2, char::is_whitespace);
     let cmd = parts.next().unwrap();
     match parts.next() {
         Some(rest) => format!("{cmd} -n '{escaped}' {rest}"),
         None => format!("{cmd} -n '{escaped}'"),
     }
-}
-
-pub(super) fn shell_escape_single_quote(s: &str) -> String {
-    s.replace('\'', "'\\''")
 }
 
 /// Choose the launch command when recreating a session's tmux pane: the

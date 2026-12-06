@@ -479,6 +479,13 @@ impl TmuxExecutor {
     }
 }
 
+/// `s` made safe inside a single-quoted shell word: each `'` closes the
+/// quote, adds an escaped `'` and reopens it. For the command strings tmux
+/// hands to a shell (a pane's launch command).
+pub(crate) fn shell_escape_single_quote(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
 /// Info used to render a per-session tmux status bar.
 #[derive(Debug, Clone)]
 pub struct StatusBarInfo {
@@ -776,6 +783,20 @@ mod tests {
         assert_eq!(test_pane::received(&pasted, expected.len()).await, expected);
         tmux.kill_session("cc-typed").await.unwrap();
         tmux.kill_session("cc-pasted").await.unwrap();
+    }
+
+    /// The recorder's output path is quoted, so a directory with a space and
+    /// a quote in its name still records.
+    #[tokio::test]
+    async fn a_recorder_in_a_directory_with_a_space_and_a_quote_records() {
+        let base = tempfile::TempDir::new().unwrap();
+        let dir = base.path().join("it's a dir");
+        std::fs::create_dir(&dir).unwrap();
+        let tmux = test_pane::isolated(base.path());
+        let out = test_pane::start_recorder(&tmux, &dir, "cc-quoted").await;
+        tmux.send_keys_literal("cc-quoted", "hi").await.unwrap();
+        assert_eq!(test_pane::received(&out, 2).await, "hi");
+        tmux.kill_session("cc-quoted").await.unwrap();
     }
 
     // Integration tests would require tmux to be installed

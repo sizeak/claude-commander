@@ -14,9 +14,11 @@ use super::TmuxExecutor;
 /// printed after `stty`, so seeing it is the readiness signal.
 pub(crate) async fn start_recorder(tmux: &TmuxExecutor, dir: &Path, name: &str) -> PathBuf {
     let out = dir.join(format!("{name}.received"));
+    // The path is the inner script's `$0`, its own single-quoted word, so a
+    // space or quote in it stays part of the path.
     let recorder = format!(
-        "sh -c 'stty raw -echo; printf \"\\033[?2004h\"; exec cat > {}'",
-        out.display()
+        "sh -c 'stty raw -echo; printf \"\\033[?2004h\"; exec cat > \"$0\"' '{}'",
+        super::shell_escape_single_quote(&out.display().to_string())
     );
     tmux.create_session(name, dir, Some(&recorder))
         .await
