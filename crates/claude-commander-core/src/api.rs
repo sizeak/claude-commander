@@ -1142,7 +1142,9 @@ impl CommanderService {
     /// Single-line text is typed literally (`send-keys -l`, so nothing in it is
     /// read as a key name); text with a newline or tab is pasted as one
     /// bracketed paste ([`TmuxExecutor::paste_text`](crate::tmux::TmuxExecutor::paste_text)),
-    /// so its line breaks don't submit early.
+    /// so its line breaks don't submit early — and is refused
+    /// ([`SessionError::PasteNotAccepted`]) when the agent has not asked for
+    /// bracketed paste, where they would.
     ///
     /// The pane is first taken out of copy mode or any other mode
     /// ([`TmuxExecutor::leave_modes`](crate::tmux::TmuxExecutor::leave_modes)),
@@ -1160,6 +1162,18 @@ impl CommanderService {
         let tmux = &self.manager.tmux;
         tmux.leave_modes(tmux_name).await?;
         if crate::tmux::needs_paste(text) {
+            // Unbracketed, a paste is typing: each newline would submit the
+            // line before it. Refuse before anything reaches the pane.
+            if !tmux.accepts_paste(tmux_name).await? {
+                let title = self
+                    .store
+                    .read()
+                    .await
+                    .get_session(session_id)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_default();
+                return Err(SessionError::PasteNotAccepted { title }.into());
+            }
             tmux.paste_text(tmux_name, text).await?;
         } else {
             tmux.send_keys_literal(tmux_name, text).await?;
@@ -6235,6 +6249,48 @@ mod tests {
             .tmux
             .kill_session("cc-concurrent")
             .await;
+    }
+
+    /// A program that has not asked for bracketed paste would get a pasted
+    /// message unbracketed, each newline an Enter — a line at a time, each
+    /// submitted as its own input. So a multi-line (or tabbed) message to it
+    /// is refused before anything is typed, saying to send one line; a
+    /// single line still goes.
+    #[tokio::test]
+    async fn multi_line_text_is_refused_where_the_program_takes_no_paste() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let out = crate::tmux::test_pane::start_plain_recorder(
+            &svc.session_manager().tmux,
+            dir.path(),
+            "cc-plain",
+        )
+        .await;
+        let sid =
+            seed_session_for_tmux(&svc, &dir, "cc-plain", SessionStatus::Running, false).await;
+
+        for text in ["one\ntwo", "a\tb"] {
+            let err = svc.send_message(&sid, text).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::error::Error::Session(SessionError::PasteNotAccepted { .. })
+                ),
+                "{err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("task's program does not accept pasted text"),
+                "{err}"
+            );
+        }
+        svc.send_message(&sid, "one line").await.unwrap();
+        assert_eq!(
+            crate::tmux::test_pane::received(&out, 9).await,
+            "one line\r",
+            "nothing of the refused messages may have been typed"
+        );
+        let _ = svc.session_manager().tmux.kill_session("cc-plain").await;
     }
 
     /// The turn map keeps only sessions with a send in flight: a turn

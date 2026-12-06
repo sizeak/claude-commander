@@ -399,7 +399,8 @@ impl TmuxExecutor {
         Ok(())
     }
 
-    /// Paste `text` into a session's pane as one paste (see [`needs_paste`]): through a uniquely
+    /// Paste `text` into a session's pane as one paste (see [`needs_paste`];
+    /// check [`Self::accepts_paste`] first): through a uniquely
     /// named tmux buffer, then `paste-buffer -p -r -d`. Used for text that
     /// typing would mangle — a newline typed into a pane is Enter, so a
     /// multi-line message would submit at its first line break.
@@ -434,6 +435,25 @@ impl TmuxExecutor {
             let _ = self.execute(&["delete-buffer", "-b", &buffer]).await;
         }
         pasted.map(|_| ())
+    }
+
+    /// Whether the program in the session's pane has asked for bracketed
+    /// paste (`#{bracket_paste_flag}`, tmux(1) 3.7c FORMATS: "Pane
+    /// bracketed paste flag"). Only then does [`Self::paste_text`] bracket
+    /// what it pastes; otherwise each pasted newline reaches the program as
+    /// Enter. `false` for a missing session, where `display-message` prints
+    /// nothing.
+    pub async fn accepts_paste(&self, session_name: &str) -> Result<bool> {
+        let flag = self
+            .execute(&[
+                "display-message",
+                "-p",
+                "-t",
+                &exact_target(session_name),
+                "#{bracket_paste_flag}",
+            ])
+            .await?;
+        Ok(flag.trim() == "1")
     }
 
     /// Configure the status bar for a CC tmux session.

@@ -70,9 +70,10 @@ raw keys.
   follows the same rules and also may not start with `-`, and its `title` must
   be one line of at most 100 characters. A multi-line message is delivered as one bracketed
   paste, so its line breaks are line breaks in the agent's input rather than early
-  submits; this relies on the agent having enabled bracketed paste, which agent
-  TUIs do (a program that has not would receive each line as it is typed). A
-  stopped session is answered with a suggestion to restart it.
+  submits. That needs the agent to have asked for bracketed paste, which agent
+  TUIs do; a multi-line or tabbed message to a program that has not is refused
+  ("… does not accept pasted text …; send it as one line") before anything is
+  typed. A stopped session is answered with a suggestion to restart it.
 - **Annotated for confirmation.** All four carry `readOnlyHint: false` and
   `openWorldHint: false`; `restart_session` and `kill_session` also carry
   `destructiveHint: true`. Clients such as Claude use these to ask you before

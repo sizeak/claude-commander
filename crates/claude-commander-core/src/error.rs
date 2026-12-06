@@ -55,6 +55,14 @@ pub enum SessionError {
     #[error("{0}")]
     InvalidMessage(#[from] claude_commander_protocol::message::MessageRejection),
 
+    /// A multi-line or tabbed message for an agent whose program has not
+    /// asked for bracketed paste, so a paste would reach it a line at a time,
+    /// each line submitted. `title` is the session's.
+    #[error(
+        "{title}'s program does not accept pasted text, so it can't take line breaks or tabs; send it as one line."
+    )]
+    PasteNotAccepted { title: String },
+
     /// A session-editor draft the planner refused (an empty name, a section,
     /// base or program that isn't on offer). Deliberately not
     /// [`InvalidProgram`](Self::InvalidProgram): most of what the planner

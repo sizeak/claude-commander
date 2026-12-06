@@ -116,6 +116,7 @@ impl ApiError {
             | CoreError::Session(SessionError::InvalidEdit(_))
             | CoreError::Session(SessionError::InvalidImage(_))
             | CoreError::Session(SessionError::InvalidMessage(_))
+            | CoreError::Session(SessionError::PasteNotAccepted { .. })
             // A refused clone source/destination name is the client's mistake, not
             // a git failure — which is exactly why core gives it its own variant.
             // Its message is redacted at construction (`clone_source_rejected`),

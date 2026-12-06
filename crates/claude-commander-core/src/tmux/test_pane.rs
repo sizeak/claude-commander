@@ -13,28 +13,49 @@ use super::TmuxExecutor;
 /// `paste-buffer -p` brackets what it pastes. The bracketed-paste request is
 /// printed after `stty`, so seeing it is the readiness signal.
 pub(crate) async fn start_recorder(tmux: &TmuxExecutor, dir: &Path, name: &str) -> PathBuf {
+    start(tmux, dir, name, true).await
+}
+
+/// [`start_recorder`], but for a program that never asks for bracketed
+/// paste. Ready once `cat` is running, which `exec` makes it only after
+/// `stty`.
+pub(crate) async fn start_plain_recorder(tmux: &TmuxExecutor, dir: &Path, name: &str) -> PathBuf {
+    start(tmux, dir, name, false).await
+}
+
+async fn start(tmux: &TmuxExecutor, dir: &Path, name: &str, bracketed: bool) -> PathBuf {
     let out = dir.join(format!("{name}.received"));
+    let request = if bracketed {
+        "printf \"\\033[?2004h\"; "
+    } else {
+        ""
+    };
     // The path is the inner script's `$0`, its own single-quoted word, so a
     // space or quote in it stays part of the path.
     let recorder = format!(
-        "sh -c 'stty raw -echo; printf \"\\033[?2004h\"; exec cat > \"$0\"' '{}'",
+        "sh -c 'stty raw -echo; {request}exec cat > \"$0\"' '{}'",
         super::shell_escape_single_quote(&out.display().to_string())
     );
     tmux.create_session(name, dir, Some(&recorder))
         .await
         .expect("the isolated tmux server should accept a new session");
+    let (format, ready) = if bracketed {
+        ("#{bracket_paste_flag}", "1")
+    } else {
+        ("#{pane_current_command}", "cat")
+    };
     for _ in 0..50 {
-        let flag = tmux
+        let shown = tmux
             .execute(&[
                 "display-message",
                 "-p",
                 "-t",
                 &super::exact_target(name),
-                "#{bracket_paste_flag}",
+                format,
             ])
             .await
             .unwrap();
-        if flag.trim() == "1" {
+        if shown.trim() == ready {
             return out;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
