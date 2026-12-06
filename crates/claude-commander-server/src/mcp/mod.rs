@@ -20,6 +20,7 @@
 
 pub mod backends;
 pub mod format;
+pub mod input;
 pub mod resolve;
 pub mod tools;
 

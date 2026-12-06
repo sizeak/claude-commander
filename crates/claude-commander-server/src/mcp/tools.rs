@@ -20,7 +20,7 @@ use claude_commander_core::config::McpAccess;
 use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_core::telemetry::FrontendInfo;
 use claude_commander_protocol::api::{CreateSessionOpts, ProjectInfo, SessionInfo};
-use claude_commander_protocol::message::{normalize_message, normalize_prompt, normalize_title};
+use claude_commander_protocol::message::normalize_message;
 use claude_commander_protocol::session::AgentState;
 use claude_commander_viewmodel::resolve::match_projects;
 use rmcp::{
@@ -34,6 +34,7 @@ use serde_json::Value;
 
 use super::backends::{Fleet, McpBackends, NoServer, Target, TimedOut, Write};
 use super::format;
+use super::input::{normalize_prompt, normalize_title};
 use super::resolve::{
     Resolved, no_project_matches, resolve, resolve_confident, resolve_project_confident,
 };
@@ -1671,7 +1672,7 @@ mod tests {
             two_lines.contains("The title contains a control"),
             "{two_lines}"
         );
-        let long = "t".repeat(claude_commander_protocol::message::MAX_TITLE_CHARS + 1);
+        let long = "t".repeat(crate::mcp::input::MAX_TITLE_CHARS + 1);
         let long = create_with("Fix it", Some(&long)).await;
         assert!(long.contains("The title is too long"), "{long}");
         let rlo = create_with("Fix it", Some("a\u{2067}b")).await;
