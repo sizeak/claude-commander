@@ -47,8 +47,8 @@ use crate::session::{
 };
 use crate::telemetry::{ConfigSnapshot, EnvFingerprint, FrontendInfo, Telemetry};
 use crate::term_caps::ColorMode;
-use crate::tmux::PaneReadiness;
 use crate::tmux::{AgentStateDetector, StatusBarInfo, TmuxExecutor};
+use crate::tmux::{BracketedPaste, PaneReadiness};
 use claude_commander_protocol::api::ReviewedFileMark;
 use claude_commander_viewmodel::review::DiffHashes;
 
@@ -1183,15 +1183,19 @@ impl CommanderService {
         let not_running = || SessionError::AgentNotRunning {
             title: title.clone(),
         };
-        let accepts_paste = match tmux.ready_for_input(tmux_name).await? {
+        let paste_flag = match tmux.ready_for_input(tmux_name).await? {
             PaneReadiness::Gone => return Err(not_running().into()),
             PaneReadiness::Ready { bracketed_paste } => bracketed_paste,
         };
         // Unbracketed, a paste is typing: each newline would submit the line
         // before it. Refuse before anything reaches the pane.
         let paste = crate::tmux::needs_paste(text);
-        if paste && !accepts_paste {
-            return Err(SessionError::PasteNotAccepted { title }.into());
+        if paste && !paste_flag.requested() {
+            return Err(SessionError::PasteNotAccepted {
+                title,
+                tmux_cannot_tell: paste_flag == BracketedPaste::Unreported,
+            }
+            .into());
         }
         let typed = async {
             if paste {

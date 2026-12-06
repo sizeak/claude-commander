@@ -58,11 +58,16 @@ pub enum SessionError {
     /// A multi-line or tabbed message for an agent whose program has not
     /// asked for bracketed paste, so a paste would reach it a line at a time,
     /// each line submitted. `title` is the session's. tmux before 3.7 cannot
-    /// report the flag at all, so there every agent reads as not having asked.
+    /// report the flag at all, so there every agent reads as not having asked;
+    /// `tmux_cannot_tell` is set then, and only then does the answer say so.
     #[error(
-        "{title}'s program does not accept pasted text, so it can't take line breaks or tabs; send it as one line. (tmux older than 3.7 can't tell whether it does.)"
+        "{title}'s program does not accept pasted text, so it can't take line breaks or tabs; send it as one line.{}",
+        if *.tmux_cannot_tell { " (tmux older than 3.7 can't tell whether it does.)" } else { "" }
     )]
-    PasteNotAccepted { title: String },
+    PasteNotAccepted {
+        title: String,
+        tmux_cannot_tell: bool,
+    },
 
     /// A message for a session whose program is not a recognised agent
     /// ([`AgentKind::Unknown`](crate::agent::AgentKind::Unknown): a bare
@@ -442,6 +447,28 @@ mod tests {
             id: SessionId::from_uuid(uuid::Uuid::from_u128(n)),
             title: title.to_string(),
         }
+    }
+
+    /// The hedge about older tmux is said only where the tmux could not
+    /// report the paste flag; on 3.7+ the flag is authoritative.
+    #[test]
+    fn paste_not_accepted_hedges_only_when_tmux_cannot_tell() {
+        let sure = SessionError::PasteNotAccepted {
+            title: "task".into(),
+            tmux_cannot_tell: false,
+        };
+        assert_eq!(
+            sure.to_string(),
+            "task's program does not accept pasted text, so it can't take line breaks or tabs; send it as one line."
+        );
+        let unsure = SessionError::PasteNotAccepted {
+            title: "task".into(),
+            tmux_cannot_tell: true,
+        };
+        assert_eq!(
+            unsure.to_string(),
+            "task's program does not accept pasted text, so it can't take line breaks or tabs; send it as one line. (tmux older than 3.7 can't tell whether it does.)"
+        );
     }
 
     #[test]

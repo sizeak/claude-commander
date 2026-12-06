@@ -52,9 +52,28 @@ enum PaneState {
     Gone,
     /// `#{pane_in_mode}` counts at least one mode.
     InMode,
-    /// Live and in no mode. `bracketed_paste` is false when the flag is
-    /// clear, and also when it is empty because the tmux predates it.
-    Ready { bracketed_paste: bool },
+    /// Live and in no mode, with what its paste flag read.
+    Ready { bracketed_paste: BracketedPaste },
+}
+
+/// What a pane's `#{bracket_paste_flag}` says about its program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BracketedPaste {
+    /// The program has asked for bracketed paste.
+    Requested,
+    /// The program has not asked for it.
+    NotRequested,
+    /// The flag read empty: tmux before 3.7 has no such flag, so whether the
+    /// program asked cannot be told.
+    Unreported,
+}
+
+impl BracketedPaste {
+    /// Whether a paste would reach the program bracketed. Only a flag that
+    /// is set says so; an unreported one is treated as not.
+    pub fn requested(self) -> bool {
+        self == Self::Requested
+    }
 }
 
 /// [`PANE_STATE_FORMAT`] as expanded by tmux, or `None` for output that is
@@ -66,8 +85,9 @@ fn parse_pane_state(shown: &str) -> Option<PaneState> {
         return None;
     }
     let bracketed_paste = match flag {
-        "1" => true,
-        "0" | "" => false,
+        "1" => BracketedPaste::Requested,
+        "0" => BracketedPaste::NotRequested,
+        "" => BracketedPaste::Unreported,
         _ => return None,
     };
     // `#{pane_dead}` exists in every tmux, so an empty one means no pane was
@@ -103,8 +123,8 @@ pub enum PaneReadiness {
     Gone,
     /// The pane is out of every mode and its program is running.
     /// `bracketed_paste` is whether that program has asked for bracketed
-    /// paste.
-    Ready { bracketed_paste: bool },
+    /// paste, as far as the tmux can tell.
+    Ready { bracketed_paste: BracketedPaste },
 }
 
 /// Tries [`TmuxExecutor::execute_past_server_exit`] makes when it catches the
@@ -506,7 +526,7 @@ impl TmuxExecutor {
                 Some(PaneState::InMode) => {}
                 None => {
                     return Err(TmuxError::CommandFailed {
-                        command: format!("display-message -p -t {target} {PANE_STATE_FORMAT}"),
+                        command: format!("tmux display-message -p -t {target} {PANE_STATE_FORMAT}"),
                         stderr: format!("unexpected pane state {:?}", shown.trim_end()),
                     }
                     .into());
@@ -522,7 +542,7 @@ impl TmuxExecutor {
             }
         }
         Err(TmuxError::CommandFailed {
-            command: format!("copy-mode -q -t {target}"),
+            command: format!("tmux copy-mode -q -t {target}"),
             stderr: format!(
                 "the pane is still in a mode after {MAX_MODE_EXITS} attempts to leave it"
             ),
@@ -1063,30 +1083,35 @@ mod tests {
         assert_eq!(
             parse_pane_state("0:0:1\n"),
             Some(PaneState::Ready {
-                bracketed_paste: true
+                bracketed_paste: BracketedPaste::Requested
             })
         );
         assert_eq!(
             parse_pane_state("0:0:0\n"),
             Some(PaneState::Ready {
-                bracketed_paste: false
+                bracketed_paste: BracketedPaste::NotRequested
             })
         );
     }
 
     /// Before tmux 3.7 `#{bracket_paste_flag}` does not exist and expands to
     /// nothing (seen on 3.6a: `0:0:`). That is a live pane in no mode whose
-    /// paste flag is unknown, so it reads as not bracketed — a one-line
-    /// message still goes, a multi-line one is refused — rather than as a
-    /// pane stuck in a mode.
+    /// paste flag is unknown — kept distinct from a clear flag, so a refusal
+    /// can say the tmux could not tell — and it is not bracketed: a one-line
+    /// message still goes, a multi-line one is refused. It is not a pane
+    /// stuck in a mode.
     #[test]
-    fn pane_state_reads_a_missing_paste_flag_as_unbracketed() {
+    fn pane_state_reads_a_missing_paste_flag_as_unreported() {
+        let state = parse_pane_state("0:0:\n");
         assert_eq!(
-            parse_pane_state("0:0:\n"),
+            state,
             Some(PaneState::Ready {
-                bracketed_paste: false
+                bracketed_paste: BracketedPaste::Unreported
             })
         );
+        assert!(!BracketedPaste::Unreported.requested());
+        assert!(!BracketedPaste::NotRequested.requested());
+        assert!(BracketedPaste::Requested.requested());
     }
 
     /// A dead pane is gone whatever else it reports, mode or flag included.
