@@ -87,6 +87,26 @@ pub enum Tier {
     AllWords,
 }
 
+/// The shortest id prefix [`Tier::is_confident`] accepts: the 8-character
+/// display id. The id-prefix tier itself takes 4 characters with a digit,
+/// which is fine for finding a session to describe and too little to act on.
+pub const MIN_ACTION_ID_PREFIX: usize = 8;
+
+impl Tier {
+    /// Whether a match this tier found for `query` is confident enough to act
+    /// on: the exact title or id, the title or branch give or take case and
+    /// punctuation, or an id prefix of at least [`MIN_ACTION_ID_PREFIX`]
+    /// characters. A match on the start of the title's words is not — "l" or
+    /// "login" starts plenty of names that were not meant.
+    pub fn is_confident(self, query: &str) -> bool {
+        match self {
+            Self::Exact | Self::Normalised => true,
+            Self::IdPrefix => query.chars().filter(|c| *c != '-').count() >= MIN_ACTION_ID_PREFIX,
+            Self::AllWords => false,
+        }
+    }
+}
+
 /// The outcome of resolving a session (or project) name.
 #[derive(Debug)]
 pub enum Resolution<'a, T = SessionInfo> {
@@ -357,6 +377,19 @@ mod tests {
         assert_eq!(tier("login-styling"), Tier::Normalised);
         assert_eq!(tier("web terminal"), Tier::AllWords);
         assert_eq!(tier("pin"), Tier::AllWords);
+    }
+
+    /// Only a match that says which one it means is enough to act on: not
+    /// one on the start of the title's words, nor an id prefix shorter than
+    /// the display id (dashes not counted).
+    #[test]
+    fn confidence_depends_on_the_tier_and_the_id_prefix_length() {
+        assert!(Tier::Exact.is_confident("Login fix"));
+        assert!(Tier::Normalised.is_confident("login-fix"));
+        assert!(!Tier::AllWords.is_confident("login"));
+        assert!(!Tier::IdPrefix.is_confident("3fa9111"));
+        assert!(Tier::IdPrefix.is_confident("3fa91111"));
+        assert!(!Tier::IdPrefix.is_confident("3fa9-111"));
     }
 
     #[test]

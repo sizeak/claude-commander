@@ -15,7 +15,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use claude_commander_core::agent::strip_ansi;
-use claude_commander_core::backend::BackendError;
+use claude_commander_core::backend::{BackendError, CommanderBackend};
 use claude_commander_core::config::McpAccess;
 use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_core::telemetry::FrontendInfo;
@@ -244,7 +244,7 @@ fn owner(fleet: &Fleet, info: &SessionInfo) -> Answer<Target> {
 /// "… on buildbox", so the user hears which machine was acted on.
 fn on_server(name: &str, target: &Target) -> String {
     match target.server_name() {
-        Some(server) => format!("{name} on {server}"),
+        Some(server) => format!("{name} {}", format::on(server)),
         None => name.to_string(),
     }
 }
@@ -522,16 +522,14 @@ impl CommanderMcp {
                 ));
             }
             let id = info.session_id;
-            let sent = target
-                .act(Write::Act, |b| async move { b.send_message(id, message).await })
-                .await
-                .map_err(|t| {
-                    may_still_happen(
-                        &t,
-                        &format!("the message may still have been sent to {}", info.title),
-                        "Check with read_session_output before sending it again.",
-                    )
-                })?;
+            let sent = write(
+                &target,
+                Write::Act,
+                |b| async move { b.send_message(id, message).await },
+                &format!("the message may still have been sent to {}", info.title),
+                "Check with read_session_output before sending it again.",
+            )
+            .await?;
             let sent = match sent {
                 Err(BackendError::NotFound) => Err(message_not_found(&target, &info).await),
                 other => tool_err(other, &format!("send to {name}")),
@@ -606,19 +604,14 @@ impl CommanderMcp {
                 stack_parent: None,
             };
             let place = on_server(&project.name, &target);
-            let created = target
-                .act(
-                    Write::Create,
-                    |b| async move { b.create_session(opts).await },
-                )
-                .await
-                .map_err(|t| {
-                    may_still_happen(
-                        &t,
-                        "the session may still have been started there",
-                        CHECK_THE_LIST,
-                    )
-                })?;
+            let created = write(
+                &target,
+                Write::Create,
+                |b| async move { b.create_session(opts).await },
+                "the session may still have been started there",
+                CHECK_THE_LIST,
+            )
+            .await?;
             let id = tool_err(created, &format!("start a session in {place}"))?;
             Ok(text(
                 format!("Started {title} in {place}."),
@@ -648,14 +641,8 @@ impl CommanderMcp {
         self.act_on_session(&session, |info, target| async move {
             let name = on_server(&info.title, &target);
             let id = info.session_id;
-            let restarted = target
-                .act(Write::Act, |b| async move { b.restart_session(id).await })
-                .await
-                .map_err(|t| {
-                    let what = format!("{} may still have been restarted", info.title);
-                    may_still_happen(&t, &what, CHECK_THE_LIST)
-                })?;
-            tool_err(restarted, &format!("restart {name}"))?;
+            let restart = |b: Arc<dyn CommanderBackend>| async move { b.restart_session(id).await };
+            session_action(&info, &target, ("restart", "restarted"), restart).await?;
             Ok(text(format!("Restarted {name}."), None))
         })
         .await
@@ -679,14 +666,8 @@ impl CommanderMcp {
                 return Ok(text(format!("{name} is already stopped."), None));
             }
             let id = info.session_id;
-            let stopped = target
-                .act(Write::Act, |b| async move { b.kill_session(id).await })
-                .await
-                .map_err(|t| {
-                    let what = format!("{} may still have been stopped", info.title);
-                    may_still_happen(&t, &what, CHECK_THE_LIST)
-                })?;
-            tool_err(stopped, &format!("stop {name}"))?;
+            let stop = |b: Arc<dyn CommanderBackend>| async move { b.kill_session(id).await };
+            session_action(&info, &target, ("stop", "stopped"), stop).await?;
             Ok(text(
                 format!(
                     "Stopped {name}. Its worktree and branch are kept; restart_session brings it back."
@@ -723,6 +704,47 @@ async fn message_not_found(target: &Target, info: &SessionInfo) -> CallToolResul
 
 /// What a timed-out action's answer tells the model to do before retrying.
 const CHECK_THE_LIST: &str = "Check with list_sessions before trying again.";
+
+/// Run the action `op` on `target` ([`Target::act`]): its result, or — for a
+/// remote that did not answer in time — the answer that `what` may still
+/// have happened, and `check` how to find out.
+async fn write<T, F, Fut>(
+    target: &Target,
+    kind: Write,
+    op: F,
+    what: &str,
+    check: &str,
+) -> Answer<Result<T, BackendError>>
+where
+    F: FnOnce(Arc<dyn CommanderBackend>) -> Fut,
+    Fut: Future<Output = Result<T, BackendError>>,
+{
+    target
+        .act(kind, op)
+        .await
+        .map_err(|t| may_still_happen(&t, what, check))
+}
+
+/// Restart or stop the session `info` on `target` with `op`. `verb` and
+/// `done` ("restart", "restarted") word the answers for an action that timed
+/// out or failed.
+async fn session_action<F, Fut>(
+    info: &SessionInfo,
+    target: &Target,
+    (verb, done): (&str, &str),
+    op: F,
+) -> Answer<()>
+where
+    F: FnOnce(Arc<dyn CommanderBackend>) -> Fut,
+    Fut: Future<Output = Result<(), BackendError>>,
+{
+    let what = format!("{} may still have been {done}", info.title);
+    let result = write(target, Write::Act, op, &what, CHECK_THE_LIST).await?;
+    tool_err(
+        result,
+        &format!("{verb} {}", on_server(&info.title, target)),
+    )
+}
 
 /// The answer for a remote action that outlasted its timeout. Giving up on
 /// the request does not cancel it, so this is not "failed": `what` says what
@@ -2297,13 +2319,7 @@ mod tests {
         let mut ready = false;
         for _ in 0..50 {
             let flag = tmux
-                .execute(&[
-                    "display-message",
-                    "-p",
-                    "-t",
-                    &tmux_name,
-                    "#{bracket_paste_flag}",
-                ])
+                .display_format(&tmux_name, "#{bracket_paste_flag}")
                 .await
                 .unwrap_or_default();
             if flag.trim() == "1" {

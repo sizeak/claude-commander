@@ -12,7 +12,8 @@
 //! guess is heard rather than relayed as fact. For an action (the write tools)
 //! a loose match is not enough: acting on the wrong session is worse than
 //! asking, so [`resolve_confident`] acts only on a name that says which session
-//! it means ([`is_confident`]) and answers anything looser — a word-prefix or
+//! it means ([`Tier::is_confident`](claude_commander_viewmodel::resolve::Tier::is_confident))
+//! and answers anything looser — a word-prefix or
 //! fuzzy match, a short id prefix — with "did you mean" instead.
 //!
 //! The sessions searched are every server's at once (see
@@ -20,7 +21,7 @@
 //! server, and same-titled candidates on different servers are told apart.
 
 use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
-use claude_commander_viewmodel::resolve::{Resolution, Tier, resolve_project, resolve_session};
+use claude_commander_viewmodel::resolve::{Resolution, resolve_project, resolve_session};
 
 use super::backends::ServerLabels;
 use super::format::{self, display_name, join_shown, on, qualified};
@@ -57,33 +58,13 @@ pub fn resolve(
                 display_name(info, false, server(info))
             )),
         }),
-        Resolution::NotFound => Err(no_session_matches(query)),
-        Resolution::Ambiguous { candidates, total } => {
-            Err(ambiguous_sessions(query, &candidates, total, labels))
-        }
-    }
-}
-
-/// The shortest id prefix an action accepts: the 8-character display id. The
-/// id-prefix tier itself takes 4 characters with a digit, which is fine for
-/// finding a session to describe and too little to act on.
-const MIN_ACTION_ID_PREFIX: usize = 8;
-
-/// Whether a match the `tier` found for `query` is confident enough to act
-/// on: the exact title or id, the title or branch give or take case and
-/// punctuation, or an id prefix of at least [`MIN_ACTION_ID_PREFIX`]
-/// characters. A match on the start of the title's words is not — "l" or
-/// "login" starts plenty of names that were not meant.
-fn is_confident(tier: Tier, query: &str) -> bool {
-    match tier {
-        Tier::Exact | Tier::Normalised => true,
-        Tier::IdPrefix => query.chars().filter(|c| *c != '-').count() >= MIN_ACTION_ID_PREFIX,
-        Tier::AllWords => false,
+        unresolved => Err(no_session(query, unresolved, labels)),
     }
 }
 
 /// [`resolve`] for a tool that acts on the session: only a confident match
-/// ([`is_confident`]) resolves, and anything looser is answered with "did you
+/// ([`Tier::is_confident`](claude_commander_viewmodel::resolve::Tier::is_confident))
+/// resolves, and anything looser is answered with "did you
 /// mean", never acted on.
 pub fn resolve_confident(
     sessions: &[SessionInfo],
@@ -92,16 +73,24 @@ pub fn resolve_confident(
 ) -> Result<SessionInfo, String> {
     let query = query.trim();
     match resolve_session(sessions, query) {
-        Resolution::Found(info, tier) if is_confident(tier, query) => Ok(info.clone()),
+        Resolution::Found(info, tier) if tier.is_confident(query) => Ok(info.clone()),
         Resolution::Found(info, _) | Resolution::Guessed(info) => Err(not_sure(
             query,
             &display_name(info, false, labels.session(&info.session_id)),
             "title",
         )),
-        Resolution::NotFound => Err(no_session_matches(query)),
+        unresolved => Err(no_session(query, unresolved, labels)),
+    }
+}
+
+/// The answer for a session name that resolved to no one session: the "did
+/// you mean" list when it matched several, else that it matched none.
+fn no_session(query: &str, unresolved: Resolution<'_>, labels: &ServerLabels) -> String {
+    match unresolved {
         Resolution::Ambiguous { candidates, total } => {
-            Err(ambiguous_sessions(query, &candidates, total, labels))
+            ambiguous_sessions(query, &candidates, total, labels)
         }
+        _ => no_session_matches(query),
     }
 }
 
@@ -116,7 +105,7 @@ pub fn resolve_project_confident(
 ) -> Result<ProjectInfo, String> {
     let query = query.trim();
     match resolve_project(projects, query) {
-        Resolution::Found(p, tier) if is_confident(tier, query) => Ok(p.clone()),
+        Resolution::Found(p, tier) if tier.is_confident(query) => Ok(p.clone()),
         Resolution::Found(p, _) | Resolution::Guessed(p) => Err(not_sure(query, &p.name, "name")),
         Resolution::NotFound => {
             let names: Vec<String> = projects.iter().map(|p| p.name.clone()).collect();
@@ -124,9 +113,12 @@ pub fn resolve_project_confident(
         }
         Resolution::Ambiguous { candidates, total } => {
             let names: Vec<String> = candidates.iter().map(|p| p.name.clone()).collect();
-            Err(format!(
-                "\"{query}\" matches more than one project. Did you mean {}? Ask again with the exact name.",
-                join_shown(&names, total, "or")
+            Err(more_than_one(
+                query,
+                "project",
+                &names,
+                total,
+                "the exact name",
             ))
         }
     }
@@ -136,12 +128,12 @@ pub fn resolve_project_confident(
 /// `server`, when one is named): the projects there are, or that there are
 /// none.
 pub fn no_project_matches(query: &str, server: Option<&str>, projects: &[String]) -> String {
-    let on = server.map(|s| format!(" on {s}")).unwrap_or_default();
+    let place = server.map(|s| format!(" {}", on(s))).unwrap_or_default();
     if projects.is_empty() {
-        return format!("No project matches \"{query}\"{on}. There are no projects.");
+        return format!("No project matches \"{query}\"{place}. There are no projects.");
     }
     format!(
-        "No project matches \"{query}\"{on}. Projects: {}.",
+        "No project matches \"{query}\"{place}. Projects: {}.",
         format::join_words(projects, "and", Some(format::MAX_LIST))
     )
 }
@@ -195,9 +187,15 @@ fn ambiguous_sessions(
             .collect();
         (names, "the exact title")
     };
+    more_than_one(query, "session", &names, total, ask)
+}
+
+/// "\"{query}\" matches more than one {what}. Did you mean {names}? Ask
+/// again with {ask}." — `names` the first candidates of `total`.
+fn more_than_one(query: &str, what: &str, names: &[String], total: usize, ask: &str) -> String {
     format!(
-        "\"{query}\" matches more than one session. Did you mean {}? Ask again with {ask}.",
-        join_shown(&names, total, "or")
+        "\"{query}\" matches more than one {what}. Did you mean {}? Ask again with {ask}.",
+        join_shown(names, total, "or")
     )
 }
 
@@ -278,7 +276,7 @@ mod tests {
         theirs.branch = mine.branch.clone();
         let sessions = vec![mine, theirs.clone()];
         let msg = super::resolve(&sessions, &labels, "login bug").unwrap_err();
-        let id = theirs.session_id.as_uuid().to_string()[..8].to_string();
+        let id = theirs.session_id.to_string();
         assert!(
             msg.contains(&format!("Login bug (webapp, id {id}, on buildbox)")),
             "{msg}"
