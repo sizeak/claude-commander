@@ -2113,6 +2113,13 @@ mod tests {
     /// doesn't is refused one, `validate_program_flags`), and bash so what is
     /// typed into it shows up in the pane as it runs.
     async fn live() -> Option<(Handle, String, String, TempDir, TempDir, TempDir)> {
+        live_running("exec bash --norc --noprofile").await
+    }
+
+    /// [`live`], with the stand-in agent running the shell command `agent`.
+    async fn live_running(
+        agent_body: &str,
+    ) -> Option<(Handle, String, String, TempDir, TempDir, TempDir)> {
         if !claude_commander_test_support::tmux_available().await {
             eprintln!("Skipping test: tmux not available");
             return None;
@@ -2123,7 +2130,7 @@ mod tests {
         let bin = data.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let agent = bin.join("codex");
-        std::fs::write(&agent, "#!/bin/sh\nexec bash --norc --noprofile\n").unwrap();
+        std::fs::write(&agent, format!("#!/bin/sh\n{agent_body}\n")).unwrap();
         std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
             .unwrap();
         let agent = agent.display().to_string();
@@ -2191,14 +2198,6 @@ mod tests {
         );
         wait_for_pane(&mcp, &id, "cc-one-42").await;
 
-        // Two lines pasted as one: neither runs until the single Enter, then
-        // both do.
-        assert_eq!(
-            send(&mcp, "live check", "echo cc-two-$((1+1)) \\\n  cc-three").await,
-            "Sent to Live check."
-        );
-        wait_for_pane(&mcp, &id, "cc-two-2 cc-three").await;
-
         // A busy pane is still sent to at once, not held for it to settle:
         // the agent's own input handling decides what to do with it.
         send(&mcp, "Live check", "sleep 3").await;
@@ -2243,6 +2242,71 @@ mod tests {
         assert!(info.status.is_active(), "{:?}", info.status);
 
         mcp.service.kill_session(&id).await.unwrap();
+    }
+
+    /// A multi-line message reaches the agent as one bracketed paste with its
+    /// line break intact, followed by the one Enter that submits it — never
+    /// an Enter at the line break. The stand-in agent records the raw bytes
+    /// it receives (bash could not tell: a newline and an Enter both end a
+    /// line to it).
+    #[tokio::test]
+    async fn a_multi_line_message_is_one_paste_and_one_enter() {
+        let dir = TempDir::new().unwrap();
+        let out = dir.path().join("received");
+        let recorder = format!(
+            "stty raw -echo; printf '\\033[?2004h'; exec cat > '{}'",
+            out.display()
+        );
+        let Some((mcp, project, _agent, _repo, _data, _wt)) = live_running(&recorder).await else {
+            return;
+        };
+        create(&mcp, &project, Some("Recorder")).await;
+        let info = mcp.service.list_sessions(true).await.unwrap().remove(0);
+        let tmux_name = mcp
+            .service
+            .store()
+            .read()
+            .await
+            .get_session(&info.session_id)
+            .unwrap()
+            .tmux_session_name
+            .clone();
+        let tmux = &mcp.service.session_manager().tmux;
+        let mut ready = false;
+        for _ in 0..50 {
+            let flag = tmux
+                .execute(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    &tmux_name,
+                    "#{bracket_paste_flag}",
+                ])
+                .await
+                .unwrap_or_default();
+            if flag.trim() == "1" {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(ready, "the recording agent never asked for bracketed paste");
+
+        assert_eq!(
+            send(&mcp, "Recorder", "first line;\nsecond line").await,
+            "Sent to Recorder."
+        );
+        let expected = "\x1b[200~first line;\nsecond line\x1b[201~\r";
+        let mut received = String::new();
+        for _ in 0..50 {
+            received = String::from_utf8_lossy(&std::fs::read(&out).unwrap_or_default()).into();
+            if received.len() >= expected.len() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(received, expected);
+        mcp.service.kill_session(&info.session_id).await.unwrap();
     }
 
     /// With no title, the session is named from the prompt's first words.
