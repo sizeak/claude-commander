@@ -128,6 +128,7 @@ impl McpBackends {
         });
         let mut fleet = Fleet::default();
         for (server, read) in futures::future::join_all(reads).await {
+            fleet.remotes.extend(server.name.clone());
             match (read, &server.name) {
                 (Ok(((projects, sessions), states)), _) => {
                     let target = Target {
@@ -219,7 +220,11 @@ pub struct Fleet {
     pub labels: ServerLabels,
     /// Remote servers that errored or did not answer in time, in config order.
     pub unreachable: Vec<String>,
+    /// Every remote server, reachable or not, in config order.
+    pub remotes: Vec<String>,
     owners: HashMap<SessionId, Target>,
+    /// Each server that answered, this machine's first.
+    reachable: Vec<Target>,
 }
 
 impl Fleet {
@@ -231,6 +236,7 @@ impl Fleet {
         states: BTreeMap<SessionId, AgentState>,
     ) {
         let name = target.server_name().map(str::to_owned);
+        self.reachable.push(target.clone());
         for project in projects {
             if let Some(name) = &name {
                 self.labels.insert_project(project.id, name.clone());
@@ -256,6 +262,51 @@ impl Fleet {
     pub fn target(&self, id: &SessionId) -> Option<Target> {
         self.owners.get(id).cloned()
     }
+
+    /// The server `name` picks, to run an operation that belongs to no session
+    /// yet (creating one): this machine for `None`, else the remote of that
+    /// name, compared without case. Why there is none is the error.
+    pub fn server(&self, name: Option<&str>) -> Result<Target, NoServer> {
+        let Some(name) = name else {
+            return Ok(self
+                .reachable
+                .iter()
+                .find(|t| t.server_name().is_none())
+                .cloned()
+                .expect("a fleet always holds this machine: its failure fails the read"));
+        };
+        let same = |n: &str| n.eq_ignore_ascii_case(name);
+        if let Some(target) = self
+            .reachable
+            .iter()
+            .find(|t| t.server_name().is_some_and(same))
+        {
+            return Ok(target.clone());
+        }
+        match self.unreachable.iter().find(|n| same(n)) {
+            Some(n) => Err(NoServer::Unreachable(n.clone())),
+            None => Err(NoServer::Unknown),
+        }
+    }
+
+    /// The projects on the server `target` is, by the labels' account.
+    pub fn projects_on(&self, target: &Target) -> Vec<ProjectInfo> {
+        self.projects
+            .iter()
+            .filter(|p| self.labels.project(&p.id) == target.server_name())
+            .cloned()
+            .collect()
+    }
+}
+
+/// Why [`Fleet::server`] found no server by a name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoServer {
+    /// No `[[remote_servers]]` entry is called that (or remotes are not
+    /// included at all).
+    Unknown,
+    /// Configured, but did not answer the fleet read; the configured spelling.
+    Unreachable(String),
 }
 
 /// The backend owning one session, ready to run an operation there.

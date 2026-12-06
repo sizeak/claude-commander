@@ -66,6 +66,8 @@ pub struct MockBackend {
     reconciled: Mutex<Vec<SessionId>>,
     /// Sessions passed to [`Self::restart_session`], for routing asserts.
     restarted: Mutex<Vec<SessionId>>,
+    /// Sessions passed to [`Self::kill_session`], for routing asserts.
+    killed: Mutex<Vec<SessionId>>,
     /// `(session, message)` pairs passed to [`Self::send_message`], for
     /// call-recording asserts.
     sent_messages: Mutex<Vec<(SessionId, String)>>,
@@ -173,6 +175,7 @@ impl MockBackend {
             created: Mutex::new(Vec::new()),
             reconciled: Mutex::new(Vec::new()),
             restarted: Mutex::new(Vec::new()),
+            killed: Mutex::new(Vec::new()),
             sent_messages: Mutex::new(Vec::new()),
             reset: Mutex::new(Vec::new()),
             program_changes: Mutex::new(Vec::new()),
@@ -296,6 +299,11 @@ impl MockBackend {
     /// Sessions passed to [`Self::restart_session`], in call order.
     pub fn restarted_sessions(&self) -> Vec<SessionId> {
         self.restarted.lock().unwrap().clone()
+    }
+
+    /// Sessions passed to [`Self::kill_session`], in call order.
+    pub fn killed_sessions(&self) -> Vec<SessionId> {
+        self.killed.lock().unwrap().clone()
     }
 
     /// `(session, message)` pairs passed to [`Self::send_message`], in call
@@ -587,8 +595,10 @@ impl CommanderBackend for MockBackend {
         Ok(())
     }
 
-    async fn kill_session(&self, _id: SessionId) -> BResult<()> {
-        self.guard()
+    async fn kill_session(&self, id: SessionId) -> BResult<()> {
+        self.guard()?;
+        self.killed.lock().unwrap().push(id);
+        Ok(())
     }
 
     async fn restart_session(&self, id: SessionId) -> BResult<()> {

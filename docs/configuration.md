@@ -462,7 +462,8 @@ tools and the Cloudflare tunnel recipe are in [docs/mcp.md](mcp.md).
 
 With `include_remote_servers = true` it also answers about the sessions on every
 `[[remote_servers]]` entry, labelled by server. That extends the MCP token's reach
-to all of them, so it is off by default too; see
+to all of them, so it is off by default too. With `access = "write"` as well, the
+write tools act on those servers' sessions too; see
 [Remote servers](mcp.md#remote-servers).
 
 ## Idle-session hibernation

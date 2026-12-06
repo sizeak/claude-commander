@@ -39,7 +39,7 @@ calling one is an unknown-tool error.
 | Tool | What it does |
 |---|---|
 | `send_message` | Types `message` into a session's agent and presses Enter, at once — even while the agent is mid-turn; the agent's own input handling decides what that means (Claude Code queues it). |
-| `create_session` | Starts a session in `project` with `prompt` as its first prompt, and an optional `title` (otherwise the prompt's first few words). |
+| `create_session` | Starts a session in `project` with `prompt` as its first prompt, and an optional `title` (otherwise the prompt's first few words). An optional `server` starts it on that [remote server](#remote-servers) instead of this machine. |
 | `restart_session` | Restarts a session's agent; a stopped session is started again. |
 | `kill_session` | Stops a session's agent and terminal. Its worktree and branch are kept, so `restart_session` brings it back. |
 
@@ -50,10 +50,11 @@ raw keys.
   or id, id prefix, punctuation-insensitive title or branch, or all the words of
   one). A name only the fuzzy tier matched gets "… is not an exact match. Did you
   mean …?" instead of being acted on. Projects are matched by name the same way.
-- **The default program, nothing else.** `create_session` runs your configured
-  default program (the first `[[programs]]` entry, else `default_program`). It has
-  no parameter for a program, permission mode or arguments, and a call that names
-  one is refused.
+- **The default program, nothing else.** `create_session` runs the configured
+  default program (the first `[[programs]]` entry, else `default_program`) of the
+  machine it starts the session on — a remote server's own, when `server` names
+  one. It has no parameter for a program, permission mode or arguments, and a
+  call that names one is refused.
 - **Text, not keys.** `send_message` takes plain text of up to 2000 characters.
   Control characters other than newline and tab are refused, so a message cannot
   press Escape or Ctrl-C. A multi-line message is delivered as one bracketed
@@ -149,8 +150,20 @@ a restart.
 **This extends the MCP token's reach to every remote server.** Anyone holding
 `[mcp] token` can then ask about every configured server's sessions — their
 titles, terminal output and diffs — not only this machine's, which is why it is
-off by default. The [write tools](#write-tools) act on this machine's sessions
-only.
+off by default.
+
+With `access = "write"` too, the [write tools](#write-tools) act on remote
+sessions as well, which extends the token's reach further: it can type into, start,
+restart and stop sessions on every configured server.
+
+- **Routed.** `send_message`, `restart_session` and `kill_session` go to the
+  server that owns the session, and the answer names it: "Sent to Login fix on
+  buildbox." A name that fits sessions on two servers is asked about, never
+  guessed.
+- **Created where you say.** `create_session` starts on this machine unless
+  `server` names a remote (matched without case), and looks for `project` among
+  that server's projects only. A name that is no configured remote is refused,
+  and a configured one that is not answering is reported unreachable.
 
 ## Claude Code
 

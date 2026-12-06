@@ -66,7 +66,7 @@ pub fn router(
         );
     }
     let backends = backends_for(service.clone(), cfg, remotes);
-    let handler = CommanderMcp::serving(service, cfg.access, backends);
+    let handler = CommanderMcp::serving(service.frontend().clone(), cfg.access, backends);
     let allowed_hosts = cfg.effective_allowed_hosts();
     let transport = StreamableHttpServerConfig::default()
         .with_legacy_session_mode(false)

@@ -86,8 +86,11 @@ pub fn resolve_confident(
 
 /// The project `query` confidently names, or the answer explaining why it
 /// names none — a guess included, since a project is only named to act in it.
+/// `projects` are the remote `server`'s (`None`: this machine's), which a miss
+/// names.
 pub fn resolve_project_confident(
     projects: &[ProjectInfo],
+    server: Option<&str>,
     query: &str,
 ) -> Result<ProjectInfo, String> {
     let query = query.trim();
@@ -96,7 +99,7 @@ pub fn resolve_project_confident(
         Resolution::Guessed(p) => Err(not_sure(query, &p.name, "name")),
         Resolution::NotFound => {
             let names: Vec<String> = projects.iter().map(|p| p.name.clone()).collect();
-            Err(no_project_matches(query, &names))
+            Err(no_project_matches(query, server, &names))
         }
         Resolution::Ambiguous { candidates, total } => {
             let names: Vec<String> = candidates.iter().map(|p| p.name.clone()).collect();
@@ -108,14 +111,16 @@ pub fn resolve_project_confident(
     }
 }
 
-/// The answer when a project name matches no project: the projects there
-/// are, or that there are none.
-pub fn no_project_matches(query: &str, projects: &[String]) -> String {
+/// The answer when a project name matches no project (on the remote
+/// `server`, when one is named): the projects there are, or that there are
+/// none.
+pub fn no_project_matches(query: &str, server: Option<&str>, projects: &[String]) -> String {
+    let on = server.map(|s| format!(" on {s}")).unwrap_or_default();
     if projects.is_empty() {
-        return format!("No project matches \"{query}\". There are no projects.");
+        return format!("No project matches \"{query}\"{on}. There are no projects.");
     }
     format!(
-        "No project matches \"{query}\". Projects: {}.",
+        "No project matches \"{query}\"{on}. Projects: {}.",
         format::join_words(projects, "and", Some(format::MAX_LIST))
     )
 }
@@ -390,27 +395,27 @@ mod tests {
             project("commander"),
         ];
         assert_eq!(
-            resolve_project_confident(&projects, " Commander ")
+            resolve_project_confident(&projects, None, " Commander ")
                 .unwrap()
                 .name,
             "commander"
         );
         assert_eq!(
-            resolve_project_confident(&projects, "web").unwrap_err(),
+            resolve_project_confident(&projects, None, "web").unwrap_err(),
             "\"web\" matches more than one project. Did you mean webapp or web tools? \
              Ask again with the exact name."
         );
         assert_eq!(
-            resolve_project_confident(&projects, "comandr").unwrap_err(),
+            resolve_project_confident(&projects, None, "comandr").unwrap_err(),
             "\"comandr\" is not an exact match. Did you mean commander? \
              Ask again with the exact name."
         );
         assert_eq!(
-            resolve_project_confident(&projects, "zzzz").unwrap_err(),
+            resolve_project_confident(&projects, None, "zzzz").unwrap_err(),
             "No project matches \"zzzz\". Projects: webapp, web tools and commander."
         );
         assert_eq!(
-            resolve_project_confident(&[], "zzzz").unwrap_err(),
+            resolve_project_confident(&[], None, "zzzz").unwrap_err(),
             "No project matches \"zzzz\". There are no projects."
         );
     }
