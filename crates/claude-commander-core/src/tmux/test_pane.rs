@@ -17,8 +17,11 @@ pub(crate) async fn start_recorder(tmux: &TmuxExecutor, dir: &Path, name: &str) 
 }
 
 /// [`start_recorder`], but for a program that never asks for bracketed
-/// paste. Ready once `cat` is running, which `exec` makes it only after
-/// `stty`.
+/// paste. Ready once the output file exists: the shell opens `cat`'s
+/// redirection only after `stty` has returned, and anything typed before
+/// `cat` starts waits in the pane's terminal for it. (Polling
+/// `#{pane_current_command}` for `cat` instead never matched on the macOS
+/// CI runner, so it is not used.)
 pub(crate) async fn start_plain_recorder(tmux: &TmuxExecutor, dir: &Path, name: &str) -> PathBuf {
     start(tmux, dir, name, false).await
 }
@@ -39,14 +42,17 @@ async fn start(tmux: &TmuxExecutor, dir: &Path, name: &str, bracketed: bool) -> 
     tmux.create_session(name, dir, Some(&recorder))
         .await
         .expect("the isolated tmux server should accept a new session");
-    let (format, ready) = if bracketed {
-        ("#{bracket_paste_flag}", "1")
-    } else {
-        ("#{pane_current_command}", "cat")
-    };
     for _ in 0..50 {
-        let shown = tmux.display_format(name, format).await.unwrap();
-        if shown.trim() == ready {
+        let ready = if bracketed {
+            tmux.display_format(name, "#{bracket_paste_flag}")
+                .await
+                .unwrap()
+                .trim()
+                == "1"
+        } else {
+            out.exists()
+        };
+        if ready {
             return out;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
