@@ -531,11 +531,20 @@ impl CommanderMcp {
                 "Check with read_session_output before sending it again.",
             )
             .await?;
-            let sent = match sent {
-                Err(BackendError::NotFound) => Err(message_not_found(&target, &info).await),
-                other => tool_err(other, &format!("send to {name}")),
+            let why = match (&sent, target.server_name()) {
+                (Err(BackendError::Unsupported), Some(server)) => Some(format!(
+                    "{server} does not accept messages. Its Claude Commander may predate send_message and need updating."
+                )),
+                // The fleet had just listed it: it went in between.
+                (Err(BackendError::NotFound), _) => Some(format!("{name} is no longer listed.")),
+                _ => None,
             };
-            sent?;
+            if let Some(why) = why {
+                return Err(CallToolResult::error(vec![ContentBlock::text(format!(
+                    "Could not send to {name}: {why}"
+                ))]));
+            }
+            tool_err(sent, &format!("send to {name}"))?;
             Ok(text(
                 format!("Sent to {name}."),
                 Some(serde_json::json!({
@@ -678,29 +687,6 @@ impl CommanderMcp {
         })
         .await
     }
-}
-
-/// The answer when `send_message` to `info` came back "not found", though the
-/// fleet had just listed it. On this machine the session went in between. A
-/// remote that still lists it, though, answered 404 for the route itself: a
-/// server older than `POST /api/sessions/{id}/message`.
-async fn message_not_found(target: &Target, info: &SessionInfo) -> CallToolResult {
-    let name = on_server(&info.title, target);
-    let id = info.session_id;
-    let still_listed = target.server_name().is_some()
-        && target
-            .call(|b| async move { b.projects_and_sessions().await })
-            .await
-            .is_ok_and(|(_, sessions)| sessions.iter().any(|s| s.session_id == id));
-    let why = match target.server_name() {
-        Some(server) if still_listed => format!(
-            "{server} does not accept messages. Its Claude Commander may predate send_message and need updating."
-        ),
-        _ => format!("{name} is no longer listed."),
-    };
-    CallToolResult::error(vec![ContentBlock::text(format!(
-        "Could not send to {name}: {why}"
-    ))])
 }
 
 /// What a timed-out action's answer tells the model to do before retrying.

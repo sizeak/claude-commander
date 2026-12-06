@@ -153,7 +153,7 @@ pub struct MockBackend {
     /// [`Self::kill_session`]) sleep this long first, then do what they do: a
     /// server slow to act, whose reads are still quick.
     write_delay: Mutex<Option<std::time::Duration>>,
-    /// When set, [`Self::send_message`] answers `NotFound`: a server too old
+    /// When set, [`Self::send_message`] answers `Unsupported`: a server too old
     /// to have the message route.
     no_message_route: Mutex<bool>,
     /// When set, the session actions fail as a remote client's own request
@@ -282,8 +282,8 @@ impl MockBackend {
         *self.writes_time_out.lock().unwrap() = on;
     }
 
-    /// Make [`Self::send_message`] answer `NotFound`, as a server predating
-    /// `POST /api/sessions/{id}/message` does.
+    /// Make [`Self::send_message`] answer `Unsupported`, as a server
+    /// predating `POST /api/sessions/{id}/message` does.
     pub fn set_no_message_route(&self, missing: bool) {
         *self.no_message_route.lock().unwrap() = missing;
     }
@@ -661,7 +661,7 @@ impl CommanderBackend for MockBackend {
         self.pause_write().await?;
         self.guard()?;
         if *self.no_message_route.lock().unwrap() {
-            return Err(BackendError::NotFound);
+            return Err(BackendError::Unsupported);
         }
         self.sent_messages.lock().unwrap().push((id, message));
         Ok(())

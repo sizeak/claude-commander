@@ -810,16 +810,23 @@ impl RemoteClient {
     /// (`POST /sessions/{id}/message`). The message is checked against the
     /// shared contract ([`claude_commander_protocol::message::normalize_message`])
     /// first, so a refused one is a local [`ClientError::InvalidRequest`]
-    /// without a round trip; the server checks it again.
+    /// without a round trip; the server checks it again. A server older than
+    /// the route is [`ClientError::Unsupported`], told apart from a missing
+    /// session by [`error::not_found_or_unsupported`].
     pub async fn send_message(&self, id: SessionId, message: String) -> ClientResult<()> {
         claude_commander_protocol::message::normalize_message(&message)
             .map_err(|e| ClientError::InvalidRequest(e.to_string()))?;
-        self.post_json_ok_within(
-            self.session_url(id, &["message"]),
-            &claude_commander_protocol::api::SendMessageRequest { message },
-            self.budgets.session_action,
-        )
-        .await
+        let request = self
+            .client
+            .post(self.session_url(id, &["message"]))
+            .json(&claude_commander_protocol::api::SendMessageRequest { message })
+            .timeout(self.budgets.session_action);
+        let response = self.send(request).await?;
+        if response.status() == StatusCode::NOT_FOUND {
+            return Err(error::not_found_or_unsupported(response).await);
+        }
+        self.check(response).await?;
+        Ok(())
     }
 
     pub async fn mark_read(&self, id: SessionId) -> ClientResult<()> {
@@ -1775,6 +1782,43 @@ mod session_write_timeout_tests {
         client.restart_session(id).await.unwrap();
         client.restart_session_fresh(id).await.unwrap();
         client.kill_session(id).await.unwrap();
+    }
+
+    /// A 404 from the message route is a missing session only when the
+    /// error envelope says so (`kind: "session"`). A server without the route
+    /// answers with the `/api` fallback's `kind: "route"` (v0.38 on) or a
+    /// bare 404 (before), and either is `Unsupported`. Loopback only.
+    #[tokio::test]
+    async fn a_message_404_tells_a_missing_session_from_a_missing_route() {
+        async fn answer_with(app: Router) -> ClientError {
+            let served = crate::test_server::serve(app).await;
+            RemoteClient::new(RemoteServerSpec {
+                name: "old".into(),
+                base_url: format!("http://{}", served.addr),
+                token: None,
+            })
+            .unwrap()
+            .send_message(SessionId::new(), "hello".into())
+            .await
+            .unwrap_err()
+        }
+        let envelope = |kind: &'static str| {
+            Router::new().route(
+                "/api/sessions/{id}/message",
+                post(move || async move {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(serde_json::json!({ "error": { "kind": kind, "message": "gone" } })),
+                    )
+                }),
+            )
+        };
+        let gone = answer_with(envelope("session")).await;
+        assert!(matches!(gone, ClientError::NotFound), "{gone:?}");
+        let fallback = answer_with(envelope("route")).await;
+        assert!(matches!(fallback, ClientError::Unsupported), "{fallback:?}");
+        let bare = answer_with(Router::new()).await;
+        assert!(matches!(bare, ClientError::Unsupported), "{bare:?}");
     }
 
     /// The write budgets are the waits the protocol states, so a relaying

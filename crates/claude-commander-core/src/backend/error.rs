@@ -46,6 +46,10 @@ pub enum BackendError {
     #[error("not found")]
     NotFound,
 
+    /// The remote server has no such route: it is older than the request.
+    #[error("not supported by this server")]
+    Unsupported,
+
     /// The request was malformed or semantically invalid (bad name, program
     /// flags that don't apply, etc.).
     #[error("invalid request: {0}")]

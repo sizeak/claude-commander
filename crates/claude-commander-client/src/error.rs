@@ -48,6 +48,11 @@ pub enum ClientError {
     #[error("not found")]
     NotFound,
 
+    /// The server has no such route: it is older than the request (see
+    /// [`not_found_or_unsupported`]).
+    #[error("not supported by this server")]
+    Unsupported,
+
     /// The request was malformed or semantically invalid.
     #[error("invalid request: {0}")]
     InvalidRequest(String),
@@ -158,6 +163,30 @@ pub(crate) async fn error_message(resp: Response) -> String {
     }
 }
 
+/// The error for a 404 from a route an older server may lack:
+/// [`ClientError::NotFound`] when the body says a session (or project, or
+/// file) was missing — the error envelope's `kind` is `"session"` — else
+/// [`ClientError::Unsupported`], the route itself missing.
+///
+/// Every server answers a missing session in the envelope with
+/// `kind: "session"` (`ApiError::kind` maps every core `SessionError` there,
+/// already in v0.37's `server/src/error.rs`). An unknown route gets the
+/// `/api` fallback's `kind: "route"` from v0.38 (`router.rs`,
+/// `api_not_found`), and before that axum's bare 404 with no body, which has
+/// no `kind` at all.
+pub(crate) async fn not_found_or_unsupported(resp: Response) -> ClientError {
+    let kind = resp
+        .text()
+        .await
+        .ok()
+        .and_then(|text| serde_json::from_str::<ApiErrorBody>(&text).ok())
+        .map(|body| body.error.kind);
+    match kind.as_deref() {
+        Some("session") => ClientError::NotFound,
+        _ => ClientError::Unsupported,
+    }
+}
+
 /// Pull `error.message` out of the server's uniform error body, if present.
 fn parse_error_message(text: &str) -> Option<String> {
     serde_json::from_str::<ApiErrorBody>(text)
@@ -234,6 +263,7 @@ mod tests {
                 reason: "server down".into(),
             },
             ClientError::TimedOut,
+            ClientError::Unsupported,
             ClientError::Auth,
             ClientError::NotFound,
             ClientError::InvalidRequest("bad".into()),
