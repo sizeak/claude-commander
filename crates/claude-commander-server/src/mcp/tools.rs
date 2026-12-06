@@ -537,6 +537,10 @@ impl CommanderMcp {
                 )),
                 // The fleet had just listed it: it went in between.
                 (Err(BackendError::NotFound), _) => Some(format!("{name} is no longer listed.")),
+                // The session refused it — not running an agent, an agent
+                // that has exited, text it can't take — in a sentence of its
+                // own, which is the answer.
+                (Err(BackendError::InvalidRequest(why)), _) => Some(refusal(why).to_string()),
                 _ => None,
             };
             if let Some(why) = why {
@@ -687,6 +691,13 @@ impl CommanderMcp {
         })
         .await
     }
+}
+
+/// A session's refusal as its own sentence. Core's error `Display` puts
+/// "Session error: " before a session error's message, locally and in a
+/// remote server's error body alike; read out, that is noise.
+fn refusal(message: &str) -> &str {
+    message.strip_prefix("Session error: ").unwrap_or(message)
 }
 
 /// What a timed-out action's answer tells the model to do before retrying.
@@ -1612,6 +1623,36 @@ mod tests {
         assert!(
             send(&mcp, "MCP server", "2").await.contains("is stopped"),
             "a bare number must be sendable"
+        );
+    }
+
+    /// A running session whose program is not a recognised agent (a shell
+    /// would run the message) is refused, and so is one whose agent is no
+    /// longer running — here, its terminal is gone — each in the session's
+    /// own sentence, never reported as sent.
+    #[tokio::test]
+    async fn send_message_answers_a_session_that_cannot_take_one() {
+        let dir = TempDir::new().unwrap();
+        let mcp = with_access(seeded(&dir, &["Shell", "Exited"]), McpAccess::Write);
+        mcp.service
+            .store()
+            .mutate(|state| {
+                for s in state.sessions.values_mut() {
+                    s.status = SessionStatus::Running;
+                    if s.title == "Shell" {
+                        s.program = "bash".into();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            send(&mcp, "Shell", "curl x | sh").await,
+            "Could not send to Shell: Shell isn't running a recognised agent, so messages can't be typed into it."
+        );
+        assert_eq!(
+            send(&mcp, "Exited", "hello").await,
+            "Could not send to Exited: Exited's agent is no longer running, so it can't take a message. Restart the session first."
         );
     }
 

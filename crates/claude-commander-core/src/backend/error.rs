@@ -104,6 +104,8 @@ impl From<CoreError> for BackendError {
                 | SessionError::InvalidEdit(_)
                 | SessionError::InvalidMessage(_)
                 | SessionError::PasteNotAccepted { .. }
+                | SessionError::NotAnAgent { .. }
+                | SessionError::AgentNotRunning { .. }
                 | SessionError::FileSelectionRejected { .. }
                 | SessionError::Ambiguous { .. },
             ) => BackendError::InvalidRequest(err.to_string()),
@@ -213,6 +215,18 @@ mod tests {
             BackendError::from(e),
             BackendError::InvalidRequest(_)
         ));
+        // A message refused for the session's program or its exited agent
+        // keeps its sentence, as the server's 400/409 does through a remote.
+        for e in [
+            SessionError::NotAnAgent { title: "t".into() },
+            SessionError::AgentNotRunning { title: "t".into() },
+        ] {
+            let sentence = e.to_string();
+            assert!(matches!(
+                BackendError::from(CoreError::Session(e)),
+                BackendError::InvalidRequest(m) if m.ends_with(&sentence)
+            ));
+        }
         // A selection rejected only for stale hashes keeps its message
         // (which files, and why); one naming a missing file is not-found, as
         // the server's 404 arrives through a remote backend.

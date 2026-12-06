@@ -397,8 +397,9 @@ mod tests {
     }
 
     /// `POST /sessions/{id}/message`: an unknown session is a 404, a message
-    /// the shared rules refuse a 400 (before any tmux), and a stopped session
-    /// — no pane to type into — a 409.
+    /// the shared rules refuse a 400 (before any tmux), so is one for a
+    /// session whose program is not a recognised agent, and a stopped
+    /// session — no pane to type into — a 409.
     #[tokio::test]
     async fn send_message_statuses() {
         let dir = TempDir::new().unwrap();
@@ -431,6 +432,25 @@ mod tests {
                 String::from_utf8_lossy(&body)
             );
         }
+
+        state
+            .service
+            .store()
+            .mutate(move |s| s.get_session_mut(&id).unwrap().program = "bash".into())
+            .await
+            .unwrap();
+        let (status, body) = post_json(
+            router.clone(),
+            &format!("/sessions/{}/message", id.as_uuid()),
+            msg("echo hi"),
+        )
+        .await;
+        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+        assert!(
+            String::from_utf8_lossy(&body).contains("isn't running a recognised agent"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
 
         state
             .service

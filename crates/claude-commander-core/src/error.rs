@@ -63,6 +63,21 @@ pub enum SessionError {
     )]
     PasteNotAccepted { title: String },
 
+    /// A message for a session whose program is not a recognised agent
+    /// ([`AgentKind::Unknown`](crate::agent::AgentKind::Unknown): a bare
+    /// shell, or an agent this build does not know). A shell would run what
+    /// is typed into it as a command, so messages only go to agents.
+    #[error("{title} isn't running a recognised agent, so messages can't be typed into it.")]
+    NotAnAgent { title: String },
+
+    /// A message for a session whose agent is no longer running: its pane's
+    /// program has exited (the pane is kept, dead, by `remain-on-exit`) or
+    /// its terminal has gone. Restarting the session brings the agent back.
+    #[error(
+        "{title}'s agent is no longer running, so it can't take a message. Restart the session first."
+    )]
+    AgentNotRunning { title: String },
+
     /// A session-editor draft the planner refused (an empty name, a section,
     /// base or program that isn't on offer). Deliberately not
     /// [`InvalidProgram`](Self::InvalidProgram): most of what the planner

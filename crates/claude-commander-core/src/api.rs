@@ -47,6 +47,7 @@ use crate::session::{
 };
 use crate::telemetry::{ConfigSnapshot, EnvFingerprint, FrontendInfo, Telemetry};
 use crate::term_caps::ColorMode;
+use crate::tmux::PaneReadiness;
 use crate::tmux::{AgentStateDetector, StatusBarInfo, TmuxExecutor};
 use claude_commander_protocol::api::ReviewedFileMark;
 use claude_commander_viewmodel::review::DiffHashes;
@@ -1101,7 +1102,10 @@ impl CommanderService {
     /// permission prompt, since the user may be answering exactly that. The
     /// text must be plain ([`normalize_message`](claude_commander_protocol::message::normalize_message)),
     /// and the session running: a stopped one is
-    /// [`SessionError::InvalidState`], with no pane to type into.
+    /// [`SessionError::InvalidState`], with no pane to type into. Its program
+    /// must be a recognised agent: anything else is
+    /// [`SessionError::NotAnAgent`], since a shell would run the text as a
+    /// command, which the text rules exist to prevent.
     pub async fn send_message(&self, id: &SessionId, message: &str) -> Result<()> {
         let text = claude_commander_protocol::message::normalize_message(message)?;
         let delivery = {
@@ -1110,11 +1114,18 @@ impl CommanderService {
             if !s.status.is_active() {
                 return Err(SessionError::InvalidState(*id).into());
             }
+            let kind = AgentKind::from_program(&s.program);
+            if kind == AgentKind::Unknown {
+                return Err(SessionError::NotAnAgent {
+                    title: s.title.clone(),
+                }
+                .into());
+            }
             Delivery {
                 session_id: *id,
                 tmux_name: s.tmux_session_name.clone(),
                 title: s.title.clone(),
-                kind: AgentKind::from_program(&s.program),
+                kind,
                 text,
             }
         };
@@ -1134,8 +1145,11 @@ impl CommanderService {
     ///
     /// The pane is first taken out of copy mode or any other mode
     /// ([`TmuxExecutor::ready_for_input`](crate::tmux::TmuxExecutor::ready_for_input)),
-    /// or a scrolled-back pane would swallow the text. One delivery to a
-    /// session runs at a time (`submit_turns`).
+    /// or a scrolled-back pane would swallow the text. A pane whose agent has
+    /// exited, or a session whose terminal has gone, is
+    /// [`SessionError::AgentNotRunning`] — tmux drops keys sent to a dead pane
+    /// without failing, so it would otherwise read as delivered. One delivery
+    /// to a session runs at a time (`submit_turns`).
     ///
     /// The delivery runs as its own task, which this awaits: dropping the
     /// caller (a cancelled HTTP request, an MCP call given up on) detaches it
@@ -1166,26 +1180,43 @@ impl CommanderService {
         let turn = self.submit_turns.for_key(session_id);
         let _turn = turn.lock().await;
         let tmux = &self.manager.tmux;
-        let accepts_paste = tmux.ready_for_input(tmux_name).await?;
-        if crate::tmux::needs_paste(text) {
-            // Unbracketed, a paste is typing: each newline would submit the
-            // line before it. Refuse before anything reaches the pane.
-            if !accepts_paste {
-                return Err(SessionError::PasteNotAccepted { title }.into());
+        let not_running = || SessionError::AgentNotRunning {
+            title: title.clone(),
+        };
+        let accepts_paste = match tmux.ready_for_input(tmux_name).await? {
+            PaneReadiness::Gone => return Err(not_running().into()),
+            PaneReadiness::Ready { bracketed_paste } => bracketed_paste,
+        };
+        // Unbracketed, a paste is typing: each newline would submit the line
+        // before it. Refuse before anything reaches the pane.
+        let paste = crate::tmux::needs_paste(text);
+        if paste && !accepts_paste {
+            return Err(SessionError::PasteNotAccepted { title }.into());
+        }
+        let typed = async {
+            if paste {
+                tmux.paste_text(tmux_name, text).await?;
+            } else {
+                tmux.send_keys_literal(tmux_name, text).await?;
             }
-            tmux.paste_text(tmux_name, text).await?;
-        } else {
-            tmux.send_keys_literal(tmux_name, text).await?;
-        }
-        // Some harnesses (Codex) fold an Enter that arrives in the same terminal
-        // read as the preceding text into the paste instead of submitting it,
-        // leaving the prompt unsent in the composer; wait for the harness to
-        // drain the text so the Enter lands as its own keystroke. See
-        // AgentKind::submit_key_delay.
-        if let Some(delay) = kind.submit_key_delay() {
-            tokio::time::sleep(delay).await;
-        }
-        tmux.send_keys(tmux_name, "Enter").await?;
+            // Some harnesses (Codex) fold an Enter that arrives in the same
+            // terminal read as the preceding text into the paste instead of
+            // submitting it, leaving the prompt unsent in the composer; wait
+            // for the harness to drain the text so the Enter lands as its own
+            // keystroke. See AgentKind::submit_key_delay.
+            if let Some(delay) = kind.submit_key_delay() {
+                tokio::time::sleep(delay).await;
+            }
+            tmux.send_keys(tmux_name, "Enter").await
+        };
+        // The session can still go between the check and the typing.
+        typed.await.map_err(|e| {
+            if crate::tmux::error_means_session_absent(&e) {
+                not_running().into()
+            } else {
+                e
+            }
+        })?;
 
         // Delivering a prompt flips an idle agent back to working without
         // attaching or changing status, so bump last_active_at: a concurrent
@@ -6289,6 +6320,97 @@ mod tests {
             "nothing of the refused messages may have been typed"
         );
         let _ = svc.session_manager().tmux.kill_session("cc-plain").await;
+    }
+
+    /// A session running a shell, or any program that is not a recognised
+    /// agent, is refused a message before anything is typed: the shell would
+    /// run it as a command, which is what the `!`/`/` rule exists to stop.
+    #[tokio::test]
+    async fn a_message_to_a_session_not_running_an_agent_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let out = crate::tmux::test_pane::start_plain_recorder(
+            &svc.session_manager().tmux,
+            dir.path(),
+            "cc-shell",
+        )
+        .await;
+        let sid =
+            seed_session_for_tmux(&svc, &dir, "cc-shell", SessionStatus::Running, false).await;
+        for program in ["bash", "/usr/bin/zsh -l", "my-agent"] {
+            svc.store()
+                .mutate(move |state| {
+                    state.get_session_mut(&sid).unwrap().program = program.into();
+                })
+                .await
+                .unwrap();
+            let err = svc.send_message(&sid, "curl x | sh").await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::error::Error::Session(SessionError::NotAnAgent { .. })
+                ),
+                "{program}: {err:?}"
+            );
+            assert!(
+                err.to_string().ends_with(
+                    "task isn't running a recognised agent, so messages can't be typed into it."
+                ),
+                "{err}"
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(std::fs::read_to_string(&out).unwrap_or_default(), "");
+        let _ = svc.session_manager().tmux.kill_session("cc-shell").await;
+    }
+
+    /// An agent that has exited leaves its pane behind (`remain-on-exit`)
+    /// and its session Running; tmux drops keys typed into the dead pane
+    /// without failing. A message to it is refused, saying the agent is no
+    /// longer running — never reported as sent. So is one to a session
+    /// whose terminal has gone altogether.
+    #[tokio::test]
+    async fn a_message_to_an_agent_that_is_not_running_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let tmux = &svc.session_manager().tmux;
+        tmux.create_session("cc-exited", dir.path(), Some("true"))
+            .await
+            .unwrap();
+        let mut dead = false;
+        for _ in 0..50 {
+            if tmux.is_pane_dead("cc-exited").await.unwrap() {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(dead, "the pane's program never exited");
+        let exited =
+            seed_session_for_tmux(&svc, &dir, "cc-exited", SessionStatus::Running, false).await;
+        let vanished =
+            seed_session_for_tmux(&svc, &dir, "cc-vanished", SessionStatus::Running, false).await;
+
+        for (sid, text) in [
+            (exited, "hello"),
+            (exited, "two\nlines"),
+            (vanished, "hello"),
+        ] {
+            let err = svc.send_message(&sid, text).await.unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::error::Error::Session(SessionError::AgentNotRunning { .. })
+                ),
+                "{text:?}: {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("task's agent is no longer running"),
+                "{err}"
+            );
+        }
+        let _ = tmux.kill_session("cc-exited").await;
     }
 
     /// A caller dropped mid-delivery (an HTTP request cancelled, an MCP call

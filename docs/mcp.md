@@ -76,7 +76,11 @@ raw keys.
   submits. That needs the agent to have asked for bracketed paste, which agent
   TUIs do; a multi-line or tabbed message to a program that has not is refused
   ("… does not accept pasted text …; send it as one line") before anything is
-  typed. A stopped session is answered with a suggestion to restart it.
+  typed. A stopped session is answered with a suggestion to restart it, and so
+  is one whose agent has exited (its pane is still open but nothing reads it).
+- **Agents only.** `send_message` types only into a recognised agent (Claude
+  Code, Codex, OpenCode, Oh My Pi, Muse Code). A session running a shell or any
+  other program is refused, since a shell would run the message as a command.
 - **Annotated for confirmation.** All four carry `readOnlyHint: false` and
   `openWorldHint: false`; `restart_session` and `kill_session` also carry
   `destructiveHint: true`. Clients such as Claude use these to ask you before
@@ -205,7 +209,11 @@ claude mcp add --transport http commander http://127.0.0.1:7880/mcp \
   that far. It still cannot delete a session, choose a program or pass it
   flags, change config, or attach: the prompt is placed after `--` on the
   agent's command line, so even text that looks like a flag is the prompt, and
-  a prompt starting with `-` is refused besides.
+  a prompt starting with `-` is refused besides. Messages only go to
+  recognised agents: a session whose program is a shell, or anything else this
+  build does not recognise as an agent, is refused one, on this machine and
+  through `POST /api/sessions/{id}/message` on a remote alike, so the token
+  cannot run a command by typing it into a shell.
 - **Text-only is not containment.** The write tools refuse key presses, a
   message starting with `!` or `/`, and invisible characters that change how text
   reads, but what they

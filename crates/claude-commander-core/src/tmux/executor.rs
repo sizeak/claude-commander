@@ -33,6 +33,20 @@ const MAX_MODE_EXITS: usize = 4;
 /// sends.
 const MESSAGE_PLACEHOLDER: &str = "<message>";
 
+/// Whether a session's pane can take input, from
+/// [`TmuxExecutor::ready_for_input`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneReadiness {
+    /// Nothing is running to read it: the pane's program has exited (panes
+    /// are kept with `remain-on-exit`, so a dead one lingers, and tmux drops
+    /// keys sent to it without an error), or the session itself is gone.
+    Gone,
+    /// The pane is out of every mode and its program is running.
+    /// `bracketed_paste` is whether that program has asked for bracketed
+    /// paste.
+    Ready { bracketed_paste: bool },
+}
+
 /// Tries [`TmuxExecutor::execute_past_server_exit`] makes when it catches the
 /// tmux server mid-shutdown, and the pause between them. A server exits within
 /// milliseconds of losing its last session, so 10 × 50ms is ample.
@@ -370,8 +384,18 @@ impl TmuxExecutor {
         Ok(())
     }
 
-    /// Make the target's pane ready to receive text, and report whether its
-    /// program has asked for bracketed paste.
+    /// Make the target's pane ready to receive text, and report whether
+    /// anything is running there to receive it ([`PaneReadiness`]) and whether
+    /// that program has asked for bracketed paste.
+    ///
+    /// A pane whose program has exited is [`PaneReadiness::Gone`]: sessions keep
+    /// their panes with `remain-on-exit`, and tmux drops keys sent to a dead
+    /// pane with exit status 0, so typing into one would look delivered. So
+    /// is a session that no longer exists. `#{pane_dead}` (tmux(1) 3.7c
+    /// FORMATS: "1 if pane is dead") is read in the same `display-message` as
+    /// the rest; checked against a pane whose program had exited, which reads
+    /// `1 0 1` for `#{pane_dead} #{pane_in_mode} #{bracket_paste_flag}` while
+    /// `send-keys -l` to it exits 0 and delivers nothing.
     ///
     /// Takes the pane out of every mode it is in — copy mode (someone
     /// scrolled back), a tree chooser, view mode — so that keys sent to it
@@ -386,18 +410,36 @@ impl TmuxExecutor {
     ///
     /// The paste flag (`#{bracket_paste_flag}`, tmux(1) 3.7c FORMATS: "Pane
     /// bracketed paste flag") is read in the same `display-message` as the
-    /// mode count, so a pane in no mode costs one round trip. Only when it is
-    /// set does [`Self::paste_text`] bracket what it pastes; otherwise each
-    /// pasted newline reaches the program as Enter.
-    pub async fn ready_for_input(&self, session_name: &str) -> Result<bool> {
+    /// mode count, so a live pane in no mode costs one round trip. Only when
+    /// it is set does [`Self::paste_text`] bracket what it pastes; otherwise
+    /// each pasted newline reaches the program as Enter.
+    pub async fn ready_for_input(&self, session_name: &str) -> Result<PaneReadiness> {
+        match self.leave_modes(session_name).await {
+            Err(e) if error_means_session_absent(&e) => Ok(PaneReadiness::Gone),
+            result => result,
+        }
+    }
+
+    /// [`Self::ready_for_input`]'s body; a session that is not there fails
+    /// here as tmux's "can't find session".
+    async fn leave_modes(&self, session_name: &str) -> Result<PaneReadiness> {
         let target = exact_target(session_name);
         let target = target.as_str();
         for _ in 0..MAX_MODE_EXITS {
             let shown = self
-                .display_format(session_name, "#{pane_in_mode} #{bracket_paste_flag}")
+                .display_format(
+                    session_name,
+                    "#{pane_dead} #{pane_in_mode} #{bracket_paste_flag}",
+                )
                 .await?;
-            if let Some(("0", flag)) = shown.trim().split_once(' ') {
-                return Ok(flag == "1");
+            match shown.split_whitespace().collect::<Vec<_>>()[..] {
+                ["1", ..] => return Ok(PaneReadiness::Gone),
+                [_, "0", flag] => {
+                    return Ok(PaneReadiness::Ready {
+                        bracketed_paste: flag == "1",
+                    });
+                }
+                _ => {}
             }
             if self
                 .execute(&["copy-mode", "-q", "-t", target])
@@ -663,6 +705,16 @@ fn stderr_means_session_absent(stderr: &str) -> bool {
     s.contains("error connecting to") && s.contains("no such file")
 }
 
+/// Whether `err` is a tmux command that failed because its session does not
+/// exist ([`stderr_means_session_absent`]).
+pub(crate) fn error_means_session_absent(err: &crate::error::Error) -> bool {
+    matches!(
+        err,
+        crate::error::Error::Tmux(TmuxError::CommandFailed { stderr, .. })
+            if stderr_means_session_absent(stderr)
+    )
+}
+
 /// Whether a failed tmux command's stderr says the server it connected to
 /// went away mid-command — what a client sees when it reaches a server that is
 /// shutting down after losing its last session.
@@ -882,7 +934,10 @@ mod tests {
         assert!(tmux.send_keys_literal("cc-x", "hi").await.is_err());
         assert!(tmux.paste_text("cc-x", "a\nb").await.is_err());
         assert!(tmux.send_keys("cc-x", "Enter").await.is_err());
-        assert!(tmux.ready_for_input("cc-x").await.is_err());
+        assert_eq!(
+            tmux.ready_for_input("cc-x").await.unwrap(),
+            PaneReadiness::Gone
+        );
         assert!(tmux.is_pane_dead("cc-x").await.is_err());
         assert!(tmux.capture_pane("cc-x", None, None).await.is_err());
         assert!(tmux.kill_session("cc-x").await.is_err());
@@ -891,6 +946,33 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&shell).unwrap_or_default(), "");
         assert!(tmux.session_exists("cc-x-sh").await.unwrap());
         tmux.kill_session("cc-x-sh").await.unwrap();
+    }
+
+    /// A pane whose program has exited stays (`remain-on-exit`), and tmux
+    /// drops what is typed into it without failing, so it must read as
+    /// [`PaneReadiness::Gone`] rather than ready — or a message to it would be
+    /// reported as delivered.
+    #[tokio::test]
+    async fn a_dead_pane_is_not_ready_for_input() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tmux = test_pane::isolated(dir.path());
+        tmux.create_session("cc-dead", dir.path(), Some("true"))
+            .await
+            .unwrap();
+        let mut dead = false;
+        for _ in 0..50 {
+            if tmux.is_pane_dead("cc-dead").await.unwrap() {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(dead, "the pane's program never exited");
+        assert_eq!(
+            tmux.ready_for_input("cc-dead").await.unwrap(),
+            PaneReadiness::Gone
+        );
+        tmux.kill_session("cc-dead").await.unwrap();
     }
 
     /// A text-carrying command that fails says which command failed, but

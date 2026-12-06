@@ -1821,6 +1821,46 @@ mod session_write_timeout_tests {
         assert!(matches!(bare, ClientError::Unsupported), "{bare:?}");
     }
 
+    /// A message the session refuses — a 400 for a program that is not an
+    /// agent, a 409 for an agent that has exited — is an `InvalidRequest`
+    /// carrying the server's sentence: a definite refusal, never the
+    /// `TimedOut` a relaying caller answers as "may still have happened".
+    /// Loopback only.
+    #[tokio::test]
+    async fn a_refused_message_is_an_invalid_request_with_the_reason() {
+        for (status, why) in [
+            (
+                StatusCode::BAD_REQUEST,
+                "s isn't running a recognised agent",
+            ),
+            (StatusCode::CONFLICT, "s's agent is no longer running"),
+        ] {
+            let app = Router::new().route(
+                "/api/sessions/{id}/message",
+                post(move || async move {
+                    (
+                        status,
+                        Json(serde_json::json!({ "error": { "kind": "session", "message": why } })),
+                    )
+                }),
+            );
+            let served = crate::test_server::serve(app).await;
+            let err = RemoteClient::new(RemoteServerSpec {
+                name: "refuses".into(),
+                base_url: format!("http://{}", served.addr),
+                token: None,
+            })
+            .unwrap()
+            .send_message(SessionId::new(), "hello".into())
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(&err, ClientError::InvalidRequest(m) if m == why),
+                "{status}: {err:?}"
+            );
+        }
+    }
+
     /// The write budgets are the waits the protocol states, so a relaying
     /// caller's "did not answer within …" names the time this client gave.
     #[test]
