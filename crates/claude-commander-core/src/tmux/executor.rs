@@ -183,7 +183,7 @@ impl TmuxExecutor {
         // exited unexpectedly" rather than an answer. Pinned by the integration
         // test `probing_the_only_session_survives_server_shutdown`.
         let result = self
-            .execute_past_server_exit(&["has-session", "-t", session_name])
+            .execute_past_server_exit(&["has-session", "-t", &exact_target(session_name)])
             .await;
         match result {
             Ok(_) => Ok(true),
@@ -271,12 +271,13 @@ impl TmuxExecutor {
         // `recreating_the_only_session_survives_server_shutdown`.
         self.execute_past_server_exit(&args).await?;
 
+        let target = exact_target(session_name);
         // Enable mouse support so scroll wheel enters copy mode for scrollback
-        self.execute(&["set-option", "-t", session_name, "mouse", "on"])
+        self.execute(&["set-option", "-t", &target, "mouse", "on"])
             .await?;
 
         // Increase scrollback buffer for long Claude sessions
-        self.execute(&["set-option", "-t", session_name, "history-limit", "50000"])
+        self.execute(&["set-option", "-t", &target, "history-limit", "50000"])
             .await?;
 
         Ok(())
@@ -284,7 +285,8 @@ impl TmuxExecutor {
 
     /// Kill a tmux session
     pub async fn kill_session(&self, session_name: &str) -> Result<()> {
-        self.execute(&["kill-session", "-t", session_name]).await?;
+        self.execute(&["kill-session", "-t", &exact_target(session_name)])
+            .await?;
         Ok(())
     }
 
@@ -300,7 +302,13 @@ impl TmuxExecutor {
     /// Check if a pane is dead (program has exited)
     pub async fn is_pane_dead(&self, session_name: &str) -> Result<bool> {
         let output = self
-            .execute(&["list-panes", "-t", session_name, "-F", "#{pane_dead}"])
+            .execute(&[
+                "list-panes",
+                "-t",
+                &exact_target(session_name),
+                "-F",
+                "#{pane_dead}",
+            ])
             .await?;
 
         // Returns "1" if pane is dead, "0" if alive
@@ -318,7 +326,7 @@ impl TmuxExecutor {
                 "display-message",
                 "-p",
                 "-t",
-                session_name,
+                &exact_target(session_name),
                 "#{session_attached}",
             ])
             .await?;
@@ -327,7 +335,7 @@ impl TmuxExecutor {
 
     /// Send keys to a tmux session
     pub async fn send_keys(&self, session_name: &str, keys: &str) -> Result<()> {
-        self.execute(&["send-keys", "-t", session_name, keys])
+        self.execute(&["send-keys", "-t", &exact_target(session_name), keys])
             .await?;
         Ok(())
     }
@@ -344,7 +352,9 @@ impl TmuxExecutor {
     /// with `choose-tree` opened over it, which reads 2 and then 0. Where `-q`
     /// is refused, `send-keys -X cancel` leaves one copy mode at a time, so
     /// the count is re-read each round.
-    pub async fn leave_modes(&self, target: &str) -> Result<()> {
+    pub async fn leave_modes(&self, session_name: &str) -> Result<()> {
+        let target = exact_target(session_name);
+        let target = target.as_str();
         for _ in 0..MAX_MODE_EXITS {
             let modes = self
                 .execute(&["display-message", "-p", "-t", target, "#{pane_in_mode}"])
@@ -377,8 +387,15 @@ impl TmuxExecutor {
     /// the Claude prompt; deliberately sends no Enter.
     pub async fn send_keys_literal(&self, session_name: &str, text: &str) -> Result<()> {
         let text = protect_trailing_semicolon(text);
-        self.execute(&["send-keys", "-t", session_name, "-l", "--", &text])
-            .await?;
+        self.execute(&[
+            "send-keys",
+            "-t",
+            &exact_target(session_name),
+            "-l",
+            "--",
+            &text,
+        ])
+        .await?;
         Ok(())
     }
 
@@ -408,7 +425,7 @@ impl TmuxExecutor {
                 "-b",
                 &buffer,
                 "-t",
-                session_name,
+                &exact_target(session_name),
             ])
             .await;
         if pasted.is_err() {
@@ -437,9 +454,10 @@ impl TmuxExecutor {
             ("window-status-current-format", ""),
         ];
 
+        let target = exact_target(session_name);
         for (key, value) in options {
             if let Err(e) = self
-                .execute(&["set-option", "-t", session_name, key, value])
+                .execute(&["set-option", "-t", &target, key, value])
                 .await
             {
                 warn!(
@@ -458,7 +476,8 @@ impl TmuxExecutor {
         end_line: Option<i32>,
     ) -> Result<String> {
         // -p: output to stdout, -e: include escape sequences (ANSI colors)
-        let mut args = vec!["capture-pane", "-t", session_name, "-p", "-e"];
+        let target = exact_target(session_name);
+        let mut args = vec!["capture-pane", "-t", &target, "-p", "-e"];
 
         let start_str;
         let end_str;
@@ -477,6 +496,31 @@ impl TmuxExecutor {
 
         self.execute(&args).await
     }
+}
+
+/// The `-t` target that names exactly the tmux session `session_name` — and,
+/// for a command that targets a window or pane, that session's current window
+/// and its active pane.
+///
+/// A bare `-t name` is not exact. tmux(1) 3.7c, "target-session", tries a
+/// name "as, in order: … An exact name of a session … The start of a session
+/// name … A glob(7) pattern", and "If the session name is prefixed with an
+/// ‘=’, only an exact match is accepted". So with `cc-abcd1234` gone, `-t
+/// cc-abcd1234` resolves to its shell `cc-abcd1234-sh`, and a message meant
+/// for the agent lands there. The trailing `:` makes it a session with an
+/// empty window part — the form a window or pane target takes ("in the form
+/// session:window"; "If the pane index is omitted, the currently active
+/// pane"); a bare `=name` there is read as a *window* name instead. Checked
+/// on an isolated tmux 3.7c server, with only `cc-x-sh` alive: `-t =cc-x:`
+/// is refused ("can't find session: cc-x") by has-session, list-panes and the
+/// rest, where `-t cc-x` reaches `cc-x-sh`; and `-t =cc-x-sh:` works for every
+/// command used here (has-session, kill-session, set-option, list-panes,
+/// display-message, send-keys, copy-mode, paste-buffer, capture-pane,
+/// resize-window, list-clients). Pinned by
+/// `a_missing_session_never_resolves_to_its_shell`. `display-message` alone
+/// does not fail on a missing target: it prints an empty line.
+pub fn exact_target(session_name: &str) -> String {
+    format!("={session_name}:")
 }
 
 /// `s` made safe inside a single-quoted shell word: each `'` closes the
@@ -783,6 +827,32 @@ mod tests {
         assert_eq!(test_pane::received(&pasted, expected.len()).await, expected);
         tmux.kill_session("cc-typed").await.unwrap();
         tmux.kill_session("cc-pasted").await.unwrap();
+    }
+
+    /// A session's shell is `<name>-sh`, and tmux resolves a bare `-t name`
+    /// by prefix when no session is named exactly that — so with the agent's
+    /// session gone and its shell alive, a message would be typed into the
+    /// shell and a probe would report the agent alive. Every command targets
+    /// the exact name instead.
+    #[tokio::test]
+    async fn a_missing_session_never_resolves_to_its_shell() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tmux = test_pane::isolated(dir.path());
+        let shell = test_pane::start_recorder(&tmux, dir.path(), "cc-x-sh").await;
+
+        assert!(!tmux.session_exists("cc-x").await.unwrap());
+        assert!(tmux.send_keys_literal("cc-x", "hi").await.is_err());
+        assert!(tmux.paste_text("cc-x", "a\nb").await.is_err());
+        assert!(tmux.send_keys("cc-x", "Enter").await.is_err());
+        assert!(tmux.leave_modes("cc-x").await.is_err());
+        assert!(tmux.is_pane_dead("cc-x").await.is_err());
+        assert!(tmux.capture_pane("cc-x", None, None).await.is_err());
+        assert!(tmux.kill_session("cc-x").await.is_err());
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(std::fs::read_to_string(&shell).unwrap_or_default(), "");
+        assert!(tmux.session_exists("cc-x-sh").await.unwrap());
+        tmux.kill_session("cc-x-sh").await.unwrap();
     }
 
     /// The recorder's output path is quoted, so a directory with a space and

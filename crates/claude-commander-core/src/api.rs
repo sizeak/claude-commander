@@ -4196,7 +4196,8 @@ async fn capture_pane(
     if !executor.session_exists(tmux_name).await? {
         return Ok(None);
     }
-    let mut args = vec!["capture-pane", "-t", tmux_name, "-p"];
+    let target = crate::tmux::exact_target(tmux_name);
+    let mut args = vec!["capture-pane", "-t", &target, "-p"];
     let lines_arg;
     if let Some(n) = lines {
         lines_arg = format!("-{}", n);

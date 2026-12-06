@@ -104,7 +104,7 @@ impl AgentStateDetector {
             .execute(&[
                 "display-message",
                 "-t",
-                tmux_session_name,
+                &super::exact_target(tmux_session_name),
                 "-p",
                 "#{pane_title}",
             ])
@@ -114,7 +114,12 @@ impl AgentStateDetector {
     /// Capture visible pane content (no scrollback, no ANSI escapes).
     async fn capture_visible_pane(&self, tmux_session_name: &str) -> Result<String> {
         self.executor
-            .execute(&["capture-pane", "-t", tmux_session_name, "-p"])
+            .execute(&[
+                "capture-pane",
+                "-t",
+                &super::exact_target(tmux_session_name),
+                "-p",
+            ])
             .await
     }
 

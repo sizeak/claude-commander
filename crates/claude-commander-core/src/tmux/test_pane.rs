@@ -25,7 +25,13 @@ pub(crate) async fn start_recorder(tmux: &TmuxExecutor, dir: &Path, name: &str) 
         .expect("the isolated tmux server should accept a new session");
     for _ in 0..50 {
         let flag = tmux
-            .execute(&["display-message", "-p", "-t", name, "#{bracket_paste_flag}"])
+            .execute(&[
+                "display-message",
+                "-p",
+                "-t",
+                &super::exact_target(name),
+                "#{bracket_paste_flag}",
+            ])
             .await
             .unwrap();
         if flag.trim() == "1" {
