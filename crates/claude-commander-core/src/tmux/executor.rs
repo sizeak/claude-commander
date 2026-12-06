@@ -29,6 +29,10 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 /// which leaves one at a time.
 const MAX_MODE_EXITS: usize = 4;
 
+/// What [`TmuxExecutor::execute_with_text`] records in place of the text it
+/// sends.
+const MESSAGE_PLACEHOLDER: &str = "<message>";
+
 /// Tries [`TmuxExecutor::execute_past_server_exit`] makes when it catches the
 /// tmux server mid-shutdown, and the pause between them. A server exits within
 /// milliseconds of losing its last session, so 10 × 50ms is ample.
@@ -107,8 +111,27 @@ impl TmuxExecutor {
     }
 
     /// Execute a tmux command and return its output
-    #[instrument(skip(self), fields(args = ?args))]
     pub async fn execute(&self, args: &[&str]) -> Result<String> {
+        self.run(args, args).await
+    }
+
+    /// [`Self::execute`] for a command whose last argument is text meant for
+    /// a pane (a message, which may be a pasted secret). The text is left out
+    /// of everything recorded about the command — the error's `command` and
+    /// the tracing span's `args` — and [`MESSAGE_PLACEHOLDER`] stands in for
+    /// it, so a failed delivery never reads the message back.
+    async fn execute_with_text(&self, args: &[&str]) -> Result<String> {
+        let shown: Vec<&str> = match args.split_last() {
+            Some((_, head)) => head.iter().copied().chain([MESSAGE_PLACEHOLDER]).collect(),
+            None => Vec::new(),
+        };
+        self.run(args, &shown).await
+    }
+
+    /// Run `tmux args`, recording it as `tmux shown` in its span and in any
+    /// error it returns.
+    #[instrument(skip_all, fields(args = ?shown))]
+    async fn run(&self, args: &[&str], shown: &[&str]) -> Result<String> {
         // Acquire semaphore permit
         let _permit = self
             .semaphore
@@ -133,7 +156,7 @@ impl TmuxExecutor {
                 } else {
                     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
                     Err(TmuxError::CommandFailed {
-                        command: format!("tmux {}", args.join(" ")),
+                        command: format!("tmux {}", shown.join(" ")),
                         stderr,
                     }
                     .into())
@@ -142,7 +165,7 @@ impl TmuxExecutor {
             Ok(Err(e)) => {
                 warn!("tmux command failed to execute: {}", e);
                 Err(TmuxError::ExecFailed {
-                    command: format!("tmux {}", args.join(" ")),
+                    command: format!("tmux {}", shown.join(" ")),
                     reason: e.to_string(),
                 }
                 .into())
@@ -401,7 +424,7 @@ impl TmuxExecutor {
     /// the Claude prompt; deliberately sends no Enter.
     pub async fn send_keys_literal(&self, session_name: &str, text: &str) -> Result<()> {
         let text = protect_trailing_semicolon(text);
-        self.execute(&[
+        self.execute_with_text(&[
             "send-keys",
             "-t",
             &exact_target(session_name),
@@ -429,7 +452,7 @@ impl TmuxExecutor {
     pub async fn paste_text(&self, session_name: &str, text: &str) -> Result<()> {
         let buffer = format!("cc-paste-{}", uuid::Uuid::new_v4().simple());
         let text = protect_trailing_semicolon(text);
-        self.execute(&["set-buffer", "-b", &buffer, "--", &text])
+        self.execute_with_text(&["set-buffer", "-b", &buffer, "--", &text])
             .await?;
         let pasted = self
             .execute(&[
@@ -868,6 +891,27 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&shell).unwrap_or_default(), "");
         assert!(tmux.session_exists("cc-x-sh").await.unwrap());
         tmux.kill_session("cc-x-sh").await.unwrap();
+    }
+
+    /// A text-carrying command that fails says which command failed, but
+    /// never with the text in it: a message can be a pasted secret, and the
+    /// error reaches an HTTP body, an MCP answer and the logs.
+    #[tokio::test]
+    async fn a_failed_text_send_does_not_carry_the_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // No server has started on this socket dir, so every command fails.
+        let tmux = test_pane::isolated(dir.path());
+        let secret = "sk-secret-token-1234";
+        for err in [
+            tmux.send_keys_literal("cc-none", secret).await.unwrap_err(),
+            tmux.paste_text("cc-none", &format!("{secret}\nmore"))
+                .await
+                .unwrap_err(),
+        ] {
+            let shown = format!("{err} {err:?}");
+            assert!(!shown.contains(secret), "{shown}");
+            assert!(shown.contains(MESSAGE_PLACEHOLDER), "{shown}");
+        }
     }
 
     /// The recorder's output path is quoted, so a directory with a space and
