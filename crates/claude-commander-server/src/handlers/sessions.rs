@@ -723,6 +723,35 @@ mod tests {
         assert_eq!(status, 404);
     }
 
+    /// `POST /sessions` holds the title to the shared title rule
+    /// (`claude_commander_protocol::title`): an empty, over-long, multi-line or
+    /// bidi-override title is a 400 whose message says what is wrong, before
+    /// any tmux or git work, and creates nothing. The project path need not
+    /// exist — the check comes first.
+    #[tokio::test]
+    async fn create_refuses_a_bad_title_with_400() {
+        let dir = TempDir::new().unwrap();
+        let state = test_state(&dir);
+        let router = router(state.clone());
+        let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+        for (title, says) in [
+            ("   ", "The title is empty"),
+            (long.as_str(), "The title is too long (101 characters"),
+            ("one\ntwo", "The title contains a control character"),
+            ("esc\x1b[2J", "The title contains a control character"),
+            ("evil\u{202E}txt", "U+202E"),
+        ] {
+            let body = serde_json::json!({ "project_path": "/nonexistent/repo", "title": title });
+            let (status, body) = post_json(router.clone(), "/sessions", body).await;
+            let text = String::from_utf8_lossy(&body);
+            assert_eq!(status, 400, "{title:?}: {text}");
+            let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let message = value["error"]["message"].as_str().unwrap();
+            assert!(message.contains(says), "{title:?}: {message}");
+        }
+        assert!(state.service.list_sessions(true).await.unwrap().is_empty());
+    }
+
     /// A rename PATCH with an empty title is a 400 (from the service guard).
     #[tokio::test]
     async fn patch_rename_empty_title_is_400() {

@@ -627,7 +627,13 @@ impl RemoteClient {
     // timeout here is ClientError::TimedOut, which it answers with "may
     // still have happened" rather than as a failure to retry.
 
+    /// Create a session (`POST /sessions`). The title is checked against the
+    /// shared contract ([`claude_commander_protocol::title::normalize_title`])
+    /// first, so a refused one is a local [`ClientError::InvalidRequest`]
+    /// without a round trip; the server checks it again.
     pub async fn create_session(&self, opts: CreateSessionOpts) -> ClientResult<SessionId> {
+        claude_commander_protocol::title::normalize_title(&opts.title)
+            .map_err(|e| ClientError::InvalidRequest(e.to_string()))?;
         let env: CreatedId<SessionId> = self
             .post_json_within(
                 self.endpoint(&["sessions"]),
@@ -1497,6 +1503,39 @@ mod tests {
             ),
             other => panic!("expected a local InvalidRequest, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn create_session_rejects_a_refused_title_without_a_request() {
+        let opts = |title: &str| CreateSessionOpts {
+            project_path: "/repo".into(),
+            title: title.into(),
+            program: None,
+            initial_prompt: None,
+            effort: None,
+            mode: None,
+            model: None,
+            base_branch: None,
+            section: None,
+            stack_parent: None,
+        };
+        let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+        for title in ["  ", "one\ntwo", "a\u{202E}b", long.as_str()] {
+            let err = unreachable_client()
+                .create_session(opts(title))
+                .await
+                .expect_err("a refused title must not be sent");
+            assert!(
+                matches!(&err, ClientError::InvalidRequest(m) if m.starts_with("The title")),
+                "{title:?}: expected a local InvalidRequest, got {err:?}"
+            );
+        }
+        // A plain title goes to the wire (nothing listens, so it fails there).
+        let err = unreachable_client()
+            .create_session(opts("fix auth"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
     }
 
     #[tokio::test]

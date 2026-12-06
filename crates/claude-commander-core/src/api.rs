@@ -1273,7 +1273,12 @@ impl CommanderService {
 
     // -- Mutations --
 
+    /// Create a session from `opts`. Its title must meet the shared title rule
+    /// ([`normalize_title`](claude_commander_protocol::title::normalize_title)),
+    /// checked before anything else so a refused one touches no tmux or git,
+    /// and is stored trimmed.
     pub async fn create_session(&self, opts: CreateSessionOpts) -> Result<SessionId> {
+        let title = claude_commander_protocol::title::normalize_title(&opts.title)?;
         self.telemetry.feature("session.create");
         // One provider governs this entire create, including a stacked
         // session's eventual launch prompt after the awaited setup steps.
@@ -1307,7 +1312,7 @@ impl CommanderService {
 
         let session_id = self
             .manager
-            .prepare_session(&project_id, opts.title, Some(program), None)
+            .prepare_session(&project_id, title, Some(program), None)
             .await?;
 
         if let Some(section) = &opts.section {

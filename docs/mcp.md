@@ -70,8 +70,13 @@ raw keys.
   it, is refused on any line. So are bidi override and isolate
   characters and the Unicode line and paragraph separators. A bare number is
   allowed, so a numbered prompt can still be answered. `create_session`'s prompt
-  follows the same rules and also may not start with `-`, and its `title` must
-  be one line of at most 100 characters. A multi-line message is delivered as one bracketed
+  follows the same rules and also may not start with `-`. Its `title` must be
+  one line of at most 100 characters, with no control or bidi characters —
+  the rule every session create follows, not just this tool's: `POST
+  /api/sessions` answers a title that breaks it with a 400 saying why, so
+  the web page, the app, the TUI and the CLI are all held to it, and so is a
+  session started on a remote server of this version or later. (Renaming a
+  session afterwards is not yet held to it.) A multi-line message is delivered as one bracketed
   paste, so its line breaks are line breaks in the agent's input rather than early
   submits. That needs the agent to have asked for bracketed paste, which agent
   TUIs do; a multi-line or tabbed message to a program that has not is refused

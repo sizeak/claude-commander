@@ -6163,6 +6163,47 @@ async fn checkout_branch_submits_against_remote_backend() {
 }
 
 #[tokio::test]
+async fn checkout_of_a_long_branch_fits_the_title_but_keeps_the_branch() {
+    // A session started from an existing branch is titled with the branch's
+    // name, but git allows names past the shared title limit that
+    // `create_session` enforces. The title is cut to fit; the branch checked
+    // out is still the whole name.
+    let (remote_snap, _sid, remote_pid) = snapshot_with_one_session();
+    let mut app = build_app_with_mock_remotes(vec![("buildbox", remote_snap)]);
+    app.bootstrap_backend_views().await;
+    app.refresh_backend_view(BackendId(1)).await;
+
+    let max = claude_commander_protocol::title::MAX_TITLE_CHARS;
+    let branch = format!("renovate/{}", "x".repeat(max));
+    app.start_checkout_session(remote_pid, branch.clone()).await;
+
+    let mock = app
+        .backend(BackendId(1))
+        .unwrap()
+        .backend
+        .as_any()
+        .downcast_ref::<MockBackend>()
+        .unwrap();
+    let mut created = None;
+    for _ in 0..50 {
+        if let Some(opts) = mock.created_sessions().into_iter().next() {
+            created = Some(opts);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let created = created.expect("create must be spawned");
+    assert!(
+        claude_commander_protocol::title::normalize_title(&created.title).is_ok(),
+        "title must pass the shared rule: {:?}",
+        created.title
+    );
+    assert_eq!(created.title.chars().count(), max);
+    assert!(branch.starts_with(&created.title));
+    assert_eq!(created.base_branch.as_deref(), Some(branch.as_str()));
+}
+
+#[tokio::test]
 async fn delete_merged_pr_sessions_sweeps_remote_backends() {
     // A merged-PR session living on a remote backend must be swept by the bulk
     // "Delete merged-PR sessions" command — candidates come from every backend

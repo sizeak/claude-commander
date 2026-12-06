@@ -108,7 +108,7 @@ fn line_starts(line: usize) -> String {
 
 /// The rest of the sentence refusing the character `code` (one
 /// [`directional_formatting`] found), after "The message" — or "The title",
-/// for a caller's own text rules.
+/// for the session title's rule ([`crate::title`]).
 pub fn directional(code: u32) -> String {
     format!(
         "contains U+{code:04X}, an invisible character that changes how text is displayed. Send it without one."
@@ -116,8 +116,8 @@ pub fn directional(code: u32) -> String {
 }
 
 /// The first bidi embedding, override or isolate, or Unicode line or
-/// paragraph separator, in `text`. Public so a caller's own text rules (the
-/// MCP session title) refuse the same set.
+/// paragraph separator, in `text`. Public so the session title's rule
+/// ([`crate::title`]) refuses the same set.
 pub fn directional_formatting(text: &str) -> Option<char> {
     text.chars().find(|c| {
         matches!(

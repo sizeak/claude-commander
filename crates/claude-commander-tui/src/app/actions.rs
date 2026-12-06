@@ -1324,17 +1324,20 @@ impl App {
             return;
         };
 
-        // Use the branch name verbatim as the session title. This keeps
+        // Use the branch name as the session title. This keeps
         // `display_branch` from rendering a redundant `[branch]` annotation
         // in the list (it short-circuits on exact title == branch match)
         // and the worktree directory still comes out sensibly because
-        // `sanitize_name` handles slashes and special chars. `base_branch`
-        // forks the worktree from the existing branch.
+        // `sanitize_name` handles slashes and special chars. A name past the
+        // shared title limit (git allows one; Renovate and Dependabot make
+        // them) is cut to fit, or `create_session` would refuse it; the
+        // list then annotates the full branch. `base_branch` forks the
+        // worktree from the existing branch, whole.
         self.spawn_create_session(
             backend_id,
             claude_commander_core::api::CreateSessionOpts {
                 project_path,
-                title: branch_name.clone(),
+                title: claude_commander_protocol::title::fit_title(&branch_name).to_string(),
                 program: None,
                 initial_prompt: None,
                 effort: None,

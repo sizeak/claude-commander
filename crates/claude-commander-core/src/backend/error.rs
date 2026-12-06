@@ -103,6 +103,7 @@ impl From<CoreError> for BackendError {
                 | SessionError::InvalidProgram(_)
                 | SessionError::InvalidEdit(_)
                 | SessionError::InvalidMessage(_)
+                | SessionError::InvalidTitle(_)
                 | SessionError::PasteNotAccepted { .. }
                 | SessionError::NotAnAgent { .. }
                 | SessionError::AgentNotRunning { .. }
@@ -214,6 +215,13 @@ mod tests {
         assert!(matches!(
             BackendError::from(e),
             BackendError::InvalidRequest(_)
+        ));
+        // A refused title keeps its sentence, exactly as the server's 400
+        // reaches a remote client.
+        let e = CoreError::from(claude_commander_protocol::title::TitleRejection::Empty);
+        assert!(matches!(
+            BackendError::from(e),
+            BackendError::InvalidRequest(m) if m == "Session error: The title is empty."
         ));
         // A message refused for the session's program or its exited agent
         // keeps its sentence, as the server's 400/409 does through a remote.
