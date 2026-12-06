@@ -76,7 +76,8 @@ raw keys.
   submits. That needs the agent to have asked for bracketed paste, which agent
   TUIs do; a multi-line or tabbed message to a program that has not is refused
   ("… does not accept pasted text …; send it as one line") before anything is
-  typed. A stopped session is answered with a suggestion to restart it, and so
+  typed. tmux older than 3.7 cannot report whether an agent asked, so there
+  every multi-line or tabbed message is refused; one-line messages still go. A stopped session is answered with a suggestion to restart it, and so
   is one whose agent has exited (its pane is still open but nothing reads it).
 - **Agents only.** `send_message` types only into a recognised agent (Claude
   Code, Codex, OpenCode, Oh My Pi, Muse Code). A session running a shell or any
@@ -209,11 +210,15 @@ claude mcp add --transport http commander http://127.0.0.1:7880/mcp \
   that far. It still cannot delete a session, choose a program or pass it
   flags, change config, or attach: the prompt is placed after `--` on the
   agent's command line, so even text that looks like a flag is the prompt, and
-  a prompt starting with `-` is refused besides. Messages only go to
-  recognised agents: a session whose program is a shell, or anything else this
+  a prompt starting with `-` is refused besides. Messages are only sent to
+  sessions whose configured program is a recognised agent, and only while its
+  pane is live: a session configured to run a shell, or anything else this
   build does not recognise as an agent, is refused one, on this machine and
-  through `POST /api/sessions/{id}/message` on a remote alike, so the token
-  cannot run a command by typing it into a shell.
+  through `POST /api/sessions/{id}/message` on a remote alike. The check reads
+  the configured program's first word, not what is running in the pane, so a
+  program you configure to fall through to a shell when the agent exits (such
+  as `claude && exec bash`) is not protected: a message sent after the agent
+  exits is typed into that shell.
 - **Text-only is not containment.** The write tools refuse key presses, a
   message starting with `!` or `/`, and invisible characters that change how text
   reads, but what they
