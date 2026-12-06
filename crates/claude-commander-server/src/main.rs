@@ -150,10 +150,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let commander_enabled = config.commander_enabled;
     let mcp = config.mcp.clone();
     // The remote servers MCP also answers about, with
-    // `[mcp] include_remote_servers`.
+    // `[mcp] include_remote_servers`: on-demand clients, since the tools read
+    // a remote only when a call needs it, so no poller runs in between.
     let remotes = McpRemotes {
         servers: config.remote_servers.clone(),
-        factory: claude_commander_remote::RemoteBackend::factory(),
+        factory: claude_commander_remote::RemoteBackend::on_demand_factory(),
     };
     let service = CommanderService::for_cli(config, frontend())?;
     // Drive the same background loops the local TUI runs (agent-state polling,

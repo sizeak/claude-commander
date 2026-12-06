@@ -31,12 +31,12 @@ claude-commander-viewmodel = { path = "../claude-commander-viewmodel" }
 # so drop core's default `audio` feature and its ALSA-linked rodio/cpal/hound.
 claude-commander-core = { path = "../claude-commander-core", default-features = false }
 claude-commander-protocol = { path = "../claude-commander-protocol" }
-# The remote client, for the binary only (`src/main.rs`): it builds the
-# `[[remote_servers]]` backends MCP answers about with
-# `[mcp] include_remote_servers`, injected into the library as a factory exactly
-# as the TUI gets its own. The library never names it. A dev-dependency cycle
-# (claude-commander-remote's tests depend on this crate), which Cargo allows as
-# for test-support below.
+# The remote client. A normal dependency, so the library links it too, but
+# only the binary (`src/main.rs`) uses it: it builds the `[[remote_servers]]`
+# backends MCP answers about with `[mcp] include_remote_servers`, and injects
+# them into the library as a factory exactly as the TUI gets its own. No
+# library code names this crate. claude-commander-remote's tests depend on this
+# crate in turn, a dev-dependency cycle Cargo allows, as for test-support below.
 claude-commander-remote = { path = "../claude-commander-remote" }
 
 # Async runtime

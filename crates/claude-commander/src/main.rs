@@ -369,10 +369,12 @@ async fn main() -> Result<()> {
                     // The MCP listener builds its own clients for the remote
                     // servers (only with `[mcp] include_remote_servers`)
                     // rather than borrowing the tree's: those live inside
-                    // `App` and are replaced on a config reload.
+                    // `App` and are replaced on a config reload. On-demand
+                    // ones: the tools read a remote when a call needs it, so
+                    // no poller runs for it in between.
                     let remotes = claude_commander_server::embed::McpRemotes {
                         servers: config.remote_servers.clone(),
-                        factory: claude_commander_remote::RemoteBackend::factory(),
+                        factory: claude_commander_remote::RemoteBackend::on_demand_factory(),
                     };
                     let (guard, status) = serve::start(app.service_handle(), plan, remotes).await;
                     app.set_embedded_server(status);
