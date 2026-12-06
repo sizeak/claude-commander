@@ -184,7 +184,7 @@ fn ambiguous_sessions(
             .collect::<Vec<_>>()
     };
     let (names, ask) = if shares(|a, b| a.title == b.title && a.branch == b.branch) {
-        let id = |s: &SessionInfo| format!("id {}", &s.session_id.as_uuid().to_string()[..8]);
+        let id = |s: &SessionInfo| format!("id {}", s.session_id);
         (named_by(id), "the id")
     } else if shares(|a, b| a.title == b.title) {
         (named_by(|s| format!("branch {}", s.branch)), "the branch")
