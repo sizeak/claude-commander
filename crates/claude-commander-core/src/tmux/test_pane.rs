@@ -54,6 +54,21 @@ async fn start(tmux: &TmuxExecutor, dir: &Path, name: &str, bracketed: bool) -> 
     panic!("the recorder pane {name} never became ready");
 }
 
+/// Start the tmux session `name` whose program exits at once, and wait until
+/// its pane is dead — kept open by `remain-on-exit`, with nothing reading it.
+pub(crate) async fn start_exited(tmux: &TmuxExecutor, dir: &Path, name: &str) {
+    tmux.create_session(name, dir, Some("true"))
+        .await
+        .expect("the isolated tmux server should accept a new session");
+    for _ in 0..50 {
+        if tmux.is_pane_dead(name).await.unwrap() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("the pane {name}'s program never exited");
+}
+
 /// What the recorder writing to `out` has received once it holds at least
 /// `len` bytes (or after five seconds, whatever it holds then), as text.
 pub(crate) async fn received(out: &Path, len: usize) -> String {

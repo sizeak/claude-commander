@@ -3402,10 +3402,6 @@ impl App {
     }
 }
 
-/// A placeholder label for a freshly-added program that does not clash with any
-/// existing entry (`"New program"`, then `"New program 2"`, …). New entries are
-/// added to the working copy up front, so they need a unique default before the
-/// user renames them.
 /// The "MCP Write Tools" toggle's label.
 const MCP_WRITE_TOOLS: &str = "MCP Write Tools";
 
@@ -3422,6 +3418,10 @@ fn mcp_restart_label(key: ToggleKey) -> Option<&'static str> {
     }
 }
 
+/// A placeholder label for a freshly-added program that does not clash with any
+/// existing entry (`"New program"`, then `"New program 2"`, …). New entries are
+/// added to the working copy up front, so they need a unique default before the
+/// user renames them.
 fn unique_program_label(programs: &[claude_commander_core::config::ProgramEntry]) -> String {
     const BASE: &str = "New program";
     let taken = |label: &str| programs.iter().any(|p| p.label == label);

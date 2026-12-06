@@ -6374,18 +6374,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let svc = service(&dir);
         let tmux = &svc.session_manager().tmux;
-        tmux.create_session("cc-exited", dir.path(), Some("true"))
-            .await
-            .unwrap();
-        let mut dead = false;
-        for _ in 0..50 {
-            if tmux.is_pane_dead("cc-exited").await.unwrap() {
-                dead = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(dead, "the pane's program never exited");
+        crate::tmux::test_pane::start_exited(tmux, dir.path(), "cc-exited").await;
         let exited =
             seed_session_for_tmux(&svc, &dir, "cc-exited", SessionStatus::Running, false).await;
         let vanished =

@@ -956,18 +956,7 @@ mod tests {
     async fn a_dead_pane_is_not_ready_for_input() {
         let dir = tempfile::TempDir::new().unwrap();
         let tmux = test_pane::isolated(dir.path());
-        tmux.create_session("cc-dead", dir.path(), Some("true"))
-            .await
-            .unwrap();
-        let mut dead = false;
-        for _ in 0..50 {
-            if tmux.is_pane_dead("cc-dead").await.unwrap() {
-                dead = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(dead, "the pane's program never exited");
+        test_pane::start_exited(&tmux, dir.path(), "cc-dead").await;
         assert_eq!(
             tmux.ready_for_input("cc-dead").await.unwrap(),
             PaneReadiness::Gone
