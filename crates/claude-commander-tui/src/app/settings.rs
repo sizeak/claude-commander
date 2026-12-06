@@ -406,14 +406,14 @@ impl App {
                     // `"write"`, which serves the tools that send messages to
                     // and create, restart or stop sessions.
                     SettingsRow::toggle(
-                        "MCP Write Tools",
+                        MCP_WRITE_TOOLS,
                         self.config.mcp.access.allows_write(),
                         ToggleKey::McpWriteTools,
                     ),
                     // Extends the MCP token's reach to every remote server, so
                     // it is opt-in (docs/mcp.md, "Remote servers").
                     SettingsRow::toggle(
-                        "MCP Includes Remote Servers",
+                        MCP_INCLUDES_REMOTE_SERVERS,
                         self.config.mcp.include_remote_servers,
                         ToggleKey::McpIncludeRemoteServers,
                     ),
@@ -1907,7 +1907,17 @@ impl App {
                 };
             }
         }
-        self.persist_config();
+        if self.persist_config()
+            && let Some(label) = mcp_restart_label(key)
+        {
+            // The MCP listener builds its tools and backends once, when the
+            // server starts, so a running one keeps serving the old setting —
+            // which matters most when the edit revokes write access.
+            self.set_status_message(
+                format!("{label}: takes effect when the server next starts (restart to apply)"),
+                6,
+            );
+        }
     }
 
     /// Adopt edited `[server]` and `[mcp]` tables, unless together they break a
@@ -1965,9 +1975,11 @@ impl App {
     /// A rejected or unsaved write leaves the service's config untouched, so
     /// on failure the cache is reset to it — discarding the edit — and the
     /// user told, never only a log line.
-    pub(super) fn persist_config(&mut self) {
+    ///
+    /// Returns whether the edit was saved.
+    pub(super) fn persist_config(&mut self) -> bool {
         let Err(e) = self.service.update_config(self.config.clone()) else {
-            return;
+            return true;
         };
         warn!("Failed to save config: {}", e);
         self.sync_config_from_service();
@@ -1977,6 +1989,7 @@ impl App {
             format!("Failed to save settings: {e} (change not applied)"),
             Instant::now() + Duration::from_secs(10),
         ));
+        false
     }
 
     /// Switch the settings modal to the next (`forward`) or previous tab,
@@ -3393,6 +3406,22 @@ impl App {
 /// existing entry (`"New program"`, then `"New program 2"`, …). New entries are
 /// added to the working copy up front, so they need a unique default before the
 /// user renames them.
+/// The "MCP Write Tools" toggle's label.
+const MCP_WRITE_TOOLS: &str = "MCP Write Tools";
+
+/// The "MCP Includes Remote Servers" toggle's label.
+const MCP_INCLUDES_REMOTE_SERVERS: &str = "MCP Includes Remote Servers";
+
+/// The label of a toggle the running MCP listener only reads when the server
+/// starts, so a change to it needs a restart: `None` for any other toggle.
+fn mcp_restart_label(key: ToggleKey) -> Option<&'static str> {
+    match key {
+        ToggleKey::McpWriteTools => Some(MCP_WRITE_TOOLS),
+        ToggleKey::McpIncludeRemoteServers => Some(MCP_INCLUDES_REMOTE_SERVERS),
+        _ => None,
+    }
+}
+
 fn unique_program_label(programs: &[claude_commander_core::config::ProgramEntry]) -> String {
     const BASE: &str = "New program";
     let taken = |label: &str| programs.iter().any(|p| p.label == label);

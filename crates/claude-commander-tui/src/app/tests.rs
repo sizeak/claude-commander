@@ -1316,6 +1316,38 @@ fn mcp_include_remote_servers_toggle_round_trips_into_config() {
     assert!(!app.config.mcp.include_remote_servers);
 }
 
+/// The MCP listener reads `access` and `include_remote_servers` once, when
+/// the server starts, so flipping either says the change takes effect then —
+/// a revoked write access included. Other toggles say nothing of the kind.
+#[test]
+fn mcp_listener_toggles_say_they_take_effect_on_the_next_start() {
+    let mut app = make_test_app();
+    let status = |app: &App| app.ui_state.status_message.as_ref().map(|(m, _)| m.clone());
+    for (key, label) in [
+        (ToggleKey::McpWriteTools, "MCP Write Tools"),
+        (
+            ToggleKey::McpIncludeRemoteServers,
+            "MCP Includes Remote Servers",
+        ),
+    ] {
+        for value in [true, false] {
+            app.ui_state.status_message = None;
+            app.apply_bool_setting(key, value);
+            assert_eq!(
+                status(&app).as_deref(),
+                Some(
+                    format!("{label}: takes effect when the server next starts (restart to apply)")
+                        .as_str()
+                ),
+                "{key:?} = {value}"
+            );
+        }
+    }
+    app.ui_state.status_message = None;
+    app.apply_bool_setting(ToggleKey::RoundedBorders, false);
+    assert_eq!(status(&app), None);
+}
+
 /// Open the settings modal on `tab` with the `key` row selected and press
 /// Enter on it, returning what the text editor starts with.
 async fn open_settings_text_editor(
