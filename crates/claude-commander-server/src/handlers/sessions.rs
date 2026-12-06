@@ -415,13 +415,22 @@ mod tests {
         .await;
         assert_eq!(status, 404);
 
-        let (status, body) = post_json(
-            router.clone(),
-            &format!("/sessions/{}/message", id.as_uuid()),
-            msg("stop\u{3}"),
-        )
-        .await;
-        assert_eq!(status, 400, "{}", String::from_utf8_lossy(&body));
+        // A control character, a shell or slash command, and a bidi override
+        // are all the shared rules' refusals.
+        for refused in ["stop\u{3}", "!ls ~", "/clear", "a\u{202E}b"] {
+            let (status, body) = post_json(
+                router.clone(),
+                &format!("/sessions/{}/message", id.as_uuid()),
+                msg(refused),
+            )
+            .await;
+            assert_eq!(
+                status,
+                400,
+                "{refused:?}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
 
         state
             .service

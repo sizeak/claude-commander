@@ -57,7 +57,11 @@ raw keys.
   call that names one is refused.
 - **Text, not keys.** `send_message` takes plain text of up to 2000 characters.
   Control characters other than newline and tab are refused, so a message cannot
-  press Escape or Ctrl-C. A multi-line message is delivered as one bracketed
+  press Escape or Ctrl-C. So are a leading `!` or `/` (in Claude Code those run a
+  shell command and a slash command), bidi override and isolate characters, and
+  the Unicode line and paragraph separators. A bare number is allowed, so a
+  numbered prompt can still be answered. `create_session`'s prompt follows the
+  same rules, and its `title` must be one line of at most 100 characters. A multi-line message is delivered as one bracketed
   paste, so its line breaks are line breaks in the agent's input rather than early
   submits; this relies on the agent having enabled bracketed paste, which agent
   TUIs do (a program that has not would receive each line as it is typed). A
@@ -179,11 +183,24 @@ claude mcp add --transport http commander http://127.0.0.1:7880/mcp \
   third party (a connector, a portal), so it opens only `/mcp`, and the API never
   accepts it.
 - **Read-only unless you say otherwise.** With `access = "write"` the MCP token
-  can type into your agents and start, restart and stop sessions — and an agent
-  you can type into can run commands in its worktree. Turn it on only when the
-  token's holders (and everything that can reach the port) are trusted that far.
-  It still cannot delete a session, choose a program or its flags, change config,
-  or attach.
+  can type into your agents and start, restart and stop sessions. Turn it on only
+  when the token's holders (and everything that can reach the port) are trusted
+  that far. It still cannot delete a session, choose a program or its flags,
+  change config, or attach.
+- **Text-only is not containment.** The write tools refuse key presses, a
+  leading `!` or `/`, and invisible direction-changing characters, but what they
+  let through is still a prompt to an agent that can edit files and run commands
+  in its worktree — and a message can answer that agent's permission prompts
+  ("1", "yes"). So `access = "write"` lets the connected conversation drive your
+  agents, and that includes anything the conversation has read: a web page, an
+  email or a document with instructions planted in it can ask the model to call
+  `send_message` or `create_session` on its behalf. Clients that honour the tools'
+  annotations ask you before each call; that confirmation is the safeguard, so
+  read what is about to be sent before approving it.
+- **Every remote server too.** With `include_remote_servers = true`, all of the
+  above applies to every `[[remote_servers]]` entry, not only this machine. There
+  is no separate switch for writing to remotes: `access = "write"` covers every
+  server the tools can see.
 - **Separate port, one path.** The MCP port serves only `/mcp`; every other path is
   a 401 without the token and a 404 with it. A tunnel routed to it cannot reach
   `/api`, `/ws/attach` or the web UI.

@@ -1419,7 +1419,7 @@ mod tests {
 
     #[tokio::test]
     async fn send_message_rejects_a_refused_message_without_a_request() {
-        for message in ["  ", "stop\x03"] {
+        for message in ["  ", "stop\x03", "/compact", "!ls", "a\u{2066}b"] {
             let err = unreachable_client()
                 .send_message(SessionId::new(), message.into())
                 .await
