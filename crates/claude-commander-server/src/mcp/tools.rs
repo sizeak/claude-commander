@@ -1913,25 +1913,21 @@ mod tests {
         );
     }
 
-    /// A write that outlasts even its own timeout may still happen — the
-    /// request is not cancelled by giving up on it — so the answer says to
-    /// check before retrying rather than inviting a duplicate.
+    /// A write the remote's client gave up on may still happen — giving up
+    /// does not cancel the request — so the answer names how long it was
+    /// given and says to check before retrying rather than inviting a
+    /// duplicate.
     #[tokio::test]
     async fn a_timed_out_remote_write_says_it_may_still_happen() {
         let dir = TempDir::new().unwrap();
         let buildbox = remote("buildbox", "webapp", &["Login fix"]);
-        buildbox.set_write_delay(Duration::from_secs(30));
-        let mut mcp = fleet_with(
+        buildbox.set_writes_time_out(true);
+        let mcp = fleet_with(
             &dir,
             &[],
             &[("buildbox", buildbox.clone())],
             McpAccess::Write,
         );
-        mcp.mcp.backends = mcp
-            .mcp
-            .backends
-            .clone()
-            .with_write_timeouts(Duration::from_millis(50), Duration::from_millis(50));
 
         let created = mcp
             .create_session(Parameters(CreateSessionArgs {
@@ -1945,13 +1941,12 @@ mod tests {
         assert_eq!(created.is_error, Some(true));
         assert_eq!(
             body(&created),
-            "buildbox did not answer within 50 ms, but the session may still have been \
+            "buildbox did not answer within 2 minutes, but the session may still have been \
              started there. Check with list_sessions before trying again."
         );
-        let sent = send(&mcp, "Login fix", "hello").await;
         assert_eq!(
-            sent,
-            "buildbox did not answer within 50 ms, but the message may still have been \
+            send(&mcp, "Login fix", "hello").await,
+            "buildbox did not answer within 30 seconds, but the message may still have been \
              sent to Login fix. Check with read_session_output before sending it again."
         );
         let restarted = body(
@@ -1964,33 +1959,6 @@ mod tests {
         assert!(
             restarted.contains("may still have been restarted"),
             "{restarted}"
-        );
-    }
-
-    /// The backstop for the ordering above: should the remote's own client
-    /// time out first anyway (it reports `TIMED_OUT_REASON`), the request may
-    /// still have reached the server, so the answer is the same "may still
-    /// have happened" as for our own timeout — not a failure to retry.
-    #[tokio::test]
-    async fn a_remote_write_the_client_timed_out_may_still_happen() {
-        let dir = TempDir::new().unwrap();
-        let buildbox = remote("buildbox", "webapp", &["Login fix"]);
-        buildbox.set_writes_time_out(true);
-        let mcp = fleet_with(
-            &dir,
-            &[],
-            &[("buildbox", buildbox.clone())],
-            McpAccess::Write,
-        );
-        assert_eq!(
-            send(&mcp, "Login fix", "hello").await,
-            "buildbox did not answer within 30 seconds, but the message may still have been \
-             sent to Login fix. Check with read_session_output before sending it again."
-        );
-        let created = create_on(&mcp, Some("buildbox"), "webapp", Some("Slow")).await;
-        assert!(
-            created.contains("the session may still have been started there"),
-            "{created}"
         );
     }
 

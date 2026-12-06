@@ -23,6 +23,7 @@ pub(crate) fn into_backend_error(err: ClientError) -> BackendError {
         ClientError::NotFound => BackendError::NotFound,
         ClientError::InvalidRequest(m) => BackendError::InvalidRequest(m),
         ClientError::Unavailable { reason } => BackendError::Unavailable { reason },
+        ClientError::TimedOut => BackendError::TimedOut,
         ClientError::Server(m) => BackendError::Server(m),
         ClientError::Protocol(m) => BackendError::Protocol(m),
     }
@@ -49,6 +50,10 @@ mod tests {
         assert!(matches!(
             into_backend_error(ClientError::Unavailable { reason: "down".into() }),
             BackendError::Unavailable { reason } if reason == "down"
+        ));
+        assert!(matches!(
+            into_backend_error(ClientError::TimedOut),
+            BackendError::TimedOut
         ));
         assert!(matches!(
             into_backend_error(ClientError::Server("boom".into())),

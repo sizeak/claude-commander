@@ -157,7 +157,7 @@ pub struct MockBackend {
     /// to have the message route.
     no_message_route: Mutex<bool>,
     /// When set, the session actions fail as a remote client's own request
-    /// timeout does ([`BackendError::timed_out`]).
+    /// timeout does ([`BackendError::TimedOut`]).
     writes_time_out: Mutex<bool>,
     conn_tx: watch::Sender<ConnectionState>,
     conn_rx: watch::Receiver<ConnectionState>,
@@ -271,7 +271,7 @@ impl MockBackend {
     async fn pause_write(&self) -> BResult<()> {
         sleep_for(&self.write_delay).await;
         if *self.writes_time_out.lock().unwrap() {
-            return Err(BackendError::timed_out());
+            return Err(BackendError::TimedOut);
         }
         Ok(())
     }

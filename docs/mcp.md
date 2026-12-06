@@ -181,11 +181,10 @@ restart and stop sessions on every configured server.
   and a configured one that is not answering is reported unreachable.
 - **Given time to act.** A remote gets 2 minutes to create a session (it fetches,
   adds a worktree and pulls LFS objects first) and 30 seconds to send a message,
-  restart or stop one. The HTTP request itself is allowed 15 seconds longer than
-  that, so it is this wait that runs out first. Giving up on a request does not
-  cancel it, so a timeout — this one, or the request's own should it come first
-  anyway — is answered with "… may still have been started there. Check with
-  list_sessions before trying again." rather than as a failure to retry.
+  restart or stop one: that is how long the request to it is allowed. Giving up
+  on a request does not cancel it, so a timeout is answered with "… may still
+  have been started there. Check with list_sessions before trying again."
+  rather than as a failure to retry.
 
 ## Claude Code
 

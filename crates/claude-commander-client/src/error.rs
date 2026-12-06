@@ -8,7 +8,8 @@
 //! [`ClientError::InvalidRequest`], `503` → [`ClientError::Unavailable`], other
 //! `5xx` → [`ClientError::Server`], and a JSON decode failure →
 //! [`ClientError::Protocol`]. A transport failure (no response — connection
-//! refused, timeout, DNS) is [`ClientError::Unavailable`]. These map 1:1 onto
+//! refused, DNS) is [`ClientError::Unavailable`], and one that ran out of time
+//! is [`ClientError::TimedOut`]. These map 1:1 onto
 //! core's `BackendError` categories in the thin `claude-commander-remote`
 //! adapter, so the TUI sees exactly the same shapes as before.
 //!
@@ -30,6 +31,13 @@ pub enum ClientError {
     /// timeout, or the server reporting its own backing service (tmux) down.
     #[error("backend unavailable: {reason}")]
     Unavailable { reason: String },
+
+    /// The request ran out of time. Unlike a refused connection it may have
+    /// reached the server and still be running there, so a caller relaying a
+    /// write answers "it may still have happened" rather than "it failed". It
+    /// reads as the unavailability it also is.
+    #[error("backend unavailable: connection timed out")]
+    TimedOut,
 
     /// Authentication was rejected. Deliberately carries no detail so a token can
     /// never appear in the message.
@@ -57,11 +65,13 @@ pub enum ClientError {
 pub type ClientResult<T> = Result<T, ClientError>;
 
 /// Map a transport-level reqwest error (the request never produced a response)
-/// onto a category. Connection refused / timeout / DNS failures mean the server
-/// is unreachable → [`ClientError::Unavailable`]; a stray decode error is a
-/// protocol violation.
+/// onto a category. Running out of time is [`ClientError::TimedOut`];
+/// connection refused / DNS failures mean the server is unreachable →
+/// [`ClientError::Unavailable`]; a stray decode error is a protocol violation.
 pub(crate) fn transport_error(err: reqwest::Error) -> ClientError {
-    if err.is_decode() {
+    if err.is_timeout() {
+        ClientError::TimedOut
+    } else if err.is_decode() {
         ClientError::Protocol(short_transport_reason(&err))
     } else {
         ClientError::Unavailable {
@@ -72,7 +82,9 @@ pub(crate) fn transport_error(err: reqwest::Error) -> ClientError {
 
 /// Map an error reading/decoding a response body onto a category.
 pub(crate) fn body_error(err: reqwest::Error) -> ClientError {
-    if err.is_decode() {
+    if err.is_timeout() {
+        ClientError::TimedOut
+    } else if err.is_decode() {
         ClientError::Protocol(short_transport_reason(&err))
     } else {
         ClientError::Unavailable {
@@ -86,9 +98,7 @@ pub(crate) fn body_error(err: reqwest::Error) -> ClientError {
 /// phrasing keeps toasts tidy and the reason deterministic for tests. The full
 /// error is logged at `debug` by the caller.
 fn short_transport_reason(err: &reqwest::Error) -> String {
-    if err.is_timeout() {
-        claude_commander_protocol::api::TIMED_OUT_REASON.to_string()
-    } else if err.is_connect() {
+    if err.is_connect() {
         "could not connect to server".to_string()
     } else if err.is_decode() {
         "malformed response from server".to_string()
@@ -223,6 +233,7 @@ mod tests {
             ClientError::Unavailable {
                 reason: "server down".into(),
             },
+            ClientError::TimedOut,
             ClientError::Auth,
             ClientError::NotFound,
             ClientError::InvalidRequest("bad".into()),

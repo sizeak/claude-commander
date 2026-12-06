@@ -10,8 +10,9 @@
 //!   answer. Only this machine's own failure is an error.
 //! - [`Fleet::target`] routes an operation on a session to the backend that
 //!   owns it, as a [`Target`] whose [`call`](Target::call) bounds a remote's
-//!   answer by [`ROUTED_TIMEOUT`], and whose [`act`](Target::act) bounds a
-//!   remote action by [`CREATE_TIMEOUT`] or [`ACT_TIMEOUT`].
+//!   answer by [`ROUTED_TIMEOUT`], and whose [`act`](Target::act) runs a
+//!   remote action on its client's own budget for it ([`CREATE_TIMEOUT`] or
+//!   [`ACT_TIMEOUT`]), answering a timeout as [`TimedOut`].
 //!
 //! **No recursion.** A remote server reports only its own sessions, so the
 //! fleet is exactly this machine plus each configured remote, never a remote's
@@ -45,20 +46,19 @@ pub const FAN_OUT_TIMEOUT: Duration = Duration::from_secs(3);
 /// diff can take a few seconds on a large branch.
 pub const ROUTED_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long [`Target::act`] waits for a remote to create a session:
-/// [`CREATE_SESSION_WAIT_SECS`](claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS),
-/// which the remote client's own budget for the request outlasts.
+/// How long a remote's client gives creating a session:
+/// [`CREATE_SESSION_WAIT_SECS`](claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS).
 pub const CREATE_TIMEOUT: Duration =
     Duration::from_secs(claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS);
 
-/// How long [`Target::act`] waits for a remote to send a message, restart or
-/// stop a session:
-/// [`SESSION_ACTION_WAIT_SECS`](claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS),
-/// which the remote client's own budget for the request outlasts.
+/// How long a remote's client gives sending a message to, restarting or
+/// stopping a session:
+/// [`SESSION_ACTION_WAIT_SECS`](claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS).
 pub const ACT_TIMEOUT: Duration =
     Duration::from_secs(claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS);
 
-/// Which kind of action [`Target::act`] runs, which sets its timeout.
+/// Which kind of action [`Target::act`] runs, which says how long the
+/// remote's client gave it.
 #[derive(Debug, Clone, Copy)]
 pub enum Write {
     /// Creating a session: [`CREATE_TIMEOUT`].
@@ -67,23 +67,11 @@ pub enum Write {
     Act,
 }
 
-/// The remote action timeouts, by [`Write`] kind.
-#[derive(Debug, Clone, Copy)]
-struct WriteTimeouts {
-    create: Duration,
-    act: Duration,
-}
-
-impl WriteTimeouts {
-    const DEFAULT: Self = Self {
-        create: CREATE_TIMEOUT,
-        act: ACT_TIMEOUT,
-    };
-
-    fn of(self, write: Write) -> Duration {
-        match write {
-            Write::Create => self.create,
-            Write::Act => self.act,
+impl Write {
+    fn timeout(self) -> Duration {
+        match self {
+            Self::Create => CREATE_TIMEOUT,
+            Self::Act => ACT_TIMEOUT,
         }
     }
 }
@@ -123,7 +111,6 @@ pub struct McpBackends {
     servers: Arc<[Server]>,
     fan_out_timeout: Duration,
     routed_timeout: Duration,
-    write_timeouts: WriteTimeouts,
 }
 
 impl McpBackends {
@@ -136,7 +123,6 @@ impl McpBackends {
             }]),
             fan_out_timeout: FAN_OUT_TIMEOUT,
             routed_timeout: ROUTED_TIMEOUT,
-            write_timeouts: WriteTimeouts::DEFAULT,
         }
     }
 
@@ -192,15 +178,6 @@ impl McpBackends {
         }
     }
 
-    /// Replace the remote action timeouts (tests use milliseconds).
-    #[cfg(test)]
-    pub fn with_write_timeouts(self, create: Duration, act: Duration) -> Self {
-        Self {
-            write_timeouts: WriteTimeouts { create, act },
-            ..self
-        }
-    }
-
     /// Read every server concurrently into one [`Fleet`]. This machine's own
     /// failure is the error; a remote's (or its silence past
     /// [`FAN_OUT_TIMEOUT`]) only lands it in [`Fleet::unreachable`].
@@ -220,7 +197,6 @@ impl McpBackends {
                     let target = Target {
                         server: server.clone(),
                         timeout: self.routed_timeout,
-                        writes: self.write_timeouts,
                     };
                     fleet.add(target, projects, sessions, states.states);
                 }
@@ -235,35 +211,29 @@ impl McpBackends {
     }
 }
 
-/// `op`, bounded by `after` when it goes to the remote `server`: its output,
-/// or the [`TimedOut`] that says the remote did not answer in time. This
-/// machine's own operations are not timed: they are the answer's floor.
-async fn timed<T>(
-    server: Option<&str>,
-    after: Duration,
-    op: impl Future<Output = T>,
-) -> Result<T, TimedOut> {
-    let Some(name) = server else {
-        return Ok(op.await);
-    };
-    tokio::time::timeout(after, op).await.map_err(|_| TimedOut {
-        server: name.to_string(),
-        after,
-    })
-}
-
-/// `read`, bounded as [`timed`] bounds it. A read that runs out of time is
-/// that server being unavailable.
+/// `read`, bounded by `timeout` when it goes to the remote `server`. A read
+/// that runs out of time is that server being unavailable ("buildbox did
+/// not answer within 3 seconds"). This machine's own reads are not timed:
+/// they are the answer's floor.
 async fn bounded<T>(
     server: Option<&str>,
     timeout: Duration,
     read: impl Future<Output = BResult<T>>,
 ) -> BResult<T> {
-    timed(server, timeout, read).await.unwrap_or_else(|t| {
-        Err(BackendError::Unavailable {
-            reason: t.sentence(),
+    let Some(name) = server else {
+        return read.await;
+    };
+    tokio::time::timeout(timeout, read)
+        .await
+        .unwrap_or_else(|_| {
+            let late = TimedOut {
+                server: name.to_string(),
+                after: timeout,
+            };
+            Err(BackendError::Unavailable {
+                reason: late.sentence(),
+            })
         })
-    })
 }
 
 /// A timeout as words: "3 seconds", "2 minutes", or milliseconds below one.
@@ -416,7 +386,6 @@ pub enum NoServer {
 pub struct Target {
     server: Server,
     timeout: Duration,
-    writes: WriteTimeouts,
 }
 
 impl Target {
@@ -437,27 +406,20 @@ impl Target {
     }
 
     /// Run the action `op` against the owning backend: its result, or — when
-    /// that is a remote that did not answer within `write`'s timeout — the
-    /// [`TimedOut`] that says it may still be happening. This machine's
-    /// actions are not timed.
-    ///
-    /// A remote's client gives the request longer than this waits
-    /// ([`CREATE_SESSION_HTTP_TIMEOUT_SECS`](claude_commander_protocol::api::CREATE_SESSION_HTTP_TIMEOUT_SECS)),
-    /// so this should give up first; should the client's own timeout fire
-    /// anyway ([`BackendError::is_timed_out`]), that is the same "may still
-    /// be happening", and is answered as one.
+    /// that is a remote whose client ran out of time for it
+    /// ([`BackendError::TimedOut`], after `write`'s timeout) — the
+    /// [`TimedOut`] that says it may still be happening. Nothing here times
+    /// it: the remote's client gives each action its own budget, and this
+    /// machine's actions are not network calls.
     pub async fn act<T, F, Fut>(&self, write: Write, op: F) -> Result<BResult<T>, TimedOut>
     where
         F: FnOnce(Arc<dyn CommanderBackend>) -> Fut,
         Fut: Future<Output = BResult<T>>,
     {
-        let after = self.writes.of(write);
-        let action = op(self.server.backend.clone());
-        let result = timed(self.server_name(), after, action).await?;
-        match (result, self.server_name()) {
-            (Err(e), Some(server)) if e.is_timed_out() => Err(TimedOut {
+        match (op(self.server.backend.clone()).await, self.server_name()) {
+            (Err(BackendError::TimedOut), Some(server)) => Err(TimedOut {
                 server: server.to_string(),
-                after,
+                after: write.timeout(),
             }),
             (result, _) => Ok(result),
         }
@@ -545,7 +507,6 @@ mod tests {
                 backend: remote,
             },
             timeout: Duration::from_millis(20),
-            writes: WriteTimeouts::DEFAULT,
         };
         let err = target
             .call(|b| async move { b.snapshot().await })

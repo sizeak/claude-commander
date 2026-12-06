@@ -30,6 +30,13 @@ pub enum BackendError {
     #[error("backend unavailable: {reason}")]
     Unavailable { reason: String },
 
+    /// A remote request that ran out of time. Unlike a refused connection it
+    /// may have reached the server and still be running there, so a caller
+    /// relaying a write answers "it may still have happened" rather than "it
+    /// failed". It reads as the unavailability it also is.
+    #[error("backend unavailable: connection timed out")]
+    TimedOut,
+
     /// Authentication was rejected (remote backends). Deliberately carries no
     /// detail so a token can never appear in the message.
     #[error("authentication failed")]
@@ -52,23 +59,6 @@ pub enum BackendError {
     /// remote backends; the local backend never produces it.
     #[error("protocol error: {0}")]
     Protocol(String),
-}
-
-impl BackendError {
-    /// A request that ran out of time, as a remote client reports one
-    /// ([`TIMED_OUT_REASON`](claude_commander_protocol::api::TIMED_OUT_REASON)).
-    pub fn timed_out() -> Self {
-        Self::Unavailable {
-            reason: claude_commander_protocol::api::TIMED_OUT_REASON.to_string(),
-        }
-    }
-
-    /// Whether this is [`Self::timed_out`]: unlike a refused connection, the
-    /// request may have reached the server and still be running there.
-    pub fn is_timed_out(&self) -> bool {
-        matches!(self, Self::Unavailable { reason }
-            if reason == claude_commander_protocol::api::TIMED_OUT_REASON)
-    }
 }
 
 /// Result alias for backend methods.

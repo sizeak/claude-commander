@@ -80,8 +80,8 @@ const REVIEW_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// tmux — but still well under [`REQUEST_TIMEOUT`].
 const APPLY_COMMENTS_TIMEOUT: Duration = Duration::from_secs(20);
 /// Per-request bound for `GET /github/repos`, one of the routes that run
-/// *longer* than [`REQUEST_TIMEOUT`] rather than shorter (the session writes
-/// are the others — see [`Budgets`]).
+/// *longer* than [`REQUEST_TIMEOUT`] rather than shorter (creating a session
+/// is the other — see [`Budgets`]).
 ///
 /// The value is
 /// [`REPO_LIST_HTTP_TIMEOUT_SECS`](claude_commander_protocol::github::REPO_LIST_HTTP_TIMEOUT_SECS),
@@ -106,10 +106,10 @@ pub(crate) struct Budgets {
     /// The client-wide ceiling ([`REQUEST_TIMEOUT`]).
     pub(crate) request: Duration,
     /// `create_session`'s budget
-    /// ([`CREATE_SESSION_HTTP_TIMEOUT_SECS`](claude_commander_protocol::api::CREATE_SESSION_HTTP_TIMEOUT_SECS)).
+    /// ([`CREATE_SESSION_WAIT_SECS`](claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS)).
     pub(crate) create_session: Duration,
     /// The budget to send a message to, restart or stop a session
-    /// ([`SESSION_ACTION_HTTP_TIMEOUT_SECS`](claude_commander_protocol::api::SESSION_ACTION_HTTP_TIMEOUT_SECS)).
+    /// ([`SESSION_ACTION_WAIT_SECS`](claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS)).
     pub(crate) session_action: Duration,
 }
 
@@ -117,10 +117,10 @@ impl Budgets {
     pub(crate) const DEFAULT: Self = Self {
         request: REQUEST_TIMEOUT,
         create_session: Duration::from_secs(
-            claude_commander_protocol::api::CREATE_SESSION_HTTP_TIMEOUT_SECS,
+            claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS,
         ),
         session_action: Duration::from_secs(
-            claude_commander_protocol::api::SESSION_ACTION_HTTP_TIMEOUT_SECS,
+            claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS,
         ),
     };
 }
@@ -622,10 +622,10 @@ impl RemoteClient {
 
     // -- Session mutations --
 
-    // The session writes below run on their own budgets ([`Budgets`]), past
-    // the client-wide ceiling: a caller relaying one (MCP's write tools)
-    // waits a set time for it and must be the one to give up, with its "may
-    // still have happened" answer, rather than this client failing it first.
+    // The session writes below run on their own budgets ([`Budgets`]). A
+    // caller relaying one (MCP's write tools) waits exactly that long: a
+    // timeout here is ClientError::TimedOut, which it answers with "may
+    // still have happened" rather than as a failure to retry.
 
     pub async fn create_session(&self, opts: CreateSessionOpts) -> ClientResult<SessionId> {
         let env: CreatedId<SessionId> = self
@@ -1703,12 +1703,12 @@ mod session_write_timeout_tests {
     use axum::{Json, Router, http::StatusCode, routing::post};
 
     /// The session writes a caller relays (create, send a message, restart,
-    /// stop) each get their own per-request budget, longer than the
-    /// client-wide ceiling: the relaying caller (MCP's write tools) waits
-    /// [`claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS`] or
-    /// [`claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS`] and must
-    /// be the one to give up, saying the write may still happen, rather than
-    /// this client's 30 s ceiling cutting it short as a plain failure.
+    /// stop) each run on their own per-request budget
+    /// ([`claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS`],
+    /// [`claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS`]) rather
+    /// than the client-wide ceiling, and a request that runs out of time is
+    /// [`ClientError::TimedOut`], which the relaying caller (MCP's write
+    /// tools) answers as "may still have happened".
     ///
     /// Scaled down: a 50 ms ceiling, 5 s write budgets, a server that answers
     /// after 300 ms. A request on the ceiling alone (`mark_read`) times out;
@@ -1753,9 +1753,10 @@ mod session_write_timeout_tests {
         .unwrap();
         let id = SessionId::new();
 
+        let late = client.mark_read(id).await;
         assert!(
-            client.mark_read(id).await.is_err(),
-            "the client-wide ceiling should have expired at 50ms"
+            matches!(late, Err(ClientError::TimedOut)),
+            "the client-wide ceiling should have expired at 50ms: {late:?}"
         );
         let opts = CreateSessionOpts {
             project_path: "/repo".into(),
@@ -1776,18 +1777,19 @@ mod session_write_timeout_tests {
         client.kill_session(id).await.unwrap();
     }
 
-    /// A write's budget outlasts the caller's wait for it, which outlasts
-    /// the default ceiling: the order the test above depends on, at the real
-    /// values.
+    /// The write budgets are the waits the protocol states, so a relaying
+    /// caller's "did not answer within …" names the time this client gave.
     #[test]
-    fn write_budgets_outlast_the_callers_wait() {
+    fn write_budgets_are_the_protocol_waits() {
         let b = Budgets::DEFAULT;
-        assert!(
-            b.create_session.as_secs() > claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS
+        assert_eq!(
+            b.create_session.as_secs(),
+            claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS
         );
-        assert!(
-            b.session_action.as_secs() > claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS
+        assert_eq!(
+            b.session_action.as_secs(),
+            claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS
         );
-        assert!(b.session_action > b.request);
+        assert!(b.create_session > b.request);
     }
 }
