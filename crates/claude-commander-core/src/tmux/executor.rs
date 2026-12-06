@@ -322,15 +322,22 @@ impl TmuxExecutor {
     /// attached) so a detection failure never triggers hibernation.
     pub async fn is_session_attached(&self, session_name: &str) -> Result<bool> {
         let output = self
-            .execute(&[
-                "display-message",
-                "-p",
-                "-t",
-                &exact_target(session_name),
-                "#{session_attached}",
-            ])
+            .display_format(session_name, "#{session_attached}")
             .await?;
         Ok(parse_session_attached(&output))
+    }
+
+    /// The tmux `format` (`#{…}`) expanded for the session's pane
+    /// (`display-message -p`).
+    pub async fn display_format(&self, session_name: &str, format: &str) -> Result<String> {
+        self.execute(&[
+            "display-message",
+            "-p",
+            "-t",
+            &exact_target(session_name),
+            format,
+        ])
+        .await
     }
 
     /// Send keys to a tmux session
@@ -364,13 +371,7 @@ impl TmuxExecutor {
         let target = target.as_str();
         for _ in 0..MAX_MODE_EXITS {
             let shown = self
-                .execute(&[
-                    "display-message",
-                    "-p",
-                    "-t",
-                    target,
-                    "#{pane_in_mode} #{bracket_paste_flag}",
-                ])
+                .display_format(session_name, "#{pane_in_mode} #{bracket_paste_flag}")
                 .await?;
             if let Some(("0", flag)) = shown.trim().split_once(' ') {
                 return Ok(flag == "1");

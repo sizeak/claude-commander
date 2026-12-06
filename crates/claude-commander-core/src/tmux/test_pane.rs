@@ -45,16 +45,7 @@ async fn start(tmux: &TmuxExecutor, dir: &Path, name: &str, bracketed: bool) -> 
         ("#{pane_current_command}", "cat")
     };
     for _ in 0..50 {
-        let shown = tmux
-            .execute(&[
-                "display-message",
-                "-p",
-                "-t",
-                &super::exact_target(name),
-                format,
-            ])
-            .await
-            .unwrap();
+        let shown = tmux.display_format(name, format).await.unwrap();
         if shown.trim() == ready {
             return out;
         }

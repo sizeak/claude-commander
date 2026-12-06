@@ -101,13 +101,7 @@ impl AgentStateDetector {
     /// Get the tmux pane title.
     async fn get_pane_title(&self, tmux_session_name: &str) -> Result<String> {
         self.executor
-            .execute(&[
-                "display-message",
-                "-t",
-                &super::exact_target(tmux_session_name),
-                "-p",
-                "#{pane_title}",
-            ])
+            .display_format(tmux_session_name, "#{pane_title}")
             .await
     }
 

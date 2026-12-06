@@ -118,40 +118,23 @@ pub struct CommanderService {
     /// only — see [`CloneJobs`] for why a clone cannot outlive its process.
     clone_jobs: CloneJobs,
     /// One turn at a time per session for [`Self::submit_to_agent`], so two
-    /// prompts sent at once are typed and entered one after the other.
-    submit_turns: SubmitTurns,
+    /// prompts sent at once are typed and entered one after the other:
+    /// without it, two concurrent sends type both texts before either Enter
+    /// (the agent's submit delay is exactly that window), and the agent
+    /// receives one garbled prompt.
+    submit_turns: Arc<crate::singleflight::Flights<SessionId>>,
 }
 
-/// A lock per session, held while a prompt is typed into its pane and
-/// entered: without it, two concurrent sends type both texts before either
-/// Enter (the agent's submit delay is exactly that window), and the agent
-/// receives one garbled prompt.
-///
-/// Entries are weak, and dead ones are dropped whenever a turn is taken, so
-/// the map holds only the sessions with a send in flight.
-#[derive(Clone, Default)]
-struct SubmitTurns(
-    Arc<std::sync::Mutex<HashMap<SessionId, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
-);
-
-impl SubmitTurns {
-    /// The lock for `id`'s turns, shared with any send already holding or
-    /// awaiting it.
-    fn for_session(&self, id: SessionId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut turns = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        turns.retain(|_, turn| turn.strong_count() > 0);
-        if let Some(turn) = turns.get(&id).and_then(std::sync::Weak::upgrade) {
-            return turn;
-        }
-        let turn = Arc::new(tokio::sync::Mutex::new(()));
-        turns.insert(id, Arc::downgrade(&turn));
-        turn
-    }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.0.lock().unwrap().len()
-    }
+/// A prompt for [`CommanderService::submit_to_agent`] to deliver: the text,
+/// and the session it goes to — its tmux session, its title (for a refusal
+/// to name it) and its agent (for the submit delay). Owned, so the delivery
+/// task can take it.
+struct Delivery {
+    session_id: SessionId,
+    tmux_name: String,
+    title: String,
+    kind: AgentKind,
+    text: String,
 }
 
 /// Max entries kept in the operation ledger before the oldest are evicted.
@@ -239,7 +222,7 @@ impl CommanderService {
             background_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             tmux_ok_cache: Arc::new(std::sync::Mutex::new(None)),
             clone_jobs,
-            submit_turns: SubmitTurns::default(),
+            submit_turns: Arc::default(),
         }
     }
 
@@ -1121,19 +1104,22 @@ impl CommanderService {
     /// [`SessionError::InvalidState`], with no pane to type into.
     pub async fn send_message(&self, id: &SessionId, message: &str) -> Result<()> {
         let text = claude_commander_protocol::message::normalize_message(message)?;
-        let (tmux_name, kind) = {
+        let delivery = {
             let state = self.store.read().await;
             let s = state.sessions.get(id).ok_or(SessionError::NotFound(*id))?;
             if !s.status.is_active() {
                 return Err(SessionError::InvalidState(*id).into());
             }
-            (
-                s.tmux_session_name.clone(),
-                AgentKind::from_program(&s.program),
-            )
+            Delivery {
+                session_id: *id,
+                tmux_name: s.tmux_session_name.clone(),
+                title: s.title.clone(),
+                kind: AgentKind::from_program(&s.program),
+                text,
+            }
         };
         self.telemetry.feature("session.send_message");
-        self.submit_to_agent(id, &tmux_name, kind, &text).await
+        self.submit_to_agent(delivery).await
     }
 
     /// Deliver `text` to the agent in `tmux_name` and press Enter: the one
@@ -1149,23 +1135,16 @@ impl CommanderService {
     /// The pane is first taken out of copy mode or any other mode
     /// ([`TmuxExecutor::ready_for_input`](crate::tmux::TmuxExecutor::ready_for_input)),
     /// or a scrolled-back pane would swallow the text. One delivery to a
-    /// session runs at a time ([`SubmitTurns`]).
+    /// session runs at a time (`submit_turns`).
     ///
     /// The delivery runs as its own task, which this awaits: dropping the
     /// caller (a cancelled HTTP request, an MCP call given up on) detaches it
     /// rather than stopping it between the text and the Enter, which would
     /// leave half a message in the composer to be sent with whatever is typed
     /// next. Once called, it runs to the end — waiting its turn included.
-    async fn submit_to_agent(
-        &self,
-        session_id: &SessionId,
-        tmux_name: &str,
-        kind: AgentKind,
-        text: &str,
-    ) -> Result<()> {
+    async fn submit_to_agent(&self, delivery: Delivery) -> Result<()> {
         let this = self.clone();
-        let (sid, tmux_name, text) = (*session_id, tmux_name.to_string(), text.to_string());
-        tokio::spawn(async move { this.deliver(&sid, &tmux_name, kind, &text).await })
+        tokio::spawn(async move { this.deliver(delivery).await })
             .await
             .map_err(|e| {
                 crate::error::Error::Io(std::io::Error::other(format!(
@@ -1175,14 +1154,16 @@ impl CommanderService {
     }
 
     /// [`Self::submit_to_agent`]'s body, run to completion in its own task.
-    async fn deliver(
-        &self,
-        session_id: &SessionId,
-        tmux_name: &str,
-        kind: AgentKind,
-        text: &str,
-    ) -> Result<()> {
-        let turn = self.submit_turns.for_session(*session_id);
+    async fn deliver(&self, delivery: Delivery) -> Result<()> {
+        let Delivery {
+            session_id,
+            tmux_name,
+            title,
+            kind,
+            text,
+        } = delivery;
+        let (tmux_name, text) = (tmux_name.as_str(), text.as_str());
+        let turn = self.submit_turns.for_key(session_id);
         let _turn = turn.lock().await;
         let tmux = &self.manager.tmux;
         let accepts_paste = tmux.ready_for_input(tmux_name).await?;
@@ -1190,13 +1171,6 @@ impl CommanderService {
             // Unbracketed, a paste is typing: each newline would submit the
             // line before it. Refuse before anything reaches the pane.
             if !accepts_paste {
-                let title = self
-                    .store
-                    .read()
-                    .await
-                    .get_session(session_id)
-                    .map(|s| s.title.clone())
-                    .unwrap_or_default();
                 return Err(SessionError::PasteNotAccepted { title }.into());
             }
             tmux.paste_text(tmux_name, text).await?;
@@ -1217,10 +1191,9 @@ impl CommanderService {
         // attaching or changing status, so bump last_active_at: a concurrent
         // hibernation pass then sees a fresh stamp and won't kill the session we
         // just handed work to (its still_hibernatable re-check compares stamps).
-        let sid = *session_id;
         self.store
             .mutate(move |state| {
-                if let Some(session) = state.get_session_mut(&sid) {
+                if let Some(session) = state.get_session_mut(&session_id) {
                     session.touch();
                 }
             })
@@ -2362,8 +2335,14 @@ impl CommanderService {
             "Review the comments in {} and address them.",
             path.display()
         );
-        self.submit_to_agent(session_id, &tmux_name, kind, &prompt)
-            .await?;
+        self.submit_to_agent(Delivery {
+            session_id: *session_id,
+            tmux_name,
+            title,
+            kind,
+            text: prompt,
+        })
+        .await?;
 
         // Mark the delivered comments applied.
         for ann in comments
@@ -6228,13 +6207,7 @@ mod tests {
             .await
             .unwrap();
         let in_mode = tmux
-            .execute(&[
-                "display-message",
-                "-p",
-                "-t",
-                "cc-copy-mode",
-                "#{pane_in_mode}",
-            ])
+            .display_format("cc-copy-mode", "#{pane_in_mode}")
             .await
             .unwrap();
         // `pane_in_mode` counts the modes stacked on the pane.
@@ -6352,20 +6325,6 @@ mod tests {
             "the Enter must follow the text even though the caller is gone"
         );
         let _ = svc.session_manager().tmux.kill_session("cc-dropped").await;
-    }
-
-    /// The turn map keeps only sessions with a send in flight: a turn
-    /// nobody holds is dropped the next time any turn is taken, and two
-    /// sends to one session share a lock.
-    #[test]
-    fn submit_turns_are_shared_and_pruned() {
-        let turns = SubmitTurns::default();
-        let (a, b) = (SessionId::new(), SessionId::new());
-        let held = turns.for_session(a);
-        assert!(Arc::ptr_eq(&held, &turns.for_session(a)));
-        drop(held);
-        let _b = turns.for_session(b);
-        assert_eq!(turns.len(), 1, "a's finished turn must have been dropped");
     }
 
     /// A single-line message is typed literally, never read as tmux key
