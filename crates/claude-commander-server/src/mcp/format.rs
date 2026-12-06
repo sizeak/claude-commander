@@ -109,11 +109,23 @@ fn spans_projects(sessions: &[&SessionInfo]) -> bool {
 /// `with_project`, and by its server when it is on a remote `server` — "Login
 /// fix (webapp, on buildbox)". This machine's sessions carry no server.
 pub(crate) fn display_name(info: &SessionInfo, with_project: bool, server: Option<&str>) -> String {
-    match (with_project, server) {
-        (true, Some(server)) => format!("{} ({}, on {server})", info.title, info.project_name),
-        (true, None) => format!("{} ({})", info.title, info.project_name),
-        (false, Some(server)) => format!("{} (on {server})", info.title),
-        (false, None) => info.title.clone(),
+    let project = with_project.then(|| info.project_name.clone());
+    qualified(&info.title, project.into_iter().chain(server.map(on)))
+}
+
+/// "on buildbox": how a remote server qualifies a name.
+pub(crate) fn on(server: &str) -> String {
+    format!("on {server}")
+}
+
+/// `name` followed by its `qualifiers` in parentheses — "Login fix (webapp,
+/// on buildbox)" — or `name` alone when there are none.
+pub(crate) fn qualified(name: &str, qualifiers: impl IntoIterator<Item = String>) -> String {
+    let qualifiers: Vec<String> = qualifiers.into_iter().collect();
+    if qualifiers.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name} ({})", qualifiers.join(", "))
     }
 }
 
@@ -291,12 +303,8 @@ pub fn overview(
             .iter()
             .map(|s| {
                 let phrase = format!("#{} {}", s.pr_number.unwrap_or_default(), s.title);
-                let mut extras: Vec<String> = pr_extras(s).into_iter().map(String::from).collect();
-                extras.extend(labels.session(&s.session_id).map(|n| format!("on {n}")));
-                match extras.as_slice() {
-                    [] => phrase,
-                    extras => format!("{phrase} ({})", extras.join(", ")),
-                }
+                let extras = pr_extras(s).into_iter().map(String::from);
+                qualified(&phrase, extras.chain(labels.session(&s.session_id).map(on)))
             })
             .collect();
         lines.push(format!(
@@ -520,10 +528,10 @@ pub fn project_list(projects: &[ProjectInfo], labels: &ServerLabels) -> (String,
             } else {
                 plural(n, "session", "sessions")
             };
-            match labels.project(&p.id) {
-                Some(server) => format!("{} ({count}, on {server})", p.name),
-                None => format!("{} ({count})", p.name),
-            }
+            qualified(
+                &p.name,
+                std::iter::once(count).chain(labels.project(&p.id).map(on)),
+            )
         })
         .collect();
     let text = format!(

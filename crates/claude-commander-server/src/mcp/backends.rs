@@ -148,22 +148,32 @@ impl McpBackends {
         remotes: &[RemoteServerConfig],
         factory: &RemoteBackendFactory,
     ) -> Self {
-        remotes.iter().fold(Self::local(local), |backends, cfg| {
+        let remotes = remotes.iter().map(|cfg| {
             let backend = factory(cfg).unwrap_or_else(|e| {
                 tracing::warn!("MCP cannot reach remote server {:?}: {e}", cfg.name);
                 Arc::new(PlaceholderBackend::new(&cfg.name, e.to_string()))
             });
-            backends.with_remote(cfg.name.clone(), backend)
-        })
+            (cfg.name.clone(), backend)
+        });
+        Self::local(local).with_servers(remotes)
     }
 
     /// Add the remote `name`, served by `backend`.
+    #[cfg(test)]
     pub fn with_remote(self, name: impl Into<String>, backend: Arc<dyn CommanderBackend>) -> Self {
+        self.with_servers([(name.into(), backend)])
+    }
+
+    /// Add each named remote, in order.
+    fn with_servers(
+        self,
+        remotes: impl IntoIterator<Item = (String, Arc<dyn CommanderBackend>)>,
+    ) -> Self {
         let mut servers = self.servers.to_vec();
-        servers.push(Server {
-            name: Some(name.into()),
+        servers.extend(remotes.into_iter().map(|(name, backend)| Server {
+            name: Some(name),
             backend,
-        });
+        }));
         Self {
             servers: servers.into(),
             ..self
@@ -223,24 +233,35 @@ impl McpBackends {
     }
 }
 
-/// `read`, bounded by `timeout` when it goes to the remote `server` (this
-/// machine's own reads are not timed: they are the answer's floor). Running
-/// out of time is that server being unavailable.
+/// `op`, bounded by `after` when it goes to the remote `server`: its output,
+/// or the [`TimedOut`] that says the remote did not answer in time. This
+/// machine's own operations are not timed: they are the answer's floor.
+async fn timed<T>(
+    server: Option<&str>,
+    after: Duration,
+    op: impl Future<Output = T>,
+) -> Result<T, TimedOut> {
+    let Some(name) = server else {
+        return Ok(op.await);
+    };
+    tokio::time::timeout(after, op).await.map_err(|_| TimedOut {
+        server: name.to_string(),
+        after,
+    })
+}
+
+/// `read`, bounded as [`timed`] bounds it. A read that runs out of time is
+/// that server being unavailable.
 async fn bounded<T>(
     server: Option<&str>,
     timeout: Duration,
     read: impl Future<Output = BResult<T>>,
 ) -> BResult<T> {
-    let Some(name) = server else {
-        return read.await;
-    };
-    tokio::time::timeout(timeout, read)
-        .await
-        .unwrap_or_else(|_| {
-            Err(BackendError::Unavailable {
-                reason: format!("{name} did not answer within {}", seconds(timeout)),
-            })
+    timed(server, timeout, read).await.unwrap_or_else(|t| {
+        Err(BackendError::Unavailable {
+            reason: t.sentence(),
         })
+    })
 }
 
 /// A timeout as words: "3 seconds", "2 minutes", or milliseconds below one.
@@ -423,16 +444,7 @@ impl Target {
         Fut: Future<Output = BResult<T>>,
     {
         let action = op(self.server.backend.clone());
-        let Some(name) = self.server_name() else {
-            return Ok(action.await);
-        };
-        let after = self.writes.of(write);
-        tokio::time::timeout(after, action)
-            .await
-            .map_err(|_| TimedOut {
-                server: name.to_string(),
-                after,
-            })
+        timed(self.server_name(), self.writes.of(write), action).await
     }
 }
 

@@ -109,14 +109,6 @@ pub enum McpAccess {
 }
 
 impl McpAccess {
-    /// The value as written in `config.toml`.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Read => "read",
-            Self::Write => "write",
-        }
-    }
-
     /// Whether the write tools are served.
     pub fn allows_write(self) -> bool {
         self == Self::Write
@@ -416,7 +408,6 @@ mod tests {
             std::fs::write(&path, format!("[mcp]\naccess = \"{word}\"\n")).unwrap();
             let cfg = super::super::Config::load_from_path(&path).unwrap().mcp;
             assert_eq!(cfg.access, access, "{word}");
-            assert_eq!(access.as_str(), word);
         }
     }
 

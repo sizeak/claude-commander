@@ -23,7 +23,7 @@ use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
 use claude_commander_viewmodel::resolve::{Resolution, Tier, resolve_project, resolve_session};
 
 use super::backends::ServerLabels;
-use super::format::{self, display_name, join_shown};
+use super::format::{self, display_name, join_shown, on, qualified};
 
 /// A session a tool's name resolved to.
 #[derive(Debug)]
@@ -178,9 +178,8 @@ fn ambiguous_sessions(
         candidates
             .iter()
             .map(|s| {
-                let mut parts = vec![s.project_name.clone(), extra(s)];
-                parts.extend(server(s).map(|n| format!("on {n}")));
-                format!("{} ({})", s.title, parts.join(", "))
+                let parts = [s.project_name.clone(), extra(s)];
+                qualified(&s.title, parts.into_iter().chain(server(s).map(on)))
             })
             .collect::<Vec<_>>()
     };

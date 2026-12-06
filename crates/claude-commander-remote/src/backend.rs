@@ -86,7 +86,7 @@ impl RemoteBackend {
     /// code never depends on this crate: [`Self::from_config`], boxed as a
     /// `CommanderBackend`.
     pub fn factory() -> RemoteBackendFactory {
-        Arc::new(|cfg| Ok(Arc::new(Self::from_config(cfg)?) as Arc<dyn CommanderBackend>))
+        Self::factory_of(Self::new)
     }
 
     /// The [`RemoteBackendFactory`] for a caller that only asks when it needs
@@ -94,7 +94,13 @@ impl RemoteBackend {
     /// call: [`Self::on_demand`] per config entry, so no poller runs for a
     /// remote between calls.
     pub fn on_demand_factory() -> RemoteBackendFactory {
-        Arc::new(|cfg| Ok(Arc::new(Self::on_demand(spec_for(cfg))?) as Arc<dyn CommanderBackend>))
+        Self::factory_of(Self::on_demand)
+    }
+
+    /// The factory that builds each config entry's backend with `build`,
+    /// boxed as a `CommanderBackend`.
+    fn factory_of(build: fn(RemoteServerSpec) -> BResult<Self>) -> RemoteBackendFactory {
+        Arc::new(move |cfg| Ok(Arc::new(build(spec_for(cfg))?) as Arc<dyn CommanderBackend>))
     }
 
     /// Like [`Self::new`], with an explicit poll cadence + backoff (tests inject

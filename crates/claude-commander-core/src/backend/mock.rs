@@ -253,10 +253,7 @@ impl MockBackend {
 
     /// Wait out any [`Self::set_delay`].
     async fn pause(&self) {
-        let delay = *self.delay.lock().unwrap();
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
-        }
+        sleep_for(&self.delay).await;
     }
 
     /// Make the session actions take `delay` before acting (a server slow
@@ -267,10 +264,7 @@ impl MockBackend {
 
     /// Wait out any [`Self::set_write_delay`].
     async fn pause_write(&self) {
-        let delay = *self.write_delay.lock().unwrap();
-        if let Some(delay) = delay {
-            tokio::time::sleep(delay).await;
-        }
+        sleep_for(&self.write_delay).await;
     }
 
     /// Make [`Self::send_message`] answer `NotFound`, as a server predating
@@ -500,6 +494,14 @@ impl MockBackend {
         Err(BackendError::Unavailable {
             reason: "unimplemented in mock".to_string(),
         })
+    }
+}
+
+/// Sleep for `delay`'s duration, if one is set.
+async fn sleep_for(delay: &Mutex<Option<std::time::Duration>>) {
+    let delay = *delay.lock().unwrap();
+    if let Some(delay) = delay {
+        tokio::time::sleep(delay).await;
     }
 }
 

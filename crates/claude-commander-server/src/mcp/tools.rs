@@ -188,7 +188,7 @@ impl CommanderMcp {
         answer(async {
             let fleet = self.fleet("look up sessions").await?;
             let info = resolve_confident(&fleet.sessions, &fleet.labels, name)
-                .map_err(|message| text(with_unreachable(message, &fleet), None))?;
+                .map_err(|message| text(with_unreachable(message, &fleet, "sessions"), None))?;
             let target = owner(&fleet, &info)?;
             let mut result = body(info, target).await.unwrap_or_else(|early| early);
             if let Some(sentence) = format::unreachable(&fleet.unreachable, "sessions") {
@@ -216,7 +216,7 @@ impl CommanderMcp {
         answer(async {
             let fleet = self.fleet("look up sessions").await?;
             let Resolved { info, note } = resolve(&fleet.sessions, &fleet.labels, name)
-                .map_err(|message| text(with_unreachable(message, &fleet), None))?;
+                .map_err(|message| text(with_unreachable(message, &fleet, "sessions"), None))?;
             let target = owner(&fleet, &info)?;
             let agent = fleet.states.get(&info.session_id).copied();
             let mut result = body(Found {
@@ -236,9 +236,9 @@ impl CommanderMcp {
 }
 
 /// `message` about a name that did not resolve, closed by the sentence naming
-/// the servers that did not answer: the name may be on one of them.
-fn with_unreachable(message: String, fleet: &Fleet) -> String {
-    match format::unreachable(&fleet.unreachable, "sessions") {
+/// the servers that did not answer: the name may be among their `what`.
+fn with_unreachable(message: String, fleet: &Fleet, what: &str) -> String {
+    match format::unreachable(&fleet.unreachable, what) {
         Some(sentence) => format!("{message} {sentence}"),
         None => message,
     }
@@ -470,18 +470,13 @@ impl CommanderMcp {
 /// that matched but has no sessions, which is why the projects are matched
 /// rather than the sessions' project names.
 fn sessions_in_project(fleet: &Fleet, query: &str) -> Answer<Vec<SessionInfo>> {
-    let named = |p: &ProjectInfo| match fleet.labels.project(&p.id) {
-        Some(server) => format!("{} (on {server})", p.name),
-        None => p.name.clone(),
-    };
+    let named =
+        |p: &ProjectInfo| format::qualified(&p.name, fleet.labels.project(&p.id).map(format::on));
     let matched = match_projects(&fleet.projects, query);
     if matched.is_empty() {
         let names: Vec<String> = fleet.projects.iter().map(named).collect();
-        let mut message = no_project_matches(query, None, &names);
-        if let Some(sentence) = format::unreachable(&fleet.unreachable, "projects") {
-            message = format!("{message} {sentence}");
-        }
-        return Err(text(message, None));
+        let message = no_project_matches(query, None, &names);
+        return Err(text(with_unreachable(message, fleet, "projects"), None));
     }
     let sessions: Vec<SessionInfo> = fleet
         .sessions
@@ -721,13 +716,11 @@ impl CommanderMcp {
 async fn message_not_found(target: &Target, info: &SessionInfo) -> CallToolResult {
     let name = on_server(&info.title, target);
     let id = info.session_id;
-    let still_listed = match target.server_name() {
-        None => false,
-        Some(_) => target
+    let still_listed = target.server_name().is_some()
+        && target
             .call(|b| async move { b.projects_and_sessions().await })
             .await
-            .is_ok_and(|(_, sessions)| sessions.iter().any(|s| s.session_id == id)),
-    };
+            .is_ok_and(|(_, sessions)| sessions.iter().any(|s| s.session_id == id));
     let why = match target.server_name() {
         Some(server) if still_listed => format!(
             "{server} does not accept messages. Its Claude Commander may predate send_message and need updating."
