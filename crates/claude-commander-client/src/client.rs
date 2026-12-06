@@ -79,8 +79,9 @@ const REVIEW_WRITE_TIMEOUT: Duration = Duration::from_secs(15);
 /// re-anchors every comment, then detects the agent's state and sends keys into
 /// tmux — but still well under [`REQUEST_TIMEOUT`].
 const APPLY_COMMENTS_TIMEOUT: Duration = Duration::from_secs(20);
-/// Per-request bound for `GET /github/repos`, the one route that runs *longer*
-/// than [`REQUEST_TIMEOUT`] rather than shorter.
+/// Per-request bound for `GET /github/repos`, one of the routes that run
+/// *longer* than [`REQUEST_TIMEOUT`] rather than shorter (the session writes
+/// are the others — see [`Budgets`]).
 ///
 /// The value is
 /// [`REPO_LIST_HTTP_TIMEOUT_SECS`](claude_commander_protocol::github::REPO_LIST_HTTP_TIMEOUT_SECS),
@@ -96,6 +97,34 @@ const APPLY_COMMENTS_TIMEOUT: Duration = Duration::from_secs(20);
 const REPO_LIST_TIMEOUT: Duration =
     Duration::from_secs(claude_commander_protocol::github::REPO_LIST_HTTP_TIMEOUT_SECS);
 
+/// The timeouts a [`RemoteClient`] is built with: the client-wide ceiling,
+/// and the per-request budgets of the session writes a caller relays. Fixed
+/// at [`Self::DEFAULT`] outside tests; a test scales them down to prove the
+/// ordering in milliseconds.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Budgets {
+    /// The client-wide ceiling ([`REQUEST_TIMEOUT`]).
+    pub(crate) request: Duration,
+    /// `create_session`'s budget
+    /// ([`CREATE_SESSION_HTTP_TIMEOUT_SECS`](claude_commander_protocol::api::CREATE_SESSION_HTTP_TIMEOUT_SECS)).
+    pub(crate) create_session: Duration,
+    /// The budget to send a message to, restart or stop a session
+    /// ([`SESSION_ACTION_HTTP_TIMEOUT_SECS`](claude_commander_protocol::api::SESSION_ACTION_HTTP_TIMEOUT_SECS)).
+    pub(crate) session_action: Duration,
+}
+
+impl Budgets {
+    pub(crate) const DEFAULT: Self = Self {
+        request: REQUEST_TIMEOUT,
+        create_session: Duration::from_secs(
+            claude_commander_protocol::api::CREATE_SESSION_HTTP_TIMEOUT_SECS,
+        ),
+        session_action: Duration::from_secs(
+            claude_commander_protocol::api::SESSION_ACTION_HTTP_TIMEOUT_SECS,
+        ),
+    };
+}
+
 /// The transport client for one remote `claude-commander-server`: the HTTP
 /// client, the resolved base URL, and the (redacted) bearer token. Cloneable via
 /// `Arc`; the poll task holds an `Arc` of this — never of the adapter backend —
@@ -105,6 +134,7 @@ pub struct RemoteClient {
     client: Client,
     base: Url,
     token: Option<SecretString>,
+    budgets: Budgets,
 }
 
 impl RemoteClient {
@@ -112,6 +142,11 @@ impl RemoteClient {
     /// malformed `base_url` or an un-buildable HTTP client — the first
     /// *reachability* result surfaces later through the poller, not here.
     pub fn new(spec: RemoteServerSpec) -> ClientResult<Self> {
+        Self::with_budgets(spec, Budgets::DEFAULT)
+    }
+
+    /// [`Self::new`] with the given timeouts.
+    pub(crate) fn with_budgets(spec: RemoteServerSpec, budgets: Budgets) -> ClientResult<Self> {
         let base = Url::parse(&spec.base_url)
             .map_err(|e| ClientError::InvalidRequest(format!("invalid server url: {e}")))?;
         if base.cannot_be_a_base() || base.host().is_none() {
@@ -130,7 +165,7 @@ impl RemoteClient {
         }
         let client = Client::builder()
             .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
+            .timeout(budgets.request)
             .build()
             .map_err(|e| ClientError::Unavailable {
                 reason: format!("could not build http client: {e}"),
@@ -140,6 +175,7 @@ impl RemoteClient {
             client,
             base,
             token: spec.token,
+            budgets,
         })
     }
 
@@ -340,9 +376,32 @@ impl RemoteClient {
         Ok(())
     }
 
+    /// [`Self::post_empty_ok`] with a per-request `timeout` replacing the
+    /// client-wide ceiling (the session writes — see [`Budgets`]).
+    async fn post_empty_ok_within(&self, url: Url, timeout: Duration) -> ClientResult<()> {
+        let response = self.send(self.client.post(url).timeout(timeout)).await?;
+        self.check(response).await?;
+        Ok(())
+    }
+
     /// POST a JSON body, discarding the (204) response.
     async fn post_json_ok<B: Serialize>(&self, url: Url, body: &B) -> ClientResult<()> {
         let response = self.send(self.client.post(url).json(body)).await?;
+        self.check(response).await?;
+        Ok(())
+    }
+
+    /// [`Self::post_json_ok`] with a per-request `timeout` replacing the
+    /// client-wide ceiling (the session writes — see [`Budgets`]).
+    async fn post_json_ok_within<B: Serialize>(
+        &self,
+        url: Url,
+        body: &B,
+        timeout: Duration,
+    ) -> ClientResult<()> {
+        let response = self
+            .send(self.client.post(url).json(body).timeout(timeout))
+            .await?;
         self.check(response).await?;
         Ok(())
     }
@@ -566,25 +625,44 @@ impl RemoteClient {
 
     // -- Session mutations --
 
+    // The session writes below run on their own budgets ([`Budgets`]), past
+    // the client-wide ceiling: a caller relaying one (MCP's write tools)
+    // waits a set time for it and must be the one to give up, with its "may
+    // still have happened" answer, rather than this client failing it first.
+
     pub async fn create_session(&self, opts: CreateSessionOpts) -> ClientResult<SessionId> {
-        let env: CreatedId<SessionId> = self.post_json(self.endpoint(&["sessions"]), &opts).await?;
+        let env: CreatedId<SessionId> = self
+            .post_json_within(
+                self.endpoint(&["sessions"]),
+                &opts,
+                self.budgets.create_session,
+            )
+            .await?;
         Ok(env.id)
     }
 
     pub async fn kill_session(&self, id: SessionId) -> ClientResult<()> {
-        self.post_empty_ok(self.session_url(id, &["kill"])).await
+        self.post_empty_ok_within(self.session_url(id, &["kill"]), self.budgets.session_action)
+            .await
     }
 
     pub async fn restart_session(&self, id: SessionId) -> ClientResult<()> {
-        self.post_empty_ok(self.session_url(id, &["restart"])).await
+        self.post_empty_ok_within(
+            self.session_url(id, &["restart"]),
+            self.budgets.session_action,
+        )
+        .await
     }
 
     /// Restart a session with a *fresh* agent conversation — the server relaunches
     /// the pane without the agent's resume flag, whatever its own
     /// `resume_session` config says.
     pub async fn restart_session_fresh(&self, id: SessionId) -> ClientResult<()> {
-        self.post_empty_ok(self.session_url(id, &["restart-fresh"]))
-            .await
+        self.post_empty_ok_within(
+            self.session_url(id, &["restart-fresh"]),
+            self.budgets.session_action,
+        )
+        .await
     }
 
     pub async fn delete_session(&self, id: SessionId) -> ClientResult<()> {
@@ -739,9 +817,10 @@ impl RemoteClient {
     pub async fn send_message(&self, id: SessionId, message: String) -> ClientResult<()> {
         claude_commander_protocol::message::normalize_message(&message)
             .map_err(|e| ClientError::InvalidRequest(e.to_string()))?;
-        self.post_json_ok(
+        self.post_json_ok_within(
             self.session_url(id, &["message"]),
             &claude_commander_protocol::api::SendMessageRequest { message },
+            self.budgets.session_action,
         )
         .await
     }
@@ -898,10 +977,9 @@ impl RemoteClient {
     /// server's 503 for a missing backing tool, as with tmux), which a frontend can
     /// word as "install gh on the server" rather than as a generic failure.
     ///
-    /// **The only route that outlasts [`REQUEST_TIMEOUT`], and it has to.** The
-    /// server runs `gh api --paginate` under its own budget
-    /// ([`DEFAULT_REPO_LIST_TIMEOUT_SECS`], 90s by default) — more than the 30s
-    /// ceiling every other request gets. Under that ceiling a large account's
+    /// **Outlasts [`REQUEST_TIMEOUT`], and has to.** The server runs `gh api
+    /// --paginate` under its own budget ([`DEFAULT_REPO_LIST_TIMEOUT_SECS`],
+    /// 90s by default) — more than the 30s ceiling a read gets. Under that ceiling a large account's
     /// listing surfaced as a transport timeout, i.e. "the server is down", when
     /// the server was merely still paginating; and giving up here does nothing
     /// about the `gh` on the far side, so each retry stacked another one. So this
@@ -1619,5 +1697,100 @@ mod session_edit_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod session_write_timeout_tests {
+    use super::*;
+    use axum::{Json, Router, http::StatusCode, routing::post};
+
+    /// The session writes a caller relays (create, send a message, restart,
+    /// stop) each get their own per-request budget, longer than the
+    /// client-wide ceiling: the relaying caller (MCP's write tools) waits
+    /// [`claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS`] or
+    /// [`claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS`] and must
+    /// be the one to give up, saying the write may still happen, rather than
+    /// this client's 30 s ceiling cutting it short as a plain failure.
+    ///
+    /// Scaled down: a 50 ms ceiling, 5 s write budgets, a server that answers
+    /// after 300 ms. A request on the ceiling alone (`mark_read`) times out;
+    /// the writes do not. Loopback only.
+    #[tokio::test]
+    async fn session_writes_outlast_the_client_ceiling() {
+        async fn slow() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let created = SessionId::new();
+        let app = Router::new()
+            .route(
+                "/api/sessions",
+                post(move || async move {
+                    slow().await;
+                    (
+                        StatusCode::CREATED,
+                        Json(serde_json::json!({ "id": created })),
+                    )
+                }),
+            )
+            .route(
+                "/api/sessions/{id}/{action}",
+                post(|| async {
+                    slow().await;
+                    StatusCode::NO_CONTENT
+                }),
+            );
+        let served = crate::test_server::serve(app).await;
+        let client = RemoteClient::with_budgets(
+            RemoteServerSpec {
+                name: "slow".into(),
+                base_url: format!("http://{}", served.addr),
+                token: None,
+            },
+            Budgets {
+                request: Duration::from_millis(50),
+                create_session: Duration::from_secs(5),
+                session_action: Duration::from_secs(5),
+            },
+        )
+        .unwrap();
+        let id = SessionId::new();
+
+        assert!(
+            client.mark_read(id).await.is_err(),
+            "the client-wide ceiling should have expired at 50ms"
+        );
+        let opts = CreateSessionOpts {
+            project_path: "/repo".into(),
+            title: "slow".into(),
+            program: None,
+            initial_prompt: None,
+            effort: None,
+            mode: None,
+            model: None,
+            base_branch: None,
+            section: None,
+            stack_parent: None,
+        };
+        assert_eq!(client.create_session(opts).await.unwrap(), created);
+        client.send_message(id, "hello".into()).await.unwrap();
+        client.restart_session(id).await.unwrap();
+        client.restart_session_fresh(id).await.unwrap();
+        client.kill_session(id).await.unwrap();
+    }
+
+    /// A write's budget outlasts the caller's wait for it, which outlasts
+    /// the default ceiling: the order the test above depends on, at the real
+    /// values.
+    #[test]
+    fn write_budgets_outlast_the_callers_wait() {
+        let b = Budgets::DEFAULT;
+        assert!(
+            b.create_session.as_secs() > claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS
+        );
+        assert!(
+            b.session_action.as_secs() > claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS
+        );
+        assert!(b.session_action > b.request);
     }
 }

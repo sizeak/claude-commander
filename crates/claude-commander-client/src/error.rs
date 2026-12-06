@@ -87,7 +87,7 @@ pub(crate) fn body_error(err: reqwest::Error) -> ClientError {
 /// error is logged at `debug` by the caller.
 fn short_transport_reason(err: &reqwest::Error) -> String {
     if err.is_timeout() {
-        "connection timed out".to_string()
+        claude_commander_protocol::api::TIMED_OUT_REASON.to_string()
     } else if err.is_connect() {
         "could not connect to server".to_string()
     } else if err.is_decode() {

@@ -156,6 +156,9 @@ pub struct MockBackend {
     /// When set, [`Self::send_message`] answers `NotFound`: a server too old
     /// to have the message route.
     no_message_route: Mutex<bool>,
+    /// When set, the session actions fail as a remote client's own request
+    /// timeout does ([`BackendError::timed_out`]).
+    writes_time_out: Mutex<bool>,
     conn_tx: watch::Sender<ConnectionState>,
     conn_rx: watch::Receiver<ConnectionState>,
     gen_tx: watch::Sender<u64>,
@@ -222,6 +225,7 @@ impl MockBackend {
             delay: Mutex::new(None),
             write_delay: Mutex::new(None),
             no_message_route: Mutex::new(false),
+            writes_time_out: Mutex::new(false),
             conn_tx,
             conn_rx,
             gen_tx,
@@ -262,9 +266,20 @@ impl MockBackend {
         *self.write_delay.lock().unwrap() = Some(delay);
     }
 
-    /// Wait out any [`Self::set_write_delay`].
-    async fn pause_write(&self) {
+    /// Wait out any [`Self::set_write_delay`], then fail as a timed-out
+    /// request if [`Self::set_writes_time_out`] is on.
+    async fn pause_write(&self) -> BResult<()> {
         sleep_for(&self.write_delay).await;
+        if *self.writes_time_out.lock().unwrap() {
+            return Err(BackendError::timed_out());
+        }
+        Ok(())
+    }
+
+    /// Make the session actions fail as a remote client's request timeout
+    /// does: the request may have reached the server.
+    pub fn set_writes_time_out(&self, on: bool) {
+        *self.writes_time_out.lock().unwrap() = on;
     }
 
     /// Make [`Self::send_message`] answer `NotFound`, as a server predating
@@ -596,7 +611,7 @@ impl CommanderBackend for MockBackend {
     }
 
     async fn create_session(&self, opts: CreateSessionOpts) -> BResult<SessionId> {
-        self.pause_write().await;
+        self.pause_write().await?;
         self.guard()?;
         self.created.lock().unwrap().push(opts);
         let id = SessionId::new();
@@ -629,21 +644,21 @@ impl CommanderBackend for MockBackend {
     }
 
     async fn kill_session(&self, id: SessionId) -> BResult<()> {
-        self.pause_write().await;
+        self.pause_write().await?;
         self.guard()?;
         self.killed.lock().unwrap().push(id);
         Ok(())
     }
 
     async fn restart_session(&self, id: SessionId) -> BResult<()> {
-        self.pause_write().await;
+        self.pause_write().await?;
         self.guard()?;
         self.restarted.lock().unwrap().push(id);
         Ok(())
     }
 
     async fn send_message(&self, id: SessionId, message: String) -> BResult<()> {
-        self.pause_write().await;
+        self.pause_write().await?;
         self.guard()?;
         if *self.no_message_route.lock().unwrap() {
             return Err(BackendError::NotFound);

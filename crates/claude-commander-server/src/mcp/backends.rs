@@ -45,16 +45,18 @@ pub const FAN_OUT_TIMEOUT: Duration = Duration::from_secs(3);
 /// diff can take a few seconds on a large branch.
 pub const ROUTED_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How long [`Target::act`] waits for a remote to create a session. Long,
-/// because creating one fetches the repository, adds a worktree and pulls its
-/// LFS objects before answering, and giving up early does not cancel the
-/// request: a caller told "failed" would retry and get a second session.
-pub const CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long [`Target::act`] waits for a remote to create a session:
+/// [`CREATE_SESSION_WAIT_SECS`](claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS),
+/// which the remote client's own budget for the request outlasts.
+pub const CREATE_TIMEOUT: Duration =
+    Duration::from_secs(claude_commander_protocol::api::CREATE_SESSION_WAIT_SECS);
 
 /// How long [`Target::act`] waits for a remote to send a message, restart or
-/// stop a session. Longer than a read: a restart relaunches the agent, and a
-/// message waits its turn behind any other being typed into that session.
-pub const ACT_TIMEOUT: Duration = Duration::from_secs(30);
+/// stop a session:
+/// [`SESSION_ACTION_WAIT_SECS`](claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS),
+/// which the remote client's own budget for the request outlasts.
+pub const ACT_TIMEOUT: Duration =
+    Duration::from_secs(claude_commander_protocol::api::SESSION_ACTION_WAIT_SECS);
 
 /// Which kind of action [`Target::act`] runs, which sets its timeout.
 #[derive(Debug, Clone, Copy)]
@@ -438,13 +440,27 @@ impl Target {
     /// that is a remote that did not answer within `write`'s timeout — the
     /// [`TimedOut`] that says it may still be happening. This machine's
     /// actions are not timed.
+    ///
+    /// A remote's client gives the request longer than this waits
+    /// ([`CREATE_SESSION_HTTP_TIMEOUT_SECS`](claude_commander_protocol::api::CREATE_SESSION_HTTP_TIMEOUT_SECS)),
+    /// so this should give up first; should the client's own timeout fire
+    /// anyway ([`BackendError::is_timed_out`]), that is the same "may still
+    /// be happening", and is answered as one.
     pub async fn act<T, F, Fut>(&self, write: Write, op: F) -> Result<BResult<T>, TimedOut>
     where
         F: FnOnce(Arc<dyn CommanderBackend>) -> Fut,
         Fut: Future<Output = BResult<T>>,
     {
+        let after = self.writes.of(write);
         let action = op(self.server.backend.clone());
-        timed(self.server_name(), self.writes.of(write), action).await
+        let result = timed(self.server_name(), after, action).await?;
+        match (result, self.server_name()) {
+            (Err(e), Some(server)) if e.is_timed_out() => Err(TimedOut {
+                server: server.to_string(),
+                after,
+            }),
+            (result, _) => Ok(result),
+        }
     }
 }
 

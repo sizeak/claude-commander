@@ -1950,6 +1950,33 @@ mod tests {
         );
     }
 
+    /// The backstop for the ordering above: should the remote's own client
+    /// time out first anyway (it reports `TIMED_OUT_REASON`), the request may
+    /// still have reached the server, so the answer is the same "may still
+    /// have happened" as for our own timeout — not a failure to retry.
+    #[tokio::test]
+    async fn a_remote_write_the_client_timed_out_may_still_happen() {
+        let dir = TempDir::new().unwrap();
+        let buildbox = remote("buildbox", "webapp", &["Login fix"]);
+        buildbox.set_writes_time_out(true);
+        let mcp = fleet_with(
+            &dir,
+            &[],
+            &[("buildbox", buildbox.clone())],
+            McpAccess::Write,
+        );
+        assert_eq!(
+            send(&mcp, "Login fix", "hello").await,
+            "buildbox did not answer within 30 seconds, but the message may still have been \
+             sent to Login fix. Check with read_session_output before sending it again."
+        );
+        let created = create_on(&mcp, Some("buildbox"), "webapp", Some("Slow")).await;
+        assert!(
+            created.contains("the session may still have been started there"),
+            "{created}"
+        );
+    }
+
     /// A remote too old to have the message route answers 404, which is not
     /// "no such session": the session is still listed there, so the answer
     /// says that server may need updating.

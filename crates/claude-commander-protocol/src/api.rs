@@ -128,6 +128,48 @@ pub struct SendMessageRequest {
     pub message: String,
 }
 
+/// How long, in seconds, a caller relaying a session create to a server (MCP's
+/// `create_session` on a remote) waits for it before answering that the
+/// session may still have been created. Long, because creating one fetches
+/// the repository, adds a worktree and pulls its LFS objects before
+/// answering, and giving up does not cancel the request: a caller told
+/// "failed" would retry and get a second session.
+pub const CREATE_SESSION_WAIT_SECS: u64 = 120;
+
+/// How long, in seconds, such a caller waits for a server to send a message,
+/// restart or stop a session. Longer than a read: a restart relaunches the
+/// agent, and a message waits its turn behind any other being typed into
+/// that session.
+pub const SESSION_ACTION_WAIT_SECS: u64 = 30;
+
+/// How much longer, in seconds, a client's HTTP request for one of those
+/// writes is given than the caller's wait above. **The caller must give up
+/// first** — its answer is "it may still have happened, check before
+/// retrying", where the transport's own timeout reads as a failure to retry —
+/// so the HTTP budget must strictly outlast the wait. The margin covers
+/// connecting and the response's trip back.
+pub const WRITE_HTTP_MARGIN_SECS: u64 = 15;
+
+/// The HTTP budget, in seconds, for creating a session.
+pub const CREATE_SESSION_HTTP_TIMEOUT_SECS: u64 = CREATE_SESSION_WAIT_SECS + WRITE_HTTP_MARGIN_SECS;
+
+/// The HTTP budget, in seconds, for sending a message to, restarting or
+/// stopping a session.
+pub const SESSION_ACTION_HTTP_TIMEOUT_SECS: u64 = SESSION_ACTION_WAIT_SECS + WRITE_HTTP_MARGIN_SECS;
+
+const _: () = assert!(
+    CREATE_SESSION_HTTP_TIMEOUT_SECS > CREATE_SESSION_WAIT_SECS
+        && SESSION_ACTION_HTTP_TIMEOUT_SECS > SESSION_ACTION_WAIT_SECS,
+    "a write's HTTP budget must strictly outlast the caller's wait for it"
+);
+
+/// The reason a client reports for a request that ran out of time — which,
+/// unlike a refused connection, may have reached the server and still be
+/// running there. A transport-neutral error carries it as text, so a caller
+/// relaying a write compares against this to tell "may still happen" from
+/// "failed".
+pub const TIMED_OUT_REASON: &str = "connection timed out";
+
 /// Request to toggle (or set) a file's reviewed mark. Carries only the display
 /// path — the server resolves the file in the *current* review diff and hashes
 /// that, so clients never echo (or cache) the full `FileDiff` and a mark can't
