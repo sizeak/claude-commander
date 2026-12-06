@@ -300,18 +300,6 @@ impl McpRemotes {
     }
 }
 
-/// [`start_with_remotes`] with no remote servers, so MCP answers about this
-/// machine only whatever `[mcp] include_remote_servers` says.
-pub async fn start(
-    service: CommanderService,
-    cfg: &ServerConfig,
-    auth: AuthConfig,
-    mcp: &McpConfig,
-    overrides: &ServerOverrides,
-) -> Result<EmbeddedServer, StartError> {
-    start_with_remotes(service, cfg, auth, mcp, overrides, McpRemotes::none()).await
-}
-
 /// Bind the configured address and serve the API on a background task — and,
 /// when `mcp.enabled`, the MCP listener on its own address beside it, covering
 /// `remotes` too when `[mcp] include_remote_servers` is on.
@@ -333,7 +321,7 @@ pub async fn start(
 ///
 /// `overrides` says which of `cfg`'s values did not come from config.toml
 /// (see [`mcp_preflight`]).
-pub async fn start_with_remotes(
+pub async fn start(
     service: CommanderService,
     cfg: &ServerConfig,
     auth: AuthConfig,
@@ -516,6 +504,17 @@ pub fn settle_mcp_token(mcp: &mut McpConfig, config_path: &Path) -> McpTokenOutc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`start`] with no remote servers.
+    async fn start_local(
+        service: CommanderService,
+        cfg: &ServerConfig,
+        auth: AuthConfig,
+        mcp: &McpConfig,
+        overrides: &ServerOverrides,
+    ) -> Result<EmbeddedServer, StartError> {
+        start(service, cfg, auth, mcp, overrides, McpRemotes::none()).await
+    }
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
     #[test]
@@ -598,7 +597,7 @@ mod tests {
             ..Default::default()
         };
 
-        let err = start(
+        let err = start_local(
             state.service.clone(),
             &cfg,
             AuthConfig::Disabled,
@@ -621,7 +620,7 @@ mod tests {
             ..Default::default()
         };
 
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &cfg,
             AuthConfig::Disabled,
@@ -651,7 +650,7 @@ mod tests {
             port: 0,
             ..Default::default()
         };
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &cfg,
             AuthConfig::Token("sekret".into()),
@@ -696,7 +695,7 @@ mod tests {
             ..Default::default()
         };
 
-        let first = start(
+        let first = start_local(
             state.service.clone(),
             &cfg,
             AuthConfig::Disabled,
@@ -712,7 +711,7 @@ mod tests {
         let mut last = None;
         for _ in 0..100 {
             tokio::task::yield_now().await;
-            match start(
+            match start_local(
                 state.service.clone(),
                 &ServerConfig {
                     port,
@@ -739,7 +738,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
 
-        let first = start(
+        let first = start_local(
             state.service.clone(),
             &ServerConfig {
                 port: 0,
@@ -752,7 +751,7 @@ mod tests {
         .await
         .expect("first bind");
 
-        let err = start(
+        let err = start_local(
             state.service.clone(),
             &ServerConfig {
                 port: first.addr().port(),
@@ -809,7 +808,7 @@ mod tests {
         let state = crate::handlers::test_support::test_state(&dir);
         let mut mcp = mcp_cfg("mcp-token");
         mcp.enabled = false;
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -830,7 +829,7 @@ mod tests {
     async fn mcp_requires_its_own_token_and_not_the_admin_one() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -875,7 +874,7 @@ mod tests {
     async fn the_mcp_port_serves_nothing_but_mcp() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -915,7 +914,7 @@ mod tests {
         let state = crate::handlers::test_support::test_state(&dir);
         let mut mcp = mcp_cfg("mcp-token");
         mcp.allowed_hosts.push("cc.example.com".into());
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -952,7 +951,7 @@ mod tests {
     async fn mcp_needs_its_token_even_when_the_api_has_no_auth() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Disabled,
@@ -976,7 +975,7 @@ mod tests {
         api: &ServerConfig,
         mcp: &McpConfig,
     ) -> StartError {
-        let mut server = start(
+        let mut server = start_local(
             service,
             api,
             AuthConfig::Token("admin".into()),
@@ -1137,7 +1136,7 @@ mod tests {
     async fn initialize_then_call_overview_over_http() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -1209,7 +1208,7 @@ mod tests {
                 access,
                 ..mcp_cfg("mcp-token")
             };
-            let server = start(
+            let server = start_local(
                 state.service.clone(),
                 &api_cfg(),
                 AuthConfig::Token("admin".into()),
@@ -1300,7 +1299,7 @@ mod tests {
         let state = crate::handlers::test_support::test_state(&dir);
         let mut mcp = mcp_cfg("mcp-token");
         mcp.bind = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -1329,7 +1328,7 @@ mod tests {
     async fn every_mcp_method_needs_the_token() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -1370,7 +1369,7 @@ mod tests {
     async fn without_the_feature_enabled_mcp_does_not_listen() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let server = start(
+        let server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Token("admin".into()),
@@ -1533,7 +1532,7 @@ mod tests {
     async fn join_returns_and_stops_the_api_when_the_mcp_listener_stops() {
         let dir = tempfile::tempdir().unwrap();
         let state = crate::handlers::test_support::test_state(&dir);
-        let mut server = start(
+        let mut server = start_local(
             state.service.clone(),
             &api_cfg(),
             AuthConfig::Disabled,

@@ -15,8 +15,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use claude_commander_core::agent::strip_ansi;
-use claude_commander_core::api::CommanderService;
-use claude_commander_core::backend::{BackendError, LocalBackend};
+use claude_commander_core::backend::BackendError;
 use claude_commander_core::config::McpAccess;
 use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_core::telemetry::FrontendInfo;
@@ -147,16 +146,6 @@ pub struct Found {
 }
 
 impl CommanderMcp {
-    /// Answer about this machine's sessions only.
-    pub fn new(service: CommanderService, access: McpAccess) -> Self {
-        let app = service.frontend().clone();
-        Self::serving(
-            app,
-            access,
-            McpBackends::local(Arc::new(LocalBackend::new(service))),
-        )
-    }
-
     /// Answer about `backends`' sessions, as the application `app`. The
     /// handler for `access`: the read tools, plus the write tools only at
     /// [`McpAccess::Write`]. Below that they are not registered at all — not
@@ -786,6 +775,8 @@ impl ServerHandler for CommanderMcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use claude_commander_core::api::CommanderService;
+    use claude_commander_core::backend::LocalBackend;
     use claude_commander_core::config::storage::AppState as CoreState;
     use claude_commander_core::session::{Project, SessionStatus, WorktreeSession};
     use tempfile::TempDir;
@@ -802,7 +793,11 @@ mod tests {
     impl Handle {
         fn new(service: CommanderService, access: McpAccess) -> Self {
             Self {
-                mcp: CommanderMcp::new(service.clone(), access),
+                mcp: CommanderMcp::serving(
+                    service.frontend().clone(),
+                    access,
+                    McpBackends::local(Arc::new(LocalBackend::new(service.clone()))),
+                ),
                 service,
             }
         }

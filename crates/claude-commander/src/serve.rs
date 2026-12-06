@@ -172,7 +172,7 @@ pub async fn start(
         mcp,
         ..
     } = plan;
-    match embed::start_with_remotes(service, &cfg, auth, &mcp, &overrides, remotes).await {
+    match embed::start(service, &cfg, auth, &mcp, &overrides, remotes).await {
         Ok(server) => {
             let status = listening_status(server.url(), token, server.mcp_error());
             (Some(server), status)

@@ -178,7 +178,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // pre-flight, what is left to fail is the MCP bind (a taken port), and
     // that is fatal here for the same reason; returning drops, so aborts, the
     // API.
-    let server = embed::start_with_remotes(service, &cfg, auth, &mcp, &overrides, remotes).await?;
+    let server = embed::start(service, &cfg, auth, &mcp, &overrides, remotes).await?;
     if let Some(e) = server.mcp_error() {
         return Err(format!("MCP not started: {e}").into());
     }
