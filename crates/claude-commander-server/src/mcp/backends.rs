@@ -238,6 +238,9 @@ impl Fleet {
         let name = target.server_name().map(str::to_owned);
         self.reachable.push(target.clone());
         for project in projects {
+            if self.projects.iter().any(|p| p.id == project.id) {
+                continue;
+            }
             if let Some(name) = &name {
                 self.labels.insert_project(project.id, name.clone());
             }
@@ -372,6 +375,34 @@ mod tests {
         local.set_failing(true);
         let backends = McpBackends::local(local).with_remote("buildbox", mock("buildbox"));
         assert!(backends.fleet().await.is_err());
+    }
+
+    /// A remote entry that points back at this machine reports this
+    /// machine's projects and sessions again. The first reading — this
+    /// machine's — owns each id: listed once, and not labelled as the
+    /// remote's.
+    #[tokio::test]
+    async fn a_remote_pointing_back_relabels_nothing() {
+        let mut snapshot = empty_snapshot();
+        let pid = ProjectId::new();
+        snapshot.projects.push(ProjectInfo {
+            id: pid,
+            name: "commander".into(),
+            repo_path: "/repo".into(),
+            main_branch: "main".into(),
+            session_ids: vec![],
+            origin_url: None,
+            workspace: None,
+        });
+        let local = Arc::new(MockBackend::new("local", snapshot.clone()));
+        let loopback = Arc::new(MockBackend::new("loopback", snapshot));
+        let fleet = McpBackends::local(local)
+            .with_remote("loopback", loopback)
+            .fleet()
+            .await
+            .unwrap();
+        assert_eq!(fleet.projects.len(), 1);
+        assert_eq!(fleet.labels.project(&pid), None);
     }
 
     /// A remote's routed call is bounded; this machine's is not.
