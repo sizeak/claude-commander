@@ -33,7 +33,7 @@ use rmcp::{
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::backends::{Fleet, McpBackends, NoServer, Target};
+use super::backends::{Fleet, McpBackends, NoServer, Target, TimedOut, Write};
 use super::format;
 use super::resolve::{
     Resolved, no_project_matches, resolve, resolve_confident, resolve_project_confident,
@@ -538,12 +538,17 @@ impl CommanderMcp {
                 ));
             }
             let id = info.session_id;
-            tool_err(
-                target
-                    .call(|b| async move { b.send_message(id, message).await })
-                    .await,
-                &format!("send to {name}"),
-            )?;
+            let sent = target
+                .act(Write::Act, |b| async move { b.send_message(id, message).await })
+                .await
+                .map_err(|t| {
+                    may_still_happen(
+                        &t,
+                        &format!("the message may still have been sent to {}", info.title),
+                        "Check with read_session_output before sending it again.",
+                    )
+                })?;
+            tool_err(sent, &format!("send to {name}"))?;
             Ok(text(
                 format!("Sent to {name}."),
                 Some(serde_json::json!({
@@ -613,12 +618,20 @@ impl CommanderMcp {
                 stack_parent: None,
             };
             let place = on_server(&project.name, &target);
-            let id = tool_err(
-                target
-                    .call(|b| async move { b.create_session(opts).await })
-                    .await,
-                &format!("start a session in {place}"),
-            )?;
+            let created = target
+                .act(
+                    Write::Create,
+                    |b| async move { b.create_session(opts).await },
+                )
+                .await
+                .map_err(|t| {
+                    may_still_happen(
+                        &t,
+                        "the session may still have been started there",
+                        CHECK_THE_LIST,
+                    )
+                })?;
+            let id = tool_err(created, &format!("start a session in {place}"))?;
             Ok(text(
                 format!("Started {title} in {place}."),
                 Some(serde_json::json!({
@@ -647,12 +660,14 @@ impl CommanderMcp {
         self.act_on_session(&session, |info, target| async move {
             let name = on_server(&info.title, &target);
             let id = info.session_id;
-            tool_err(
-                target
-                    .call(|b| async move { b.restart_session(id).await })
-                    .await,
-                &format!("restart {name}"),
-            )?;
+            let restarted = target
+                .act(Write::Act, |b| async move { b.restart_session(id).await })
+                .await
+                .map_err(|t| {
+                    let what = format!("{} may still have been restarted", info.title);
+                    may_still_happen(&t, &what, CHECK_THE_LIST)
+                })?;
+            tool_err(restarted, &format!("restart {name}"))?;
             Ok(text(format!("Restarted {name}."), None))
         })
         .await
@@ -676,12 +691,14 @@ impl CommanderMcp {
                 return Ok(text(format!("{name} is already stopped."), None));
             }
             let id = info.session_id;
-            tool_err(
-                target
-                    .call(|b| async move { b.kill_session(id).await })
-                    .await,
-                &format!("stop {name}"),
-            )?;
+            let stopped = target
+                .act(Write::Act, |b| async move { b.kill_session(id).await })
+                .await
+                .map_err(|t| {
+                    let what = format!("{} may still have been stopped", info.title);
+                    may_still_happen(&t, &what, CHECK_THE_LIST)
+                })?;
+            tool_err(stopped, &format!("stop {name}"))?;
             Ok(text(
                 format!(
                     "Stopped {name}. Its worktree and branch are kept; restart_session brings it back."
@@ -691,6 +708,20 @@ impl CommanderMcp {
         })
         .await
     }
+}
+
+/// What a timed-out action's answer tells the model to do before retrying.
+const CHECK_THE_LIST: &str = "Check with list_sessions before trying again.";
+
+/// The answer for a remote action that outlasted its timeout. Giving up on
+/// the request does not cancel it, so this is not "failed": `what` says what
+/// may still have happened, and `check` how to find out before a retry
+/// duplicates it.
+fn may_still_happen(timed_out: &TimedOut, what: &str, check: &str) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(format!(
+        "{}, but {what}. {check}",
+        timed_out.sentence()
+    ))])
 }
 
 /// The answer when `create_session`'s `server` names no server it can use.
@@ -1744,16 +1775,21 @@ mod tests {
     async fn writes_act_only_on_a_confident_name() {
         let dir = TempDir::new().unwrap();
         let buildbox = remote("buildbox", "webapp", &["Login fix"]);
+        // A fixed id, so its 4-character prefix has the digit that makes the
+        // id-prefix tier consider it.
+        let id = "3fa91111-0000-4000-8000-000000000000";
+        let mut snapshot = buildbox.snapshot().await.unwrap();
+        let session_id: claude_commander_protocol::session::SessionId =
+            serde_json::from_value(serde_json::json!(id)).unwrap();
+        snapshot.sessions[0].session_id = session_id;
+        snapshot.projects[0].session_ids = vec![session_id];
+        buildbox.set_snapshot(snapshot);
         let mcp = fleet_with(
             &dir,
             &[],
             &[("buildbox", buildbox.clone())],
             McpAccess::Write,
         );
-        let id = session_named(&buildbox, "Login fix")
-            .await
-            .session_id
-            .to_string();
         for loose in ["l", "login", "log fi", &id[..4]] {
             let answer = send(&mcp, loose, "hello").await;
             assert!(
@@ -1772,7 +1808,7 @@ mod tests {
         assert!(buildbox.sent_messages().is_empty());
         assert!(buildbox.restarted_sessions().is_empty());
 
-        for exact in ["Login fix", "login-fix", "LOGIN FIX", &id[..8], &id] {
+        for exact in ["Login fix", "login-fix", "LOGIN FIX", &id[..8], id] {
             assert_eq!(
                 send(&mcp, exact, "hello").await,
                 "Sent to Login fix on buildbox.",
@@ -1804,6 +1840,85 @@ mod tests {
              devbox is unreachable, so its sessions are not included."
         );
         assert_eq!(buildbox.sent_messages().len(), 1);
+    }
+
+    /// A remote's actions are not held to the routed read timeout: creating
+    /// a session fetches, adds a worktree and pulls LFS objects, and a
+    /// message may wait its turn behind another. A write slower than the
+    /// read timeout (100 ms here) but within its own still lands.
+    #[tokio::test]
+    async fn a_slow_remote_write_outlasts_the_read_timeout() {
+        let dir = TempDir::new().unwrap();
+        let buildbox = remote("buildbox", "webapp", &["Login fix"]);
+        buildbox.set_write_delay(Duration::from_millis(300));
+        let mcp = fleet_with(
+            &dir,
+            &[],
+            &[("buildbox", buildbox.clone())],
+            McpAccess::Write,
+        );
+        assert_eq!(
+            send(&mcp, "Login fix", "hello").await,
+            "Sent to Login fix on buildbox."
+        );
+        assert_eq!(
+            create_on(&mcp, Some("buildbox"), "webapp", Some("Retry")).await,
+            "Started Retry in webapp on buildbox."
+        );
+    }
+
+    /// A write that outlasts even its own timeout may still happen — the
+    /// request is not cancelled by giving up on it — so the answer says to
+    /// check before retrying rather than inviting a duplicate.
+    #[tokio::test]
+    async fn a_timed_out_remote_write_says_it_may_still_happen() {
+        let dir = TempDir::new().unwrap();
+        let buildbox = remote("buildbox", "webapp", &["Login fix"]);
+        buildbox.set_write_delay(Duration::from_secs(30));
+        let mut mcp = fleet_with(
+            &dir,
+            &[],
+            &[("buildbox", buildbox.clone())],
+            McpAccess::Write,
+        );
+        mcp.mcp.backends = mcp
+            .mcp
+            .backends
+            .clone()
+            .with_write_timeouts(Duration::from_millis(50), Duration::from_millis(50));
+
+        let created = mcp
+            .create_session(Parameters(CreateSessionArgs {
+                project: "webapp".into(),
+                prompt: "Look into it".into(),
+                title: Some("Slow".into()),
+                server: Some("buildbox".into()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(created.is_error, Some(true));
+        assert_eq!(
+            body(&created),
+            "buildbox did not answer within 50 ms, but the session may still have been \
+             started there. Check with list_sessions before trying again."
+        );
+        let sent = send(&mcp, "Login fix", "hello").await;
+        assert_eq!(
+            sent,
+            "buildbox did not answer within 50 ms, but the message may still have been \
+             sent to Login fix. Check with read_session_output before sending it again."
+        );
+        let restarted = body(
+            &mcp.restart_session(Parameters(ActOnSessionArgs {
+                session: "Login fix".into(),
+            }))
+            .await
+            .unwrap(),
+        );
+        assert!(
+            restarted.contains("may still have been restarted"),
+            "{restarted}"
+        );
     }
 
     /// A write's name matching sessions on two servers is asked about, each

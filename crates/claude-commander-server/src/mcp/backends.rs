@@ -10,7 +10,8 @@
 //!   answer. Only this machine's own failure is an error.
 //! - [`Fleet::target`] routes an operation on a session to the backend that
 //!   owns it, as a [`Target`] whose [`call`](Target::call) bounds a remote's
-//!   answer by [`ROUTED_TIMEOUT`].
+//!   answer by [`ROUTED_TIMEOUT`], and whose [`act`](Target::act) bounds a
+//!   remote action by [`CREATE_TIMEOUT`] or [`ACT_TIMEOUT`].
 //!
 //! **No recursion.** A remote server reports only its own sessions, so the
 //! fleet is exactly this machine plus each configured remote, never a remote's
@@ -44,6 +45,68 @@ pub const FAN_OUT_TIMEOUT: Duration = Duration::from_secs(3);
 /// diff can take a few seconds on a large branch.
 pub const ROUTED_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long [`Target::act`] waits for a remote to create a session. Long,
+/// because creating one fetches the repository, adds a worktree and pulls its
+/// LFS objects before answering, and giving up early does not cancel the
+/// request: a caller told "failed" would retry and get a second session.
+pub const CREATE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long [`Target::act`] waits for a remote to send a message, restart or
+/// stop a session. Longer than a read: a restart relaunches the agent, and a
+/// message waits its turn behind any other being typed into that session.
+pub const ACT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Which kind of action [`Target::act`] runs, which sets its timeout.
+#[derive(Debug, Clone, Copy)]
+pub enum Write {
+    /// Creating a session: [`CREATE_TIMEOUT`].
+    Create,
+    /// Sending a message, restarting or stopping: [`ACT_TIMEOUT`].
+    Act,
+}
+
+/// The remote action timeouts, by [`Write`] kind.
+#[derive(Debug, Clone, Copy)]
+struct WriteTimeouts {
+    create: Duration,
+    act: Duration,
+}
+
+impl WriteTimeouts {
+    const DEFAULT: Self = Self {
+        create: CREATE_TIMEOUT,
+        act: ACT_TIMEOUT,
+    };
+
+    fn of(self, write: Write) -> Duration {
+        match write {
+            Write::Create => self.create,
+            Write::Act => self.act,
+        }
+    }
+}
+
+/// A remote action that did not answer within its timeout. Not a failure:
+/// the request was sent and may still complete.
+#[derive(Debug)]
+pub struct TimedOut {
+    /// The remote server's name.
+    pub server: String,
+    /// How long it was given.
+    pub after: Duration,
+}
+
+impl TimedOut {
+    /// "buildbox did not answer within 2 minutes".
+    pub fn sentence(&self) -> String {
+        format!(
+            "{} did not answer within {}",
+            self.server,
+            seconds(self.after)
+        )
+    }
+}
+
 /// One server the tools cover: this machine (no name) or a named remote.
 #[derive(Clone)]
 struct Server {
@@ -58,6 +121,7 @@ pub struct McpBackends {
     servers: Arc<[Server]>,
     fan_out_timeout: Duration,
     routed_timeout: Duration,
+    write_timeouts: WriteTimeouts,
 }
 
 impl McpBackends {
@@ -70,6 +134,7 @@ impl McpBackends {
             }]),
             fan_out_timeout: FAN_OUT_TIMEOUT,
             routed_timeout: ROUTED_TIMEOUT,
+            write_timeouts: WriteTimeouts::DEFAULT,
         }
     }
 
@@ -115,6 +180,15 @@ impl McpBackends {
         }
     }
 
+    /// Replace the remote action timeouts (tests use milliseconds).
+    #[cfg(test)]
+    pub fn with_write_timeouts(self, create: Duration, act: Duration) -> Self {
+        Self {
+            write_timeouts: WriteTimeouts { create, act },
+            ..self
+        }
+    }
+
     /// Read every server concurrently into one [`Fleet`]. This machine's own
     /// failure is the error; a remote's (or its silence past
     /// [`FAN_OUT_TIMEOUT`]) only lands it in [`Fleet::unreachable`].
@@ -134,6 +208,7 @@ impl McpBackends {
                     let target = Target {
                         server: server.clone(),
                         timeout: self.routed_timeout,
+                        writes: self.write_timeouts,
                     };
                     fleet.add(target, projects, sessions, states.states);
                 }
@@ -168,11 +243,12 @@ async fn bounded<T>(
         })
 }
 
-/// A timeout as words: "3 seconds", or milliseconds below one.
+/// A timeout as words: "3 seconds", "2 minutes", or milliseconds below one.
 fn seconds(d: Duration) -> String {
     match d.as_secs() {
         0 => format!("{} ms", d.as_millis()),
         1 => "1 second".to_string(),
+        n if n >= 120 && n % 60 == 0 => format!("{} minutes", n / 60),
         n => format!("{n} seconds"),
     }
 }
@@ -317,6 +393,7 @@ pub enum NoServer {
 pub struct Target {
     server: Server,
     timeout: Duration,
+    writes: WriteTimeouts,
 }
 
 impl Target {
@@ -335,6 +412,28 @@ impl Target {
         let read = op(self.server.backend.clone());
         bounded(self.server_name(), self.timeout, read).await
     }
+
+    /// Run the action `op` against the owning backend: its result, or — when
+    /// that is a remote that did not answer within `write`'s timeout — the
+    /// [`TimedOut`] that says it may still be happening. This machine's
+    /// actions are not timed.
+    pub async fn act<T, F, Fut>(&self, write: Write, op: F) -> Result<BResult<T>, TimedOut>
+    where
+        F: FnOnce(Arc<dyn CommanderBackend>) -> Fut,
+        Fut: Future<Output = BResult<T>>,
+    {
+        let action = op(self.server.backend.clone());
+        let Some(name) = self.server_name() else {
+            return Ok(action.await);
+        };
+        let after = self.writes.of(write);
+        tokio::time::timeout(after, action)
+            .await
+            .map_err(|_| TimedOut {
+                server: name.to_string(),
+                after,
+            })
+    }
 }
 
 #[cfg(test)]
@@ -352,6 +451,8 @@ mod tests {
         assert_eq!(seconds(Duration::from_secs(3)), "3 seconds");
         assert_eq!(seconds(Duration::from_secs(1)), "1 second");
         assert_eq!(seconds(Duration::from_millis(50)), "50 ms");
+        assert_eq!(seconds(CREATE_TIMEOUT), "2 minutes");
+        assert_eq!(seconds(ACT_TIMEOUT), "30 seconds");
     }
 
     /// A remote the factory cannot build is still listed, as unreachable.
@@ -416,6 +517,7 @@ mod tests {
                 backend: remote,
             },
             timeout: Duration::from_millis(20),
+            writes: WriteTimeouts::DEFAULT,
         };
         let err = target
             .call(|b| async move { b.snapshot().await })

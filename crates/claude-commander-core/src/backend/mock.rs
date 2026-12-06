@@ -148,6 +148,14 @@ pub struct MockBackend {
     /// When set, the queries ([`Self::snapshot`], [`Self::agent_states`],
     /// [`Self::preview`]) sleep this long first: a slow server.
     delay: Mutex<Option<std::time::Duration>>,
+    /// When set, the session actions ([`Self::create_session`],
+    /// [`Self::send_message`], [`Self::restart_session`],
+    /// [`Self::kill_session`]) sleep this long first, then do what they do: a
+    /// server slow to act, whose reads are still quick.
+    write_delay: Mutex<Option<std::time::Duration>>,
+    /// When set, [`Self::send_message`] answers `NotFound`: a server too old
+    /// to have the message route.
+    no_message_route: Mutex<bool>,
     conn_tx: watch::Sender<ConnectionState>,
     conn_rx: watch::Receiver<ConnectionState>,
     gen_tx: watch::Sender<u64>,
@@ -212,6 +220,8 @@ impl MockBackend {
             previews: Mutex::new(HashMap::new()),
             previewed: Mutex::new(Vec::new()),
             delay: Mutex::new(None),
+            write_delay: Mutex::new(None),
+            no_message_route: Mutex::new(false),
             conn_tx,
             conn_rx,
             gen_tx,
@@ -247,6 +257,26 @@ impl MockBackend {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
+    }
+
+    /// Make the session actions take `delay` before acting (a server slow
+    /// to act); the queries are unaffected.
+    pub fn set_write_delay(&self, delay: std::time::Duration) {
+        *self.write_delay.lock().unwrap() = Some(delay);
+    }
+
+    /// Wait out any [`Self::set_write_delay`].
+    async fn pause_write(&self) {
+        let delay = *self.write_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    /// Make [`Self::send_message`] answer `NotFound`, as a server predating
+    /// `POST /api/sessions/{id}/message` does.
+    pub fn set_no_message_route(&self, missing: bool) {
+        *self.no_message_route.lock().unwrap() = missing;
     }
 
     /// Make every query fail with `Unavailable` (a downed server).
@@ -564,6 +594,7 @@ impl CommanderBackend for MockBackend {
     }
 
     async fn create_session(&self, opts: CreateSessionOpts) -> BResult<SessionId> {
+        self.pause_write().await;
         self.guard()?;
         self.created.lock().unwrap().push(opts);
         let id = SessionId::new();
@@ -596,19 +627,25 @@ impl CommanderBackend for MockBackend {
     }
 
     async fn kill_session(&self, id: SessionId) -> BResult<()> {
+        self.pause_write().await;
         self.guard()?;
         self.killed.lock().unwrap().push(id);
         Ok(())
     }
 
     async fn restart_session(&self, id: SessionId) -> BResult<()> {
+        self.pause_write().await;
         self.guard()?;
         self.restarted.lock().unwrap().push(id);
         Ok(())
     }
 
     async fn send_message(&self, id: SessionId, message: String) -> BResult<()> {
+        self.pause_write().await;
         self.guard()?;
+        if *self.no_message_route.lock().unwrap() {
+            return Err(BackendError::NotFound);
+        }
         self.sent_messages.lock().unwrap().push((id, message));
         Ok(())
     }
