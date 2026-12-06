@@ -61,10 +61,13 @@ raw keys.
   call that names one is refused.
 - **Text, not keys.** `send_message` takes plain text of up to 2000 characters.
   Control characters other than newline and tab are refused, so a message cannot
-  press Escape or Ctrl-C. So is a line starting with `!` or `/` (in Claude Code
-  those run a shell command and a slash command) — any line, not only the first —
-  or with an invisible character such as a byte-order mark or zero-width space,
-  which would otherwise hide a `!` behind it. So are bidi override and isolate
+  press Escape or Ctrl-C. So is a message starting with `!` or `/` (in Claude
+  Code those run a shell command and a slash command). Only the first line
+  counts: a multi-line message is only ever delivered as one bracketed paste (see
+  below), so a later line can never be submitted on its own, and a line that is
+  just `/etc/hosts` is text. A line starting with an invisible character such as
+  a byte-order mark or zero-width space, which would otherwise hide a `!` behind
+  it, is refused on any line. So are bidi override and isolate
   characters and the Unicode line and paragraph separators. A bare number is
   allowed, so a numbered prompt can still be answered. `create_session`'s prompt
   follows the same rules and also may not start with `-`, and its `title` must
@@ -205,7 +208,7 @@ claude mcp add --transport http commander http://127.0.0.1:7880/mcp \
   agent's command line, so even text that looks like a flag is the prompt, and
   a prompt starting with `-` is refused besides.
 - **Text-only is not containment.** The write tools refuse key presses, a
-  line starting with `!` or `/`, and invisible characters that change how text
+  message starting with `!` or `/`, and invisible characters that change how text
   reads, but what they
   let through is still a prompt to an agent that can edit files and run commands
   in its worktree — and a message can answer that agent's permission prompts

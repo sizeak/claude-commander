@@ -15,12 +15,16 @@
 //!
 //! Nor may it switch the agent's input mode. In Claude Code a prompt starting
 //! with `!` runs the rest as a shell command (bash mode, with no permission
-//! prompt) and one starting with `/` runs a slash command, so a message with
-//! a line whose first character is either is refused — every line, not only
-//! the first, in case a line ever reaches the agent as an input of its own. So
-//! is a line starting with an invisible character (a byte-order mark, a
-//! zero-width space), which trimming would leave in front of a `!`. A bare
-//! number is still a message, so a pending numbered prompt can be answered.
+//! prompt) and one starting with `/` runs a slash command, so a message whose
+//! first character is either is refused. Only the first line counts: a
+//! multi-line message is only ever delivered as one bracketed paste, and a
+//! pane that has not asked for bracketed paste is refused one (core's
+//! `SessionError::PasteNotAccepted`), so a later line never reaches the agent
+//! as an input of its own — and a line that is just `/etc/hosts` is text. A
+//! line starting with an invisible character (a byte-order mark, a zero-width
+//! space), which trimming would leave in front of a `!`, is refused on any
+//! line. A bare number is still a message, so a pending numbered prompt can
+//! be answered.
 //!
 //! A launch prompt ([`normalize_prompt`]) also may not start with `-`: it is
 //! a command-line argument, and an agent could read it as an option.
@@ -54,9 +58,9 @@ pub enum MessageRejection {
     TooLong { chars: usize },
     /// A control character other than newline or tab.
     ControlCharacter,
-    /// A line starts with `!` (a shell command in Claude Code) or `/` (a
-    /// slash command); `prefix` is which, and `line` which line (from 1).
-    InputMode { prefix: char, line: usize },
+    /// The message starts with `!` (a shell command in Claude Code) or `/` (a
+    /// slash command); `prefix` is which.
+    InputMode { prefix: char },
     /// A line starts with an invisible character (see [`is_invisible`]);
     /// `code` is its code point, and `line` which line (from 1).
     InvisibleStart { code: u32, line: usize },
@@ -79,7 +83,7 @@ impl std::fmt::Display for MessageRejection {
             Self::ControlCharacter => f.write_str(
                 "The message contains a control character. Send plain text: newlines and tabs are fine, key presses are not.",
             ),
-            Self::InputMode { prefix, line } => {
+            Self::InputMode { prefix } => {
                 let what = if *prefix == '!' {
                     "a shell command"
                 } else {
@@ -87,8 +91,7 @@ impl std::fmt::Display for MessageRejection {
                 };
                 write!(
                     f,
-                    "{} with \"{prefix}\", which the agent would run as {what}. No line of a message can start with \"!\" or \"/\"; reword it so it starts with a word.",
-                    line_starts(*line)
+                    "The message starts with \"{prefix}\", which the agent would run as {what}. Reword it so it starts with a word."
                 )
             }
             Self::InvisibleStart { code, line } => write!(
@@ -226,22 +229,19 @@ pub fn normalize_message(raw: &str) -> Result<String, MessageRejection> {
         return Err(MessageRejection::DirectionalFormatting { code: c as u32 });
     }
     for (i, line) in text.lines().enumerate() {
-        let Some(first) = line.trim_start().chars().next() else {
-            continue;
-        };
-        let line = i + 1;
-        if is_invisible(first) {
+        if let Some(first) = line.trim_start().chars().next()
+            && is_invisible(first)
+        {
             return Err(MessageRejection::InvisibleStart {
                 code: first as u32,
-                line,
+                line: i + 1,
             });
         }
-        if matches!(first, '!' | '/') {
-            return Err(MessageRejection::InputMode {
-                prefix: first,
-                line,
-            });
-        }
+    }
+    // Only the first line: a multi-line message is delivered as one bracketed
+    // paste, so a later line is never an input of its own.
+    if let Some(prefix @ ('!' | '/')) = text.chars().next() {
+        return Err(MessageRejection::InputMode { prefix });
     }
     let chars = text.chars().count();
     if chars > MAX_MESSAGE_CHARS {
@@ -342,49 +342,34 @@ mod tests {
         ] {
             assert_eq!(
                 normalize_message(raw),
-                Err(MessageRejection::InputMode { prefix, line: 1 }),
+                Err(MessageRejection::InputMode { prefix }),
                 "{raw:?}"
             );
         }
-        let bang = MessageRejection::InputMode {
-            prefix: '!',
-            line: 1,
-        }
-        .to_string();
+        let bang = MessageRejection::InputMode { prefix: '!' }.to_string();
         assert!(bang.contains("shell command"), "{bang}");
         assert!(bang.starts_with("The message starts with"), "{bang}");
-        let slash = MessageRejection::InputMode {
-            prefix: '/',
-            line: 1,
-        }
-        .to_string();
+        let slash = MessageRejection::InputMode { prefix: '/' }.to_string();
         assert!(slash.contains("slash command"), "{slash}");
     }
 
-    /// The rule holds on every line, not only the first: were a multi-line
-    /// message ever typed rather than pasted, each line would reach the agent
-    /// as a fresh input of its own.
+    /// Only the first line can switch the input mode: a multi-line message is
+    /// only ever delivered as one bracketed paste (a pane that takes none is
+    /// refused), so a later line never reaches the agent as an input of its
+    /// own, and one that is just a path or a slash is text.
     #[test]
-    fn a_bang_or_slash_starting_any_line_is_refused() {
-        for (raw, prefix, line) in [
-            ("look at this\n!rm -rf target", '!', 2),
-            ("one\ntwo\n  /clear", '/', 3),
-            ("a\n\t!ls", '!', 2),
+    fn a_bang_or_slash_starting_a_later_line_passes() {
+        for raw in [
+            "look at this\n!rm -rf target",
+            "one\ntwo\n  /clear",
+            "edit\n/etc/hosts",
+            "a\n\t!ls",
         ] {
-            assert_eq!(
-                normalize_message(raw),
-                Err(MessageRejection::InputMode { prefix, line }),
-                "{raw:?}"
-            );
+            assert_eq!(normalize_message(raw).unwrap(), raw);
         }
-        let later = MessageRejection::InputMode {
-            prefix: '!',
-            line: 3,
-        }
-        .to_string();
-        assert!(
-            later.starts_with("Line 3 of the message starts with"),
-            "{later}"
+        assert_eq!(
+            normalize_message("/etc/hosts\nis wrong"),
+            Err(MessageRejection::InputMode { prefix: '/' })
         );
     }
 
@@ -437,10 +422,7 @@ mod tests {
         );
         assert_eq!(
             normalize_prompt("/clear"),
-            Err(MessageRejection::InputMode {
-                prefix: '/',
-                line: 1
-            })
+            Err(MessageRejection::InputMode { prefix: '/' })
         );
         assert!(
             MessageRejection::LeadingDash
