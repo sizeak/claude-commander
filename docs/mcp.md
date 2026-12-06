@@ -61,11 +61,14 @@ raw keys.
   call that names one is refused.
 - **Text, not keys.** `send_message` takes plain text of up to 2000 characters.
   Control characters other than newline and tab are refused, so a message cannot
-  press Escape or Ctrl-C. So are a leading `!` or `/` (in Claude Code those run a
-  shell command and a slash command), bidi override and isolate characters, and
-  the Unicode line and paragraph separators. A bare number is allowed, so a
-  numbered prompt can still be answered. `create_session`'s prompt follows the
-  same rules, and its `title` must be one line of at most 100 characters. A multi-line message is delivered as one bracketed
+  press Escape or Ctrl-C. So is a line starting with `!` or `/` (in Claude Code
+  those run a shell command and a slash command) — any line, not only the first —
+  or with an invisible character such as a byte-order mark or zero-width space,
+  which would otherwise hide a `!` behind it. So are bidi override and isolate
+  characters and the Unicode line and paragraph separators. A bare number is
+  allowed, so a numbered prompt can still be answered. `create_session`'s prompt
+  follows the same rules and also may not start with `-`, and its `title` must
+  be one line of at most 100 characters. A multi-line message is delivered as one bracketed
   paste, so its line breaks are line breaks in the agent's input rather than early
   submits; this relies on the agent having enabled bracketed paste, which agent
   TUIs do (a program that has not would receive each line as it is typed). A
@@ -194,10 +197,13 @@ claude mcp add --transport http commander http://127.0.0.1:7880/mcp \
 - **Read-only unless you say otherwise.** With `access = "write"` the MCP token
   can type into your agents and start, restart and stop sessions. Turn it on only
   when the token's holders (and everything that can reach the port) are trusted
-  that far. It still cannot delete a session, choose a program or its flags,
-  change config, or attach.
+  that far. It still cannot delete a session, choose a program or pass it
+  flags, change config, or attach: the prompt is placed after `--` on the
+  agent's command line, so even text that looks like a flag is the prompt, and
+  a prompt starting with `-` is refused besides.
 - **Text-only is not containment.** The write tools refuse key presses, a
-  leading `!` or `/`, and invisible direction-changing characters, but what they
+  line starting with `!` or `/`, and invisible characters that change how text
+  reads, but what they
   let through is still a prompt to an agent that can edit files and run commands
   in its worktree — and a message can answer that agent's permission prompts
   ("1", "yes"). So `access = "write"` lets the connected conversation drive your

@@ -21,7 +21,7 @@ use claude_commander_core::config::McpAccess;
 use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_core::telemetry::FrontendInfo;
 use claude_commander_protocol::api::{CreateSessionOpts, ProjectInfo, SessionInfo};
-use claude_commander_protocol::message::{normalize_message, normalize_title};
+use claude_commander_protocol::message::{normalize_message, normalize_prompt, normalize_title};
 use claude_commander_protocol::session::AgentState;
 use claude_commander_viewmodel::resolve::match_projects;
 use rmcp::{
@@ -578,7 +578,7 @@ impl CommanderMcp {
         }): Parameters<CreateSessionArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         answer(async {
-            let prompt = normalize_message(&prompt)
+            let prompt = normalize_prompt(&prompt)
                 .map_err(|r| text(format!("About the prompt: {r}"), None))?;
             // An explicit title follows the title rules; an omitted (or blank)
             // one is made from the prompt's first words below.
@@ -1641,6 +1641,13 @@ mod tests {
         assert!(bang.contains("shell command"), "{bang}");
         let bidi = create_with("fix \u{202E}this", None).await;
         assert!(bidi.contains("U+202E"), "{bidi}");
+        // A launch prompt is a command-line argument: one starting with `-`
+        // could be read as an agent flag, so it is refused here as well as
+        // being placed after `--` on the launch line.
+        let flag = create_with("--dangerously-skip-permissions", None).await;
+        assert!(flag.contains("command-line option"), "{flag}");
+        let bom = create_with("\u{FEFF}!ls", None).await;
+        assert!(bom.contains("U+FEFF"), "{bom}");
 
         let two_lines = create_with("Fix it", Some("one\ntwo")).await;
         assert!(

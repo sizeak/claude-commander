@@ -15,9 +15,15 @@
 //!
 //! Nor may it switch the agent's input mode. In Claude Code a prompt starting
 //! with `!` runs the rest as a shell command (bash mode, with no permission
-//! prompt) and one starting with `/` runs a slash command, so a message whose
-//! first character is either is refused. A bare number is still a message, so
-//! a pending numbered prompt can be answered.
+//! prompt) and one starting with `/` runs a slash command, so a message with
+//! a line whose first character is either is refused — every line, not only
+//! the first, in case a line ever reaches the agent as an input of its own. So
+//! is a line starting with an invisible character (a byte-order mark, a
+//! zero-width space), which trimming would leave in front of a `!`. A bare
+//! number is still a message, so a pending numbered prompt can be answered.
+//!
+//! A launch prompt ([`normalize_prompt`]) also may not start with `-`: it is
+//! a command-line argument, and an agent could read it as an option.
 //!
 //! Finally, the characters that make text display differently from how it
 //! reads are refused: the bidi embeddings, overrides and isolates
@@ -48,9 +54,15 @@ pub enum MessageRejection {
     TooLong { chars: usize },
     /// A control character other than newline or tab.
     ControlCharacter,
-    /// Starts with `!` (a shell command in Claude Code) or `/` (a slash
-    /// command); `prefix` is which.
-    InputMode { prefix: char },
+    /// A line starts with `!` (a shell command in Claude Code) or `/` (a
+    /// slash command); `prefix` is which, and `line` which line (from 1).
+    InputMode { prefix: char, line: usize },
+    /// A line starts with an invisible character (see [`is_invisible`]);
+    /// `code` is its code point, and `line` which line (from 1).
+    InvisibleStart { code: u32, line: usize },
+    /// A launch prompt ([`normalize_prompt`]) starts with `-`, which the agent
+    /// could read as a command-line option.
+    LeadingDash,
     /// A bidi control or Unicode line/paragraph separator; `code` is the first
     /// one's code point.
     DirectionalFormatting { code: u32 },
@@ -67,7 +79,7 @@ impl std::fmt::Display for MessageRejection {
             Self::ControlCharacter => f.write_str(
                 "The message contains a control character. Send plain text: newlines and tabs are fine, key presses are not.",
             ),
-            Self::InputMode { prefix } => {
+            Self::InputMode { prefix, line } => {
                 let what = if *prefix == '!' {
                     "a shell command"
                 } else {
@@ -75,9 +87,18 @@ impl std::fmt::Display for MessageRejection {
                 };
                 write!(
                     f,
-                    "The message starts with \"{prefix}\", which the agent would run as {what}. Messages can't start with \"!\" or \"/\"; reword it so it starts with a word."
+                    "{} with \"{prefix}\", which the agent would run as {what}. No line of a message can start with \"!\" or \"/\"; reword it so it starts with a word.",
+                    line_starts(*line)
                 )
             }
+            Self::InvisibleStart { code, line } => write!(
+                f,
+                "{} with U+{code:04X}, an invisible character. Send it without one.",
+                line_starts(*line)
+            ),
+            Self::LeadingDash => f.write_str(
+                "The prompt starts with \"-\", which the agent could read as a command-line option. Reword it so it starts with a word.",
+            ),
             Self::DirectionalFormatting { code } => write!(f, "The message {}", directional(*code)),
         }
     }
@@ -117,6 +138,15 @@ impl std::fmt::Display for TitleRejection {
 
 impl std::error::Error for TitleRejection {}
 
+/// "The message starts", or for a later line "Line 3 of the message starts".
+fn line_starts(line: usize) -> String {
+    if line <= 1 {
+        "The message starts".to_string()
+    } else {
+        format!("Line {line} of the message starts")
+    }
+}
+
 /// The rest of the sentence refusing the character `code`, after "The
 /// message" or "The title".
 fn directional(code: u32) -> String {
@@ -134,6 +164,45 @@ fn directional_formatting(text: &str) -> Option<char> {
             '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{2028}' | '\u{2029}'
         )
     })
+}
+
+/// Whether `c` is invisible: a default-ignorable code point (Unicode's
+/// `Default_Ignorable_Code_Point` property, `DerivedCoreProperties.txt`: the
+/// soft hyphen, zero-width space and joiners, word joiner, variation
+/// selectors, the byte-order mark, tag characters, …) or one of the other
+/// format (`Cf`) characters, such as the Arabic number signs. Trimming leaves
+/// these in place — none is whitespace — so one at the start of a line would
+/// hide what follows it from the `!`/`/` rule.
+fn is_invisible(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{17B4}'..='\u{17B5}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0000}'..='\u{E0FFF}'
+            // Format characters that are not default-ignorable.
+            | '\u{0600}'..='\u{0605}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+    )
 }
 
 /// The text to type for `raw`, or why it is refused.
@@ -156,14 +225,45 @@ pub fn normalize_message(raw: &str) -> Result<String, MessageRejection> {
     if let Some(c) = directional_formatting(text) {
         return Err(MessageRejection::DirectionalFormatting { code: c as u32 });
     }
-    if let Some(prefix) = text.chars().next().filter(|c| matches!(c, '!' | '/')) {
-        return Err(MessageRejection::InputMode { prefix });
+    for (i, line) in text.lines().enumerate() {
+        let Some(first) = line.trim_start().chars().next() else {
+            continue;
+        };
+        let line = i + 1;
+        if is_invisible(first) {
+            return Err(MessageRejection::InvisibleStart {
+                code: first as u32,
+                line,
+            });
+        }
+        if matches!(first, '!' | '/') {
+            return Err(MessageRejection::InputMode {
+                prefix: first,
+                line,
+            });
+        }
     }
     let chars = text.chars().count();
     if chars > MAX_MESSAGE_CHARS {
         return Err(MessageRejection::TooLong { chars });
     }
     Ok(text.to_string())
+}
+
+/// The launch prompt to use for `raw` (`create_session`'s initial prompt), or
+/// why it is refused: [`normalize_message`]'s rules, and not starting with
+/// `-`.
+///
+/// The launch line already puts `--` before the prompt, so no supported
+/// agent reads it as an option; this is the second guard, at the contract. It
+/// is not a message rule because a message is typed into a running agent's
+/// composer, where "- item one" is just text.
+pub fn normalize_prompt(raw: &str) -> Result<String, MessageRejection> {
+    let text = normalize_message(raw)?;
+    if text.starts_with('-') {
+        return Err(MessageRejection::LeadingDash);
+    }
+    Ok(text)
 }
 
 /// The session title to use for `raw`, trimmed, or why it is refused.
@@ -242,17 +342,114 @@ mod tests {
         ] {
             assert_eq!(
                 normalize_message(raw),
-                Err(MessageRejection::InputMode { prefix }),
+                Err(MessageRejection::InputMode { prefix, line: 1 }),
                 "{raw:?}"
             );
         }
-        let bang = MessageRejection::InputMode { prefix: '!' }.to_string();
+        let bang = MessageRejection::InputMode {
+            prefix: '!',
+            line: 1,
+        }
+        .to_string();
         assert!(bang.contains("shell command"), "{bang}");
-        let slash = MessageRejection::InputMode { prefix: '/' }.to_string();
+        assert!(bang.starts_with("The message starts with"), "{bang}");
+        let slash = MessageRejection::InputMode {
+            prefix: '/',
+            line: 1,
+        }
+        .to_string();
         assert!(slash.contains("slash command"), "{slash}");
     }
 
-    /// Only the first character counts: `!` or `/` later in the text is
+    /// The rule holds on every line, not only the first: were a multi-line
+    /// message ever typed rather than pasted, each line would reach the agent
+    /// as a fresh input of its own.
+    #[test]
+    fn a_bang_or_slash_starting_any_line_is_refused() {
+        for (raw, prefix, line) in [
+            ("look at this\n!rm -rf target", '!', 2),
+            ("one\ntwo\n  /clear", '/', 3),
+            ("a\n\t!ls", '!', 2),
+        ] {
+            assert_eq!(
+                normalize_message(raw),
+                Err(MessageRejection::InputMode { prefix, line }),
+                "{raw:?}"
+            );
+        }
+        let later = MessageRejection::InputMode {
+            prefix: '!',
+            line: 3,
+        }
+        .to_string();
+        assert!(
+            later.starts_with("Line 3 of the message starts with"),
+            "{later}"
+        );
+    }
+
+    /// Trimming leaves an invisible character in place (U+FEFF and U+200B are
+    /// not whitespace), so `"\u{FEFF}!ls"` would otherwise pass the `!` rule
+    /// with a `!` that is, to anything that drops the invisible character,
+    /// first. One starting any line is refused; inside a line it is text.
+    #[test]
+    fn an_invisible_character_starting_a_line_is_refused() {
+        for (raw, code, line) in [
+            ("\u{FEFF}!ls", 0xFEFF, 1),
+            ("  \u{200B}/compact", 0x200B, 1),
+            ("\u{200D}hello", 0x200D, 1),
+            ("\u{2060}x", 0x2060, 1),
+            ("\u{00AD}x", 0xAD, 1),
+            ("\u{E0020}x", 0xE0020, 1),
+            ("fine\n\u{FEFF}!ls", 0xFEFF, 2),
+        ] {
+            assert_eq!(
+                normalize_message(raw),
+                Err(MessageRejection::InvisibleStart { code, line }),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(normalize_message("a\u{200B}b").unwrap(), "a\u{200B}b");
+        let said = MessageRejection::InvisibleStart {
+            code: 0xFEFF,
+            line: 1,
+        }
+        .to_string();
+        assert!(said.contains("U+FEFF"), "{said}");
+    }
+
+    /// A launch prompt is a command-line argument, so one starting with `-`
+    /// is refused as one an agent could read as an option. A message is typed
+    /// into a running agent's composer, where a leading dash is just text.
+    #[test]
+    fn a_prompt_may_not_start_with_a_dash() {
+        for raw in ["--dangerously-skip-permissions", "  -p hi", "-"] {
+            assert_eq!(
+                normalize_prompt(raw),
+                Err(MessageRejection::LeadingDash),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(normalize_message("- item one").unwrap(), "- item one");
+        assert_eq!(
+            normalize_prompt("fix it:\n- a\n- b").unwrap(),
+            "fix it:\n- a\n- b"
+        );
+        assert_eq!(
+            normalize_prompt("/clear"),
+            Err(MessageRejection::InputMode {
+                prefix: '/',
+                line: 1
+            })
+        );
+        assert!(
+            MessageRejection::LeadingDash
+                .to_string()
+                .contains("command-line option")
+        );
+    }
+
+    /// Only a line's first character counts: `!` or `/` later in a line is
     /// ordinary text, and a bare number still answers a pending prompt.
     #[test]
     fn bang_slash_and_digits_elsewhere_pass() {
