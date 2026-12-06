@@ -33,6 +33,66 @@ const MAX_MODE_EXITS: usize = 4;
 /// sends.
 const MESSAGE_PLACEHOLDER: &str = "<message>";
 
+/// What [`TmuxExecutor::create_session`] records in place of the command it
+/// launches, which carries the session's prompt.
+const LAUNCH_COMMAND_PLACEHOLDER: &str = "<command>";
+
+/// The tmux format [`TmuxExecutor::ready_for_input`] reads, parsed by
+/// [`parse_pane_state`]. The fields are joined by `:` rather than spaces
+/// because tmux expands a format variable it does not know to nothing:
+/// `#{bracket_paste_flag}` is new in tmux 3.7, and on 3.6a this reads `0:0:`,
+/// where a space-separated form collapses to two fields.
+const PANE_STATE_FORMAT: &str = "#{pane_dead}:#{pane_in_mode}:#{bracket_paste_flag}";
+
+/// What the readiness probe read from a pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PaneState {
+    /// `#{pane_dead}` is set: the pane's program has exited. Or no pane
+    /// matched the target, so every field is empty.
+    Gone,
+    /// `#{pane_in_mode}` counts at least one mode.
+    InMode,
+    /// Live and in no mode. `bracketed_paste` is false when the flag is
+    /// clear, and also when it is empty because the tmux predates it.
+    Ready { bracketed_paste: bool },
+}
+
+/// [`PANE_STATE_FORMAT`] as expanded by tmux, or `None` for output that is
+/// not three `:`-separated fields of the expected shape.
+fn parse_pane_state(shown: &str) -> Option<PaneState> {
+    let mut fields = shown.trim_end_matches(['\r', '\n']).split(':');
+    let (dead, in_mode, flag) = (fields.next()?, fields.next()?, fields.next()?);
+    if fields.next().is_some() {
+        return None;
+    }
+    let bracketed_paste = match flag {
+        "1" => true,
+        "0" | "" => false,
+        _ => return None,
+    };
+    // `#{pane_dead}` exists in every tmux, so an empty one means no pane was
+    // found: tmux 3.7c answers `display-message -p -t '=missing:'` with exit
+    // status 0 and every field empty (`::`).
+    if dead == "1" || (dead.is_empty() && in_mode.is_empty() && flag.is_empty()) {
+        return Some(PaneState::Gone);
+    }
+    match (dead, in_mode.parse::<u32>().ok()?) {
+        ("0", 0) => Some(PaneState::Ready { bracketed_paste }),
+        ("0", _) => Some(PaneState::InMode),
+        _ => None,
+    }
+}
+
+/// `args` with its last element replaced by `placeholder`: how a command
+/// whose last argument must not be recorded is shown (see
+/// [`TmuxExecutor::run`]).
+fn last_replaced<'a>(args: &[&'a str], placeholder: &'a str) -> Vec<&'a str> {
+    match args.split_last() {
+        Some((_, head)) => head.iter().copied().chain([placeholder]).collect(),
+        None => Vec::new(),
+    }
+}
+
 /// Whether a session's pane can take input, from
 /// [`TmuxExecutor::ready_for_input`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -135,11 +195,8 @@ impl TmuxExecutor {
     /// the tracing span's `args` — and [`MESSAGE_PLACEHOLDER`] stands in for
     /// it, so a failed delivery never reads the message back.
     async fn execute_with_text(&self, args: &[&str]) -> Result<String> {
-        let shown: Vec<&str> = match args.split_last() {
-            Some((_, head)) => head.iter().copied().chain([MESSAGE_PLACEHOLDER]).collect(),
-            None => Vec::new(),
-        };
-        self.run(args, &shown).await
+        self.run(args, &last_replaced(args, MESSAGE_PLACEHOLDER))
+            .await
     }
 
     /// Run `tmux args`, recording it as `tmux shown` in its span and in any
@@ -198,13 +255,19 @@ impl TmuxExecutor {
     /// fresh server, for a command chain beginning `start-server`). Any other
     /// failure, or one that outlasts the retries, is returned as is.
     async fn execute_past_server_exit(&self, args: &[&str]) -> Result<String> {
+        self.run_past_server_exit(args, args).await
+    }
+
+    /// [`Self::execute_past_server_exit`], recording the command as `shown`
+    /// (see [`Self::run`]).
+    async fn run_past_server_exit(&self, args: &[&str], shown: &[&str]) -> Result<String> {
         let mut attempt = 1;
         loop {
-            match self.execute(args).await {
+            match self.run(args, shown).await {
                 Err(crate::error::Error::Tmux(TmuxError::CommandFailed { stderr, .. }))
                     if stderr_means_server_exiting(&stderr) && attempt < SERVER_EXIT_ATTEMPTS =>
                 {
-                    debug!(attempt, ?args, "tmux server was exiting; retrying");
+                    debug!(attempt, ?shown, "tmux server was exiting; retrying");
                     tokio::time::sleep(SERVER_EXIT_RETRY_DELAY).await;
                     attempt += 1;
                 }
@@ -298,15 +361,21 @@ impl TmuxExecutor {
             "-y",
             "50",
         ];
-        if let Some(cmd) = wrapped_cmd.as_deref() {
-            args.push(cmd);
-        }
+        // The launch command carries the session's prompt, which can be a
+        // pasted secret, so a failure records a placeholder in its place.
+        let shown = match wrapped_cmd.as_deref() {
+            Some(cmd) => {
+                args.push(cmd);
+                last_replaced(&args, LAUNCH_COMMAND_PLACEHOLDER)
+            }
+            None => args.clone(),
+        };
 
         // A recreate straight after the server's last session was killed (every
         // restart path) can reach the dying server; once it has gone,
         // `start-server` starts a fresh one. Pinned by the integration test
         // `recreating_the_only_session_survives_server_shutdown`.
-        self.execute_past_server_exit(&args).await?;
+        self.run_past_server_exit(&args, &shown).await?;
 
         let target = exact_target(session_name);
         // Enable mouse support so scroll wheel enters copy mode for scrollback
@@ -394,7 +463,7 @@ impl TmuxExecutor {
     /// is a session that no longer exists. `#{pane_dead}` (tmux(1) 3.7c
     /// FORMATS: "1 if pane is dead") is read in the same `display-message` as
     /// the rest; checked against a pane whose program had exited, which reads
-    /// `1 0 1` for `#{pane_dead} #{pane_in_mode} #{bracket_paste_flag}` while
+    /// `1:0:1` for [`PANE_STATE_FORMAT`] while
     /// `send-keys -l` to it exits 0 and delivers nothing.
     ///
     /// Takes the pane out of every mode it is in — copy mode (someone
@@ -412,7 +481,9 @@ impl TmuxExecutor {
     /// bracketed paste flag") is read in the same `display-message` as the
     /// mode count, so a live pane in no mode costs one round trip. Only when
     /// it is set does [`Self::paste_text`] bracket what it pastes; otherwise
-    /// each pasted newline reaches the program as Enter.
+    /// each pasted newline reaches the program as Enter. tmux before 3.7 has
+    /// no such flag and expands it to nothing, which reads as unset: such a
+    /// pane takes one-line text but never a paste.
     pub async fn ready_for_input(&self, session_name: &str) -> Result<PaneReadiness> {
         match self.leave_modes(session_name).await {
             Err(e) if error_means_session_absent(&e) => Ok(PaneReadiness::Gone),
@@ -426,20 +497,20 @@ impl TmuxExecutor {
         let target = exact_target(session_name);
         let target = target.as_str();
         for _ in 0..MAX_MODE_EXITS {
-            let shown = self
-                .display_format(
-                    session_name,
-                    "#{pane_dead} #{pane_in_mode} #{bracket_paste_flag}",
-                )
-                .await?;
-            match shown.split_whitespace().collect::<Vec<_>>()[..] {
-                ["1", ..] => return Ok(PaneReadiness::Gone),
-                [_, "0", flag] => {
-                    return Ok(PaneReadiness::Ready {
-                        bracketed_paste: flag == "1",
-                    });
+            let shown = self.display_format(session_name, PANE_STATE_FORMAT).await?;
+            match parse_pane_state(&shown) {
+                Some(PaneState::Gone) => return Ok(PaneReadiness::Gone),
+                Some(PaneState::Ready { bracketed_paste }) => {
+                    return Ok(PaneReadiness::Ready { bracketed_paste });
                 }
-                _ => {}
+                Some(PaneState::InMode) => {}
+                None => {
+                    return Err(TmuxError::CommandFailed {
+                        command: format!("display-message -p -t {target} {PANE_STATE_FORMAT}"),
+                        stderr: format!("unexpected pane state {:?}", shown.trim_end()),
+                    }
+                    .into());
+                }
             }
             if self
                 .execute(&["copy-mode", "-q", "-t", target])
@@ -983,6 +1054,104 @@ mod tests {
             assert!(!shown.contains(secret), "{shown}");
             assert!(shown.contains(MESSAGE_PLACEHOLDER), "{shown}");
         }
+    }
+
+    /// The readiness probe's output on tmux 3.7, which has
+    /// `#{bracket_paste_flag}`.
+    #[test]
+    fn pane_state_parses_tmux_3_7_output() {
+        assert_eq!(
+            parse_pane_state("0:0:1\n"),
+            Some(PaneState::Ready {
+                bracketed_paste: true
+            })
+        );
+        assert_eq!(
+            parse_pane_state("0:0:0\n"),
+            Some(PaneState::Ready {
+                bracketed_paste: false
+            })
+        );
+    }
+
+    /// Before tmux 3.7 `#{bracket_paste_flag}` does not exist and expands to
+    /// nothing (seen on 3.6a: `0:0:`). That is a live pane in no mode whose
+    /// paste flag is unknown, so it reads as not bracketed — a one-line
+    /// message still goes, a multi-line one is refused — rather than as a
+    /// pane stuck in a mode.
+    #[test]
+    fn pane_state_reads_a_missing_paste_flag_as_unbracketed() {
+        assert_eq!(
+            parse_pane_state("0:0:\n"),
+            Some(PaneState::Ready {
+                bracketed_paste: false
+            })
+        );
+    }
+
+    /// A dead pane is gone whatever else it reports, mode or flag included.
+    #[test]
+    fn pane_state_reads_a_dead_pane_as_gone() {
+        for shown in ["1:0:1", "1:2:", "1:0:0\n"] {
+            assert_eq!(parse_pane_state(shown), Some(PaneState::Gone), "{shown}");
+        }
+    }
+
+    /// tmux 3.7c answers a probe of a target that matches no pane with exit
+    /// status 0 and every field empty; that pane is gone.
+    #[test]
+    fn pane_state_reads_no_pane_as_gone() {
+        assert_eq!(parse_pane_state("::\n"), Some(PaneState::Gone));
+    }
+
+    /// `#{pane_in_mode}` counts stacked modes; any non-zero count is in a mode.
+    #[test]
+    fn pane_state_reads_a_mode_count_as_in_mode() {
+        for shown in ["0:1:1", "0:2:", "0:1:0\n"] {
+            assert_eq!(parse_pane_state(shown), Some(PaneState::InMode), "{shown}");
+        }
+    }
+
+    /// Output the probe cannot read is not taken for any state, so the caller
+    /// reports it as what it is instead of "still in a mode".
+    #[test]
+    fn pane_state_rejects_unreadable_output() {
+        for shown in [
+            "",
+            "0 0 ",
+            "0:0",
+            "0:x:1",
+            "x:0:1",
+            "0:0:1:extra",
+            "::1",
+            "0::1",
+        ] {
+            assert_eq!(parse_pane_state(shown), None, "{shown:?}");
+        }
+    }
+
+    /// A failed `new-session` names the command that failed without the
+    /// launch command in it: that carries the session's prompt, which can be
+    /// a pasted secret, and the error reaches an HTTP body, an MCP answer and
+    /// the logs.
+    #[tokio::test]
+    async fn a_failed_create_does_not_carry_the_launch_command() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tmux = test_pane::isolated(dir.path());
+        let secret = "sk-secret-token-1234";
+        let command = format!("sleep 60 # {secret}");
+        tmux.create_session("cc-dup", dir.path(), Some(&command))
+            .await
+            .unwrap();
+        // A second session of the same name is refused ("duplicate session").
+        let err = tmux
+            .create_session("cc-dup", dir.path(), Some(&command))
+            .await
+            .unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains(secret), "{shown}");
+        assert!(shown.contains(LAUNCH_COMMAND_PLACEHOLDER), "{shown}");
+        tmux.kill_session("cc-dup").await.unwrap();
     }
 
     /// The recorder's output path is quoted, so a directory with a space and

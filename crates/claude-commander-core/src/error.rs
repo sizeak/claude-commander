@@ -57,9 +57,10 @@ pub enum SessionError {
 
     /// A multi-line or tabbed message for an agent whose program has not
     /// asked for bracketed paste, so a paste would reach it a line at a time,
-    /// each line submitted. `title` is the session's.
+    /// each line submitted. `title` is the session's. tmux before 3.7 cannot
+    /// report the flag at all, so there every agent reads as not having asked.
     #[error(
-        "{title}'s program does not accept pasted text, so it can't take line breaks or tabs; send it as one line."
+        "{title}'s program does not accept pasted text, so it can't take line breaks or tabs; send it as one line. (tmux older than 3.7 can't tell whether it does.)"
     )]
     PasteNotAccepted { title: String },
 
