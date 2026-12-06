@@ -1030,6 +1030,12 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
 /// new span, so a span field is caught even where nothing is logged inside it.
 /// The current-thread test runtime keeps the create's tasks on this thread,
 /// under the thread-local subscriber.
+///
+/// This pins the span fields only. The session runs `bash`, and
+/// `launch_command` drops the prompt for a shell, so the tmux `new-session`
+/// call never carries it here; the `<command>` placeholder that keeps a
+/// launch command out of tmux's errors and span is pinned separately, by
+/// `a_failed_create_does_not_carry_the_launch_command` in `tmux/executor.rs`.
 #[tokio::test]
 async fn a_create_does_not_log_its_launch_prompt() {
     if !tmux_available().await {

@@ -502,8 +502,9 @@ impl TmuxExecutor {
     /// mode count, so a live pane in no mode costs one round trip. Only when
     /// it is set does [`Self::paste_text`] bracket what it pastes; otherwise
     /// each pasted newline reaches the program as Enter. tmux before 3.7 has
-    /// no such flag and expands it to nothing, which reads as unset: such a
-    /// pane takes one-line text but never a paste.
+    /// no such flag and expands it to nothing, which reads as
+    /// [`BracketedPaste::Unreported`]: such a pane takes one-line text but
+    /// never a paste, and the refusal says tmux could not tell.
     pub async fn ready_for_input(&self, session_name: &str) -> Result<PaneReadiness> {
         match self.leave_modes(session_name).await {
             Err(e) if error_means_session_absent(&e) => Ok(PaneReadiness::Gone),
