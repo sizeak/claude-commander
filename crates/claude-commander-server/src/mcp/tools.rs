@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use claude_commander_core::agent::strip_ansi;
 use claude_commander_core::api::CommanderService;
-use claude_commander_core::backend::LocalBackend;
+use claude_commander_core::backend::{BackendError, LocalBackend};
 use claude_commander_core::config::McpAccess;
 use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_core::telemetry::FrontendInfo;
@@ -548,7 +548,11 @@ impl CommanderMcp {
                         "Check with read_session_output before sending it again.",
                     )
                 })?;
-            tool_err(sent, &format!("send to {name}"))?;
+            let sent = match sent {
+                Err(BackendError::NotFound) => Err(message_not_found(&target, &info).await),
+                other => tool_err(other, &format!("send to {name}")),
+            };
+            sent?;
             Ok(text(
                 format!("Sent to {name}."),
                 Some(serde_json::json!({
@@ -708,6 +712,31 @@ impl CommanderMcp {
         })
         .await
     }
+}
+
+/// The answer when `send_message` to `info` came back "not found", though the
+/// fleet had just listed it. On this machine the session went in between. A
+/// remote that still lists it, though, answered 404 for the route itself: a
+/// server older than `POST /api/sessions/{id}/message`.
+async fn message_not_found(target: &Target, info: &SessionInfo) -> CallToolResult {
+    let name = on_server(&info.title, target);
+    let id = info.session_id;
+    let still_listed = match target.server_name() {
+        None => false,
+        Some(_) => target
+            .call(|b| async move { b.projects_and_sessions().await })
+            .await
+            .is_ok_and(|(_, sessions)| sessions.iter().any(|s| s.session_id == id)),
+    };
+    let why = match target.server_name() {
+        Some(server) if still_listed => format!(
+            "{server} does not accept messages. Its Claude Commander may predate send_message and need updating."
+        ),
+        _ => format!("{name} is no longer listed."),
+    };
+    CallToolResult::error(vec![ContentBlock::text(format!(
+        "Could not send to {name}: {why}"
+    ))])
 }
 
 /// What a timed-out action's answer tells the model to do before retrying.
@@ -1918,6 +1947,35 @@ mod tests {
         assert!(
             restarted.contains("may still have been restarted"),
             "{restarted}"
+        );
+    }
+
+    /// A remote too old to have the message route answers 404, which is not
+    /// "no such session": the session is still listed there, so the answer
+    /// says that server may need updating.
+    #[tokio::test]
+    async fn a_remote_without_the_message_route_may_need_updating() {
+        let dir = TempDir::new().unwrap();
+        let buildbox = remote("buildbox", "webapp", &["Login fix"]);
+        buildbox.set_no_message_route(true);
+        let mcp = fleet_with(
+            &dir,
+            &[],
+            &[("buildbox", buildbox.clone())],
+            McpAccess::Write,
+        );
+        let answer = mcp
+            .send_message(Parameters(SendMessageArgs {
+                session: "Login fix".into(),
+                message: "hello".into(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(answer.is_error, Some(true));
+        assert_eq!(
+            body(&answer),
+            "Could not send to Login fix on buildbox: buildbox does not accept messages. \
+             Its Claude Commander may predate send_message and need updating."
         );
     }
 
