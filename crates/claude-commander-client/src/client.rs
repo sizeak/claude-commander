@@ -371,9 +371,7 @@ impl RemoteClient {
 
     /// POST with no body, discarding the (204/empty) response.
     async fn post_empty_ok(&self, url: Url) -> ClientResult<()> {
-        let response = self.send(self.client.post(url)).await?;
-        self.check(response).await?;
-        Ok(())
+        self.post_empty_ok_within(url, self.budgets.request).await
     }
 
     /// [`Self::post_empty_ok`] with a per-request `timeout` replacing the
@@ -386,9 +384,8 @@ impl RemoteClient {
 
     /// POST a JSON body, discarding the (204) response.
     async fn post_json_ok<B: Serialize>(&self, url: Url, body: &B) -> ClientResult<()> {
-        let response = self.send(self.client.post(url).json(body)).await?;
-        self.check(response).await?;
-        Ok(())
+        self.post_json_ok_within(url, body, self.budgets.request)
+            .await
     }
 
     /// [`Self::post_json_ok`] with a per-request `timeout` replacing the
