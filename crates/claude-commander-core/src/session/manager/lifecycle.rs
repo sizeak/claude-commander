@@ -298,11 +298,12 @@ impl SessionManager {
                 session.tmux_session_name.clone()
             };
 
+            let stack_instruction = stack_parent_branch
+                .as_deref()
+                .map(|pb| crate::git::hosting::stack_instruction(provider, pb));
             let launch_cmd = launch_command(
                 &program,
-                stack_parent_branch
-                    .as_deref()
-                    .map(|pb| crate::git::hosting::stack_instruction(provider, pb)),
+                stack_instruction.as_deref(),
                 initial_prompt.as_deref(),
             );
             let launch_cmd = program_with_session_name(&launch_cmd, &title);
@@ -1005,15 +1006,15 @@ pub fn program_with_agent_flags(
 /// get neither.
 pub(super) fn launch_command(
     program: &str,
-    stack_instruction: Option<String>,
+    stack_instruction: Option<&str>,
     initial_prompt: Option<&str>,
 ) -> String {
     if !AgentKind::from_program(program).accepts_positional_prompt() {
         return program.to_string();
     }
-    let parts: Vec<String> = stack_instruction
+    let parts: Vec<&str> = stack_instruction
         .into_iter()
-        .chain(initial_prompt.map(str::to_string))
+        .chain(initial_prompt)
         .collect();
     if parts.is_empty() {
         return program.to_string();
@@ -1246,7 +1247,7 @@ mod lifecycle_tests {
             );
         }
         assert_eq!(
-            launch_command("claude", Some("Stack on main".into()), Some("it's")),
+            launch_command("claude", Some("Stack on main"), Some("it's")),
             "claude -- 'Stack on main\n\nit'\\''s'"
         );
     }
@@ -1255,7 +1256,7 @@ mod lifecycle_tests {
     fn launch_command_without_a_prompt_is_the_program() {
         assert_eq!(launch_command("claude", None, None), "claude");
         // A program that takes no positional prompt gets neither part.
-        assert_eq!(launch_command("bash", Some("x".into()), Some("hi")), "bash");
+        assert_eq!(launch_command("bash", Some("x"), Some("hi")), "bash");
     }
 
     /// The session name goes in front, so the prompt stays last, after `--`.
