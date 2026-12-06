@@ -1147,7 +1147,7 @@ impl CommanderService {
     /// bracketed paste, where they would.
     ///
     /// The pane is first taken out of copy mode or any other mode
-    /// ([`TmuxExecutor::leave_modes`](crate::tmux::TmuxExecutor::leave_modes)),
+    /// ([`TmuxExecutor::ready_for_input`](crate::tmux::TmuxExecutor::ready_for_input)),
     /// or a scrolled-back pane would swallow the text. One delivery to a
     /// session runs at a time ([`SubmitTurns`]).
     ///
@@ -1185,11 +1185,11 @@ impl CommanderService {
         let turn = self.submit_turns.for_session(*session_id);
         let _turn = turn.lock().await;
         let tmux = &self.manager.tmux;
-        tmux.leave_modes(tmux_name).await?;
+        let accepts_paste = tmux.ready_for_input(tmux_name).await?;
         if crate::tmux::needs_paste(text) {
             // Unbracketed, a paste is typing: each newline would submit the
             // line before it. Refuse before anything reaches the pane.
-            if !tmux.accepts_paste(tmux_name).await? {
+            if !accepts_paste {
                 let title = self
                     .store
                     .read()

@@ -24,7 +24,7 @@ pub const DEFAULT_MAX_CONCURRENT: usize = 16;
 /// Default command timeout
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How many rounds [`TmuxExecutor::leave_modes`] spends leaving a pane's
+/// How many rounds [`TmuxExecutor::ready_for_input`] spends leaving a pane's
 /// modes. One `copy-mode -q` leaves them all; the rest cover the fallback,
 /// which leaves one at a time.
 const MAX_MODE_EXITS: usize = 4;
@@ -340,27 +340,40 @@ impl TmuxExecutor {
         Ok(())
     }
 
-    /// Take the target's pane out of every mode it is in — copy mode (someone
+    /// Make the target's pane ready to receive text, and report whether its
+    /// program has asked for bracketed paste.
+    ///
+    /// Takes the pane out of every mode it is in — copy mode (someone
     /// scrolled back), a tree chooser, view mode — so that keys sent to it
     /// reach its program rather than the mode's key table, where a typed
     /// message would be read as copy-mode commands and its Enter would copy
-    /// a selection.
-    ///
-    /// `#{pane_in_mode}` counts the modes stacked on the pane, and
-    /// `copy-mode -q` cancels all of them (tmux(1) 3.7c, copy-mode: "-q
+    /// a selection. `#{pane_in_mode}` counts the modes stacked on the pane,
+    /// and `copy-mode -q` cancels all of them (tmux(1) 3.7c, copy-mode: "-q
     /// cancels copy mode and any other modes"); checked on a pane in copy mode
     /// with `choose-tree` opened over it, which reads 2 and then 0. Where `-q`
     /// is refused, `send-keys -X cancel` leaves one copy mode at a time, so
     /// the count is re-read each round.
-    pub async fn leave_modes(&self, session_name: &str) -> Result<()> {
+    ///
+    /// The paste flag (`#{bracket_paste_flag}`, tmux(1) 3.7c FORMATS: "Pane
+    /// bracketed paste flag") is read in the same `display-message` as the
+    /// mode count, so a pane in no mode costs one round trip. Only when it is
+    /// set does [`Self::paste_text`] bracket what it pastes; otherwise each
+    /// pasted newline reaches the program as Enter.
+    pub async fn ready_for_input(&self, session_name: &str) -> Result<bool> {
         let target = exact_target(session_name);
         let target = target.as_str();
         for _ in 0..MAX_MODE_EXITS {
-            let modes = self
-                .execute(&["display-message", "-p", "-t", target, "#{pane_in_mode}"])
+            let shown = self
+                .execute(&[
+                    "display-message",
+                    "-p",
+                    "-t",
+                    target,
+                    "#{pane_in_mode} #{bracket_paste_flag}",
+                ])
                 .await?;
-            if modes.trim() == "0" {
-                return Ok(());
+            if let Some(("0", flag)) = shown.trim().split_once(' ') {
+                return Ok(flag == "1");
             }
             if self
                 .execute(&["copy-mode", "-q", "-t", target])
@@ -400,7 +413,7 @@ impl TmuxExecutor {
     }
 
     /// Paste `text` into a session's pane as one paste (see [`needs_paste`];
-    /// check [`Self::accepts_paste`] first): through a uniquely
+    /// check [`Self::ready_for_input`] first): through a uniquely
     /// named tmux buffer, then `paste-buffer -p -r -d`. Used for text that
     /// typing would mangle — a newline typed into a pane is Enter, so a
     /// multi-line message would submit at its first line break.
@@ -435,25 +448,6 @@ impl TmuxExecutor {
             let _ = self.execute(&["delete-buffer", "-b", &buffer]).await;
         }
         pasted.map(|_| ())
-    }
-
-    /// Whether the program in the session's pane has asked for bracketed
-    /// paste (`#{bracket_paste_flag}`, tmux(1) 3.7c FORMATS: "Pane
-    /// bracketed paste flag"). Only then does [`Self::paste_text`] bracket
-    /// what it pastes; otherwise each pasted newline reaches the program as
-    /// Enter. `false` for a missing session, where `display-message` prints
-    /// nothing.
-    pub async fn accepts_paste(&self, session_name: &str) -> Result<bool> {
-        let flag = self
-            .execute(&[
-                "display-message",
-                "-p",
-                "-t",
-                &exact_target(session_name),
-                "#{bracket_paste_flag}",
-            ])
-            .await?;
-        Ok(flag.trim() == "1")
     }
 
     /// Configure the status bar for a CC tmux session.
@@ -864,7 +858,7 @@ mod tests {
         assert!(tmux.send_keys_literal("cc-x", "hi").await.is_err());
         assert!(tmux.paste_text("cc-x", "a\nb").await.is_err());
         assert!(tmux.send_keys("cc-x", "Enter").await.is_err());
-        assert!(tmux.leave_modes("cc-x").await.is_err());
+        assert!(tmux.ready_for_input("cc-x").await.is_err());
         assert!(tmux.is_pane_dead("cc-x").await.is_err());
         assert!(tmux.capture_pane("cc-x", None, None).await.is_err());
         assert!(tmux.kill_session("cc-x").await.is_err());
