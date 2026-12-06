@@ -333,7 +333,8 @@ impl TmuxExecutor {
     /// being parsed as an option. Used to inject a pasted-image file path into
     /// the Claude prompt; deliberately sends no Enter.
     pub async fn send_keys_literal(&self, session_name: &str, text: &str) -> Result<()> {
-        self.execute(&["send-keys", "-t", session_name, "-l", "--", text])
+        let text = protect_trailing_semicolon(text);
+        self.execute(&["send-keys", "-t", session_name, "-l", "--", &text])
             .await?;
         Ok(())
     }
@@ -352,7 +353,8 @@ impl TmuxExecutor {
     /// LFs and tabs intact, then `ESC[201~`. Sends no Enter.
     pub async fn paste_text(&self, session_name: &str, text: &str) -> Result<()> {
         let buffer = format!("cc-paste-{}", uuid::Uuid::new_v4().simple());
-        self.execute(&["set-buffer", "-b", &buffer, "--", text])
+        let text = protect_trailing_semicolon(text);
+        self.execute(&["set-buffer", "-b", &buffer, "--", &text])
             .await?;
         let pasted = self
             .execute(&[
@@ -548,6 +550,23 @@ fn parse_session_attached(output: &str) -> bool {
     output.trim().parse::<u32>().map(|n| n > 0).unwrap_or(true)
 }
 
+/// `text` as a tmux argument that tmux hands back unchanged.
+///
+/// tmux parses its argv into commands, and an argument whose last character
+/// is `;` ends a command: the `;` is dropped, and `--` does not prevent it.
+/// The escape is a trailing `\;`, which tmux turns into `;`. Only the end of
+/// the argument is examined (tmux 3.7c, checked with `set-buffer`/`show-buffer`:
+/// `a;` → `a`, `a\;` → `a;`, `a;;` → `a;`, `mid\;dle` unchanged), so
+/// replacing a final `;` with `\;` round-trips every text exactly, including
+/// one already ending in `\;` (`a\\;` → `a\;`). Pinned by
+/// `text_ending_in_a_semicolon_arrives_exactly`.
+fn protect_trailing_semicolon(text: &str) -> std::borrow::Cow<'_, str> {
+    match text.strip_suffix(';') {
+        Some(rest) => format!("{rest}\\;").into(),
+        None => text.into(),
+    }
+}
+
 /// Whether `text` must be pasted ([`TmuxExecutor::paste_text`]) rather than
 /// typed: a newline typed into a pane is Enter, and a tab is a completion key
 /// in most agent TUIs.
@@ -558,6 +577,7 @@ pub fn needs_paste(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tmux::test_pane;
 
     #[test]
     fn parse_session_attached_counts() {
@@ -669,66 +689,50 @@ mod tests {
     /// the Enter sent after it submits. The pane is a stand-in that requests
     /// bracketed paste (mode 2004) and records the raw bytes it receives. On a
     /// throwaway tmux server (`TMUX_TMPDIR` under a temp dir, `$TMUX`
-    /// stripped); skipped where tmux is not installed.
+    /// stripped).
     #[tokio::test]
     async fn paste_text_is_one_bracketed_paste_with_newlines_intact() {
-        if std::process::Command::new("tmux")
-            .arg("-V")
-            .output()
-            .is_err()
-        {
-            eprintln!("Skipping test: tmux not available");
-            return;
-        }
         let dir = tempfile::TempDir::new().unwrap();
-        let sockets = dir.path().join("tmux");
-        std::fs::create_dir_all(&sockets).unwrap();
-        let tmux = TmuxExecutor::new().with_tmux_tmpdir(Some(sockets));
+        let tmux = test_pane::isolated(dir.path());
+        let out = test_pane::start_recorder(&tmux, dir.path(), "cc-paste").await;
         let text = "echo one\n\techo two";
         let expected = format!("\x1b[200~{text}\x1b[201~\r");
-        let out = dir.path().join("received");
-        let recorder = format!(
-            "sh -c 'stty raw -echo; printf \"\\033[?2004h\"; head -c {} > {}; sleep 30'",
-            expected.len(),
-            out.display()
-        );
-        tmux.create_session("cc-paste", dir.path(), Some(&recorder))
-            .await
-            .unwrap();
-        // Wait for the pane to have asked for bracketed paste, or tmux sends
-        // the paste without its brackets.
-        let mut asked = false;
-        for _ in 0..50 {
-            let flag = tmux
-                .execute(&[
-                    "display-message",
-                    "-p",
-                    "-t",
-                    "cc-paste",
-                    "#{bracket_paste_flag}",
-                ])
-                .await
-                .unwrap();
-            if flag.trim() == "1" {
-                asked = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert!(asked, "the recorder never enabled bracketed paste");
 
         tmux.paste_text("cc-paste", text).await.unwrap();
         tmux.send_keys("cc-paste", "Enter").await.unwrap();
-        let mut received = Vec::new();
-        for _ in 0..50 {
-            received = std::fs::read(&out).unwrap_or_default();
-            if received.len() >= expected.len() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        assert_eq!(String::from_utf8_lossy(&received), expected);
+        assert_eq!(test_pane::received(&out, expected.len()).await, expected);
         tmux.kill_session("cc-paste").await.unwrap();
+    }
+
+    /// tmux reads an argument ending in `;` as a command separator and drops
+    /// the `;` — `--` does not stop it — and turns a trailing `\;` into `;`.
+    /// Typed and pasted text must come through byte for byte all the same,
+    /// whatever it ends with, and a `\;` or `;` inside it is untouched.
+    #[tokio::test]
+    async fn text_ending_in_a_semicolon_arrives_exactly() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let tmux = test_pane::isolated(dir.path());
+        let cases = ["ends;", "ends\\;", "ends;;", "mid\\;dle;x", ";", "\\;"];
+
+        let typed = test_pane::start_recorder(&tmux, dir.path(), "cc-typed").await;
+        let mut expected = String::new();
+        for text in cases {
+            tmux.send_keys_literal("cc-typed", text).await.unwrap();
+            tmux.send_keys("cc-typed", "Enter").await.unwrap();
+            expected.push_str(text);
+            expected.push('\r');
+        }
+        assert_eq!(test_pane::received(&typed, expected.len()).await, expected);
+
+        let pasted = test_pane::start_recorder(&tmux, dir.path(), "cc-pasted").await;
+        let mut expected = String::new();
+        for text in cases.iter().map(|t| format!("line one;\n{t}")) {
+            tmux.paste_text("cc-pasted", &text).await.unwrap();
+            expected.push_str(&format!("\x1b[200~{text}\x1b[201~"));
+        }
+        assert_eq!(test_pane::received(&pasted, expected.len()).await, expected);
+        tmux.kill_session("cc-typed").await.unwrap();
+        tmux.kill_session("cc-pasted").await.unwrap();
     }
 
     // Integration tests would require tmux to be installed
