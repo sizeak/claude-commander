@@ -24,7 +24,7 @@ path = "src/lib.rs"
 # Skim-style subsequence scoring for the palette and session search.
 fuzzy-matcher = "0.3"
 # The wire DTOs the workspace helpers reason about (`Snapshot`, `ProjectInfo`,
-# `WorkspaceDef`). Serde plus a trimmed `regex`, mobile-safe, so it keeps this crate's
+# `WorkspaceDef`). Mobile-safe (no host deps), so it keeps this crate's
 # no-host-deps rule; added now that a slice (workspaces) earns it.
 claude-commander-protocol = { path = "../claude-commander-protocol" }
 # The reviewed-mark hash (`review::file_diff_hash`). Pure Rust, mobile-safe.

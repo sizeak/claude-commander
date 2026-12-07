@@ -24,10 +24,10 @@ pub const MAX_TITLE_CHARS: usize = 100;
 /// Allowed: letters, marks, numbers, punctuation and symbols (`L`, `M`, `N`,
 /// `P`, `S`) and the plain space — [`normalize_title`] first makes every
 /// other space one ([`OTHER_SPACES`]). So refused: the line and paragraph
-/// separators (`Zl`, `Zp`), and every control, format
-/// (bidi overrides and isolates, the left-to-right and right-to-left marks,
-/// the zero-width space, the byte-order mark, tag characters), private-use,
-/// surrogate and unassigned code point (`C`).
+/// separators (`Zl`, `Zp`), and every control, format (bidi overrides and
+/// isolates, the left-to-right and right-to-left marks, the zero-width
+/// space, the byte-order mark, tag characters), private-use, surrogate and
+/// unassigned code point (`C`).
 ///
 /// Then any default-ignorable code point is refused too, whatever its
 /// category, since none is visible: that catches the Hangul fillers, which
@@ -124,7 +124,9 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
             .chars()
             .next()
             .expect("a match is one character");
-        return Err(if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+        // The only whitespace left once other spaces are plain ones is a
+        // control or a line or paragraph separator: a line break either way.
+        return Err(if c.is_control() || c.is_whitespace() {
             TitleRejection::ControlCharacter
         } else {
             TitleRejection::Invisible { code: c as u32 }
@@ -138,6 +140,41 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
         return Err(TitleRejection::TooLong { chars });
     }
     Ok(text.to_string())
+}
+
+/// `text` made a title the rule accepts, for a title made from an existing
+/// branch's name — which git does not cap at the title's length (`git
+/// check-ref-format refs/heads/dependabot/npm_and_yarn/` followed by 150 `x`s
+/// exits 0 on git 2.56) and lets hold characters a title refuses (the same
+/// check exits 0 on `refs/heads/fix` + U+200B + `-login`, and on U+202E in
+/// place of U+200B).
+///
+/// A name the rule accepts is returned as-is. Otherwise the refused
+/// characters are dropped, the rest is cut on a character, and it ends in `-`
+/// and eight hex digits of a hash of the whole of `text`, so two names that
+/// differ only past the cut, or only by a dropped character, still fit to
+/// different titles. Core recognises a title fitted from a session's base
+/// branch (`CommanderService::create_session`), so this is part of the
+/// contract: a client and server of the same version fit a name alike.
+pub fn fit_title(text: &str) -> String {
+    /// `-` and eight hex digits.
+    const SUFFIX_CHARS: usize = 9;
+    if normalize_title(text).as_deref() == Ok(text) {
+        return text.to_string();
+    }
+    let keep: String = title_text(text)
+        .chars()
+        .take(MAX_TITLE_CHARS - SUFFIX_CHARS)
+        .collect();
+    format!("{keep}-{:08x}", fnv1a(text))
+}
+
+/// 32-bit FNV-1a: tiny, and stable across Rust versions and platforms (std's
+/// `DefaultHasher` promises neither), so a name always fits to the same title.
+fn fnv1a(text: &str) -> u32 {
+    text.bytes().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
 }
 
 #[cfg(test)]
@@ -251,6 +288,54 @@ mod tests {
             TitleRejection::TooLong { chars: 150 }
                 .to_string()
                 .contains("150 characters; the limit is 100"),
+        );
+    }
+
+    /// A name past the limit is cut to exactly the limit, which the rule then
+    /// accepts; a shorter one is untouched.
+    #[test]
+    fn fit_title_cuts_to_the_limit_on_a_character() {
+        let long = format!("dependabot/{}", "é".repeat(MAX_TITLE_CHARS));
+        let fitted = fit_title(&long);
+        assert_eq!(fitted.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(normalize_title(&fitted).unwrap(), fitted);
+        assert_eq!(fit_title("fix-auth"), "fix-auth");
+        let at_cap = "a".repeat(MAX_TITLE_CHARS);
+        assert_eq!(fit_title(&at_cap), at_cap);
+    }
+
+    /// Two names that differ only past the limit still fit to different
+    /// titles. The cut keeps the name's start, and the same name always fits
+    /// the same way.
+    #[test]
+    fn names_that_differ_past_the_limit_fit_to_different_titles() {
+        let stem = format!("dependabot/npm_and_yarn/{}", "x".repeat(MAX_TITLE_CHARS));
+        let (a, b) = (format!("{stem}-1.2.3"), format!("{stem}-1.3.0"));
+        let (fa, fb) = (fit_title(&a), fit_title(&b));
+        assert_ne!(fa, fb);
+        assert_eq!(fa, fit_title(&a));
+        assert!(fa.starts_with("dependabot/npm_and_yarn/xxx"), "{fa}");
+        assert_eq!(fa.chars().count(), MAX_TITLE_CHARS);
+    }
+
+    /// A branch name may hold characters a title refuses, so fitting drops
+    /// them — and adds the hash, so two names differing only by one stay
+    /// apart.
+    #[test]
+    fn fit_title_drops_what_the_rule_refuses() {
+        for name in [
+            "fix\u{200B}-login",
+            "fix\u{202E}-login",
+            "fix\u{200E}-login",
+        ] {
+            let fitted = fit_title(name);
+            assert!(fitted.starts_with("fix-login-"), "{fitted:?}");
+            assert_eq!(normalize_title(&fitted).unwrap(), fitted);
+            assert_ne!(fitted, fit_title("fix-login"));
+        }
+        assert_ne!(
+            fit_title("fix\u{200B}-login"),
+            fit_title("fix\u{200E}-login")
         );
     }
 }

@@ -1310,18 +1310,15 @@ impl CommanderService {
         // CLI's `new -d <path> --workspace`).
         let project_id = self.ensure_project(path, None).await?;
 
-        // A session's branch is named from its title — and Checkout Branch
-        // titles a session with the branch it checks out, so the two agree and
-        // that branch is adopted. A branch name past the title limit is fitted
-        // into the title (`fit_title`), so the branch is named from the whole
-        // base instead, as it was before titles had a limit.
+        // A session's branch is named from its title. A title fitted from the
+        // base branch (`fit_title`: Checkout Branch's) names it from the whole
+        // base instead, so a long base names the same branch a short one
+        // would — adopted when naming leaves it unchanged.
         let branch = opts
             .base_branch
             .as_deref()
-            .filter(|base| claude_commander_viewmodel::title::fit_title(base) == title)
-            .map(|base| {
-                crate::session::candidate_branch_name(base, &self.config_store.read().branch_prefix)
-            });
+            .filter(|base| claude_commander_protocol::title::fit_title(base) == title)
+            .map(|base| self.manager.generate_branch_name(base));
         let session_id = self
             .manager
             .prepare_session(&project_id, title, Some(program), branch)

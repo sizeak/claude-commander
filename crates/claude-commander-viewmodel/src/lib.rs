@@ -37,7 +37,6 @@ pub mod activity;
 pub mod query;
 pub mod resolve;
 pub mod review;
-pub mod title;
 pub mod workspace;
 
 pub use query::{fuzzy_score, session_score};

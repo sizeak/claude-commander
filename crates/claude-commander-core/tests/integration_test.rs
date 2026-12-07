@@ -2772,8 +2772,7 @@ async fn probing_the_only_session_survives_server_shutdown() {
 async fn a_checkout_of_a_branch_past_the_title_limit_adopts_that_branch() {
     use claude_commander_core::api::{CommanderService, CreateSessionOpts};
     use claude_commander_core::telemetry::FrontendInfo;
-    use claude_commander_protocol::title::MAX_TITLE_CHARS;
-    use claude_commander_viewmodel::title::fit_title;
+    use claude_commander_protocol::title::{MAX_TITLE_CHARS, fit_title};
 
     if !tmux_available().await {
         eprintln!("Skipping test: tmux not available");

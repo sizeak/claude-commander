@@ -1335,7 +1335,7 @@ impl App {
             backend_id,
             claude_commander_core::api::CreateSessionOpts {
                 project_path,
-                title: claude_commander_viewmodel::title::fit_title(&branch_name),
+                title: claude_commander_protocol::title::fit_title(&branch_name),
                 program: None,
                 initial_prompt: None,
                 effort: None,
