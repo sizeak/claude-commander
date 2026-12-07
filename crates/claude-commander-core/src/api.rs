@@ -1276,27 +1276,21 @@ impl CommanderService {
     /// Create a session from `opts`. Its title must meet the shared title rule
     /// ([`normalize_title`](claude_commander_protocol::title::normalize_title)),
     /// checked before anything else so a refused one touches no tmux or git,
-    /// and is stored trimmed — except a title equal to `base_branch`, which
-    /// is fitted to the rule (see below).
+    /// and is stored trimmed — except a checkout's
+    /// ([`CreateSessionOpts::is_checkout`]), which is fitted to the rule
+    /// (`fit_title`), its branch named from the whole base.
     pub async fn create_session(&self, opts: CreateSessionOpts) -> Result<SessionId> {
-        // Checkout Branch titles a session with the branch it checks out — as
-        // every client version has — and a branch name may break the title
-        // rule (git allows a longer one). So that title is fitted to the rule
-        // (`fit_title`) rather than refused, and the session's branch is named
-        // from the whole base, as it was before titles had a rule.
-        let checkout = opts
-            .base_branch
-            .as_deref()
-            .filter(|base| *base == opts.title);
-        let (title, branch) = match checkout {
-            Some(base) => (
-                crate::session::title::fit_title(base),
-                Some(self.manager.generate_branch_name(base)),
-            ),
-            None => (
+        // A checkout's title is its base branch's name.
+        let (title, branch) = if opts.is_checkout() {
+            (
+                crate::session::title::fit_title(&opts.title),
+                Some(self.manager.generate_branch_name(&opts.title)),
+            )
+        } else {
+            (
                 claude_commander_protocol::title::normalize_title(&opts.title)?,
                 None,
-            ),
+            )
         };
         self.telemetry.feature("session.create");
         // One provider governs this entire create, including a stacked

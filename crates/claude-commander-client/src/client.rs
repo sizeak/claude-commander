@@ -628,9 +628,12 @@ impl RemoteClient {
     // still have happened" rather than as a failure to retry.
 
     /// Create a session (`POST /sessions`). Its title is [`check_title`]d
-    /// first.
+    /// first, unless it is a checkout's, which the server fits to the rule
+    /// ([`CreateSessionOpts::is_checkout`]).
     pub async fn create_session(&self, opts: CreateSessionOpts) -> ClientResult<SessionId> {
-        check_title(&opts.title)?;
+        if !opts.is_checkout() {
+            check_title(&opts.title)?;
+        }
         let env: CreatedId<SessionId> = self
             .post_json_within(
                 self.endpoint(&["sessions"]),
@@ -1554,6 +1557,14 @@ mod tests {
             .create_session(opts("fix auth"))
             .await
             .unwrap_err();
+        assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
+        // So does a checkout's (title == base_branch), which the server fits
+        // to the rule rather than refusing.
+        let checkout = CreateSessionOpts {
+            base_branch: Some(long.clone()),
+            ..opts(&long)
+        };
+        let err = client.create_session(checkout).await.unwrap_err();
         assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
     }
 

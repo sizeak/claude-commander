@@ -6134,9 +6134,22 @@ async fn checkout_branch_submits_against_remote_backend() {
         "remote checkout must not raise a 'Project not found' error modal"
     );
 
-    let created = first_created_session(&app, BackendId(1))
-        .await
-        .expect("create must be spawned against the remote backend");
+    let mock = app
+        .backend(BackendId(1))
+        .unwrap()
+        .backend
+        .as_any()
+        .downcast_ref::<MockBackend>()
+        .unwrap();
+    let mut created = None;
+    for _ in 0..50 {
+        if let Some(opts) = mock.created_sessions().into_iter().next() {
+            created = Some(opts);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let created = created.expect("create must be spawned against the remote backend");
     assert_eq!(
         created.project_path,
         std::path::PathBuf::from("/tmp/rp"),
@@ -6147,28 +6160,6 @@ async fn checkout_branch_submits_against_remote_backend() {
         Some("feature-x"),
         "the checked-out branch must be the base branch"
     );
-}
-
-/// The first create spawned against the mock remote `backend`, waiting up to
-/// half a second for the spawned task to send it.
-async fn first_created_session(
-    app: &App,
-    backend: BackendId,
-) -> Option<claude_commander_core::api::CreateSessionOpts> {
-    let mock = app
-        .backend(backend)
-        .unwrap()
-        .backend
-        .as_any()
-        .downcast_ref::<MockBackend>()
-        .unwrap();
-    for _ in 0..50 {
-        if let Some(opts) = mock.created_sessions().into_iter().next() {
-            return Some(opts);
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    None
 }
 
 #[tokio::test]

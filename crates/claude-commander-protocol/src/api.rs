@@ -223,6 +223,9 @@ pub struct ReviewSnapshot {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CreateSessionOpts {
     pub project_path: PathBuf,
+    /// Must meet the session title rule (protocol's `title.rs`), except in a
+    /// checkout: a title equal to `base_branch`, which the server fits to the
+    /// rule (`is_checkout`).
     pub title: String,
     #[serde(default)]
     pub program: Option<String>,
@@ -243,6 +246,17 @@ pub struct CreateSessionOpts {
     /// "new stacked session" flow. Additive; older clients omit it.
     #[serde(default)]
     pub stack_parent: Option<SessionId>,
+}
+
+impl CreateSessionOpts {
+    /// Whether this create checks out an existing branch: titled with the
+    /// branch it names as `base_branch`, as every client's Checkout Branch
+    /// has sent it. A branch name may break the title rule (git allows a
+    /// longer one), so the server fits such a title to the rule rather than
+    /// refusing it, and names the session's branch from the whole base.
+    pub fn is_checkout(&self) -> bool {
+        self.base_branch.as_deref() == Some(self.title.as_str())
+    }
 }
 
 /// A project (git repository) as returned by the workspace/list endpoints.

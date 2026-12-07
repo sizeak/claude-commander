@@ -8,8 +8,8 @@
 //!
 //! A title is one line of visible text, read in a list and aloud, at most
 //! [`MAX_TITLE_CHARS`]. Its characters are an allow-list by Unicode general
-//! category (`REFUSED`), so a character nobody thought of — or one Unicode
-//! has yet to assign — is refused rather than let through.
+//! category (`REFUSED`), so a character nobody thought of is refused rather
+//! than let through.
 
 use std::sync::LazyLock;
 
@@ -109,6 +109,16 @@ impl std::fmt::Display for TitleRejection {
 
 impl std::error::Error for TitleRejection {}
 
+/// Every character in `text` the rule refuses: a [`REFUSED`] match outside a
+/// subdivision flag ([`FLAG_TAGS`]), whose tags are allowed. The one
+/// definition both [`normalize_title`] and [`title_text`] judge by.
+fn refused(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
+    let flags: Vec<_> = FLAG_TAGS.find_iter(text).map(|m| m.range()).collect();
+    REFUSED
+        .find_iter(text)
+        .filter(move |m| !flags.iter().any(|flag| flag.contains(&m.start())))
+}
+
 /// `text` with each run of whitespace made one plain space and every other
 /// character a title refuses dropped: a title made from something else that
 /// may hold them (a prompt's words), rather than a title refused for a
@@ -116,12 +126,18 @@ impl std::error::Error for TitleRejection {}
 pub fn title_text(text: &str) -> String {
     let mut title = String::with_capacity(text.len());
     for word in text.split_whitespace() {
-        let word = REFUSED.replace_all(word, "");
-        if !ONLY_JOINERS.is_match(&word) {
+        let mut kept = String::with_capacity(word.len());
+        let mut from = 0;
+        for found in refused(word) {
+            kept.push_str(&word[from..found.start()]);
+            from = found.end();
+        }
+        kept.push_str(&word[from..]);
+        if !ONLY_JOINERS.is_match(&kept) {
             if !title.is_empty() {
                 title.push(' ');
             }
-            title.push_str(&word);
+            title.push_str(&kept);
         }
     }
     title
@@ -132,9 +148,7 @@ pub fn title_text(text: &str) -> String {
 pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     let spaced = OTHER_SPACES.replace_all(raw, " ");
     let text = spaced.trim();
-    // A flag's tags are allowed, so they are left out of the search.
-    let flags_folded = FLAG_TAGS.replace_all(text, "\u{1F3F4}");
-    if let Some(found) = REFUSED.find(&flags_folded) {
+    if let Some(found) = refused(text).next() {
         let c = found
             .as_str()
             .chars()
@@ -220,6 +234,12 @@ mod tests {
             "Fix the bug"
         );
         assert_eq!(title_text("\u{FE0F}"), "");
+        // What the rule allows, it keeps: a subdivision flag's tags too.
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        assert_eq!(
+            title_text(&format!("{england}\u{200B} release")),
+            format!("{england} release")
+        );
         assert_eq!(title_text("❤\u{FE0F} fix"), "❤\u{FE0F} fix");
     }
 

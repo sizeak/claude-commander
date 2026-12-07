@@ -1,7 +1,5 @@
-//! A session title made from a branch name, for Checkout Branch: the service
-//! fits a name the shared title rule
-//! ([`claude_commander_protocol::title`]) would refuse, rather than refusing
-//! a checkout every client version titles with the branch it checks out.
+//! A checkout's session title, fitted to the shared title rule
+//! ([`claude_commander_protocol::title`]) from its branch's name.
 
 use claude_commander_protocol::title::{MAX_TITLE_CHARS, normalize_title, title_text};
 
