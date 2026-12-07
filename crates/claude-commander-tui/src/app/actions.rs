@@ -1329,15 +1329,17 @@ impl App {
         // in the list (it short-circuits on exact title == branch match)
         // and the worktree directory still comes out sensibly because
         // `sanitize_name` handles slashes and special chars. A name past the
-        // shared title limit (git allows one; Renovate and Dependabot make
-        // them) is cut to fit, or `create_session` would refuse it; the
-        // list then annotates the full branch. `base_branch` forks the
-        // worktree from the existing branch, whole.
+        // shared title limit (git allows one; see `fit_title`) is fitted
+        // to it, or `create_session` would refuse it — cut, with a hash of
+        // the whole name so two names alike up to the cut still get
+        // different session branches; the list then annotates the full
+        // branch. `base_branch` forks the worktree from the existing
+        // branch, whole.
         self.spawn_create_session(
             backend_id,
             claude_commander_core::api::CreateSessionOpts {
                 project_path,
-                title: claude_commander_protocol::title::fit_title(&branch_name).to_string(),
+                title: claude_commander_protocol::title::fit_title(&branch_name),
                 program: None,
                 initial_prompt: None,
                 effort: None,
@@ -2833,6 +2835,21 @@ impl App {
         });
     }
 
+    /// Whether `value`, a session title typed into a dialog, breaks the shared
+    /// title rule ([`claude_commander_protocol::title::normalize_title`]) — and
+    /// if so, saying why in the status bar. The service enforces the same rule;
+    /// checking here first lets a dialog stay open with the text to fix.
+    pub(super) fn refuse_title(&mut self, value: &str) -> bool {
+        let Err(rejection) = claude_commander_protocol::title::normalize_title(value) else {
+            return false;
+        };
+        self.ui_state.status_message = Some((
+            rejection.to_string(),
+            Instant::now() + Duration::from_secs(3),
+        ));
+        true
+    }
+
     /// Handle input modal submission. `program` is the command chosen in the
     /// new-session program picker, or `None` for flows without a picker (which
     /// then fall back to the first configured program inside `prepare_session`,
@@ -2849,11 +2866,7 @@ impl App {
                 project_id,
                 section,
             } => {
-                if value.trim().is_empty() {
-                    self.ui_state.status_message = Some((
-                        "Session name cannot be empty".to_string(),
-                        Instant::now() + Duration::from_secs(3),
-                    ));
+                if self.refuse_title(&value) {
                     return;
                 }
                 self.ui_state.modal = Modal::None;
@@ -2893,11 +2906,7 @@ impl App {
                 project_id,
                 parent_session_id,
             } => {
-                if value.trim().is_empty() {
-                    self.ui_state.status_message = Some((
-                        "Session name cannot be empty".to_string(),
-                        Instant::now() + Duration::from_secs(3),
-                    ));
+                if self.refuse_title(&value) {
                     return;
                 }
                 self.ui_state.modal = Modal::None;
@@ -2950,14 +2959,10 @@ impl App {
                 self.spawn_add_local_project(path, workspace);
             }
             InputAction::RenameSession { session_id } => {
-                let new_title = value.trim().to_string();
-                if new_title.is_empty() {
-                    self.ui_state.status_message = Some((
-                        "Session name cannot be empty".to_string(),
-                        Instant::now() + Duration::from_secs(3),
-                    ));
+                if self.refuse_title(&value) {
                     return;
                 }
+                let new_title = value.trim().to_string();
                 // Spawn the rename so a slow/degraded remote never blocks the
                 // event loop; `SessionMutationApplied` refreshes the view/tree
                 // and keeps the renamed session selected.

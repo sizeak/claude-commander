@@ -6166,8 +6166,9 @@ async fn checkout_branch_submits_against_remote_backend() {
 async fn checkout_of_a_long_branch_fits_the_title_but_keeps_the_branch() {
     // A session started from an existing branch is titled with the branch's
     // name, but git allows names past the shared title limit that
-    // `create_session` enforces. The title is cut to fit; the branch checked
-    // out is still the whole name.
+    // `create_session` enforces (`git check-ref-format` accepts a 174-character
+    // `refs/heads/dependabot/npm_and_yarn/xxx…`). The title is fitted to it (`fit_title`); the
+    // branch checked out is still the whole name.
     let (remote_snap, _sid, remote_pid) = snapshot_with_one_session();
     let mut app = build_app_with_mock_remotes(vec![("buildbox", remote_snap)]);
     app.bootstrap_backend_views().await;
@@ -6199,7 +6200,10 @@ async fn checkout_of_a_long_branch_fits_the_title_but_keeps_the_branch() {
         created.title
     );
     assert_eq!(created.title.chars().count(), max);
-    assert!(branch.starts_with(&created.title));
+    assert_eq!(
+        created.title,
+        claude_commander_protocol::title::fit_title(&branch)
+    );
     assert_eq!(created.base_branch.as_deref(), Some(branch.as_str()));
 }
 
@@ -10861,6 +10865,60 @@ async fn a_failed_clone_poll_reports_the_transport_error() {
     match &app.ui_state.modal {
         Modal::Error { message } => assert!(message.contains("connection refused"), "{message}"),
         other => panic!("expected an error modal, got {other:?}"),
+    }
+}
+
+/// A title the shared rule refuses is refused while the dialog is still
+/// open — with the rule's sentence, and the typed text kept to fix — rather
+/// than after the create or rename has closed it.
+#[tokio::test]
+async fn a_refused_title_keeps_the_dialog_open_with_its_text() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+    let actions = [
+        InputAction::CreateSession {
+            project_id: ProjectId::new(),
+            section: None,
+        },
+        InputAction::CreateStackedSession {
+            project_id: ProjectId::new(),
+            parent_session_id: SessionId::new(),
+        },
+        InputAction::RenameSession {
+            session_id: SessionId::new(),
+        },
+    ];
+    for action in actions {
+        let mut app = make_test_app();
+        app.ui_state.modal = Modal::Input {
+            title: "T".to_string(),
+            prompt: "P".to_string(),
+            value: long.clone().into(),
+            on_submit: action.clone(),
+            existing_branches: None,
+            project_picker: None,
+            program_picker: None,
+            server_picker: None,
+            section_picker: None,
+            focus: super::InputFocus::Name,
+            expanded: false,
+            mask: false,
+        };
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        match &app.ui_state.modal {
+            Modal::Input { value, .. } => assert_eq!(value.value(), long, "{action:?}"),
+            other => panic!("{action:?}: the dialog must stay open, got {other:?}"),
+        }
+        let (message, _) = app
+            .ui_state
+            .status_message
+            .as_ref()
+            .unwrap_or_else(|| panic!("{action:?}: no status message"));
+        assert!(
+            message.contains("The title is too long"),
+            "{action:?}: {message}"
+        );
     }
 }
 

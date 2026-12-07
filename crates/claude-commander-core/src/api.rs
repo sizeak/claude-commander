@@ -2666,16 +2666,11 @@ impl CommanderService {
         Ok(compute_branch_diff(&worktree_path, &main_branch).await)
     }
 
-    /// Rename a session's title. Rejects an empty (whitespace-only) title.
+    /// Rename a session's title, held to the shared title rule
+    /// ([`normalize_title`](claude_commander_protocol::title::normalize_title))
+    /// before the session is looked up.
     pub async fn rename_session(&self, id: &SessionId, title: impl Into<String>) -> Result<()> {
-        let title = title.into().trim().to_string();
-        if title.is_empty() {
-            return Err(SessionError::InvalidName {
-                name: title,
-                reason: "session name cannot be empty".to_string(),
-            }
-            .into());
-        }
+        let title = claude_commander_protocol::title::normalize_title(&title.into())?;
         self.ensure_session_exists(id).await?;
         self.telemetry.feature("session.rename");
         let id = *id;
@@ -2725,14 +2720,12 @@ impl CommanderService {
         id: &SessionId,
         edit: claude_commander_protocol::api::EditSession,
     ) -> Result<claude_commander_protocol::api::EditSessionOutcome> {
-        let title = edit.title.map(|v| v.trim().to_string());
-        if title.as_ref().is_some_and(|v| v.is_empty()) {
-            return Err(SessionError::InvalidName {
-                name: String::new(),
-                reason: "session name cannot be empty".into(),
-            }
-            .into());
-        }
+        // Only a title the edit changes is sent, so only a new one is judged.
+        let title = edit
+            .title
+            .as_deref()
+            .map(claude_commander_protocol::title::normalize_title)
+            .transpose()?;
         let program = edit.program.map(|v| v.trim().to_string());
         if program.as_ref().is_some_and(|v| v.is_empty()) {
             return Err(SessionError::InvalidProgram("program cannot be empty".into()).into());

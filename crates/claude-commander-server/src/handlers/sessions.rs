@@ -752,6 +752,38 @@ mod tests {
         assert!(state.service.list_sessions(true).await.unwrap().is_empty());
     }
 
+    /// A rename or edit PATCH that sets a title holds it to the shared title
+    /// rule: a 400 saying why, checked before the session is looked up.
+    #[tokio::test]
+    async fn patch_title_breaking_the_title_rule_is_400() {
+        let dir = TempDir::new().unwrap();
+        let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+        for (body, says) in [
+            (
+                serde_json::json!({ "op": "rename", "title": "one\ntwo" }),
+                "control character",
+            ),
+            (
+                serde_json::json!({ "op": "rename", "title": "a\u{202E}b" }),
+                "U+202E",
+            ),
+            (
+                serde_json::json!({ "op": "edit", "title": long }),
+                "The title is too long",
+            ),
+        ] {
+            let req = axum::http::Request::patch(format!("/sessions/{}", uuid::Uuid::new_v4()))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body.to_string()))
+                .unwrap();
+            let (status, bytes) =
+                crate::handlers::test_support::send(router(test_state(&dir)), req).await;
+            let text = String::from_utf8_lossy(&bytes);
+            assert_eq!(status, 400, "{body}: {text}");
+            assert!(text.contains(says), "{body}: {text}");
+        }
+    }
+
     /// A rename PATCH with an empty title is a 400 (from the service guard).
     #[tokio::test]
     async fn patch_rename_empty_title_is_400() {

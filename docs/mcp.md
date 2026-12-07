@@ -75,8 +75,8 @@ raw keys.
   the rule every session create follows, not just this tool's: `POST
   /api/sessions` answers a title that breaks it with a 400 saying why, so
   the web page, the app, the TUI and the CLI are all held to it, and so is a
-  session started on a remote server of this version or later. (Renaming a
-  session afterwards is not yet held to it.) A multi-line message is delivered as one bracketed
+  session started on a remote server of this version or later. A new title
+  given by renaming or editing a session is held to it the same way. A multi-line message is delivered as one bracketed
   paste, so its line breaks are line breaks in the agent's input rather than early
   submits. That needs the agent to have asked for bracketed paste, which agent
   TUIs do; a multi-line or tabbed message to a program that has not is refused

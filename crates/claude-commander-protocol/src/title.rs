@@ -68,14 +68,34 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     Ok(text.to_string())
 }
 
-/// `text` cut to at most [`MAX_TITLE_CHARS`] characters, for a title made
-/// from something else that may be longer — an existing branch's name, which
-/// git lets run past the limit. Cuts on a character, never mid-code-point.
-pub fn fit_title(text: &str) -> &str {
-    match text.char_indices().nth(MAX_TITLE_CHARS) {
-        Some((end, _)) => &text[..end],
-        None => text,
+/// `text` fitted to at most [`MAX_TITLE_CHARS`] characters, for a title made
+/// from something else that may be longer: an existing branch's name, which
+/// git does not cap at this length (`git check-ref-format
+/// refs/heads/dependabot/npm_and_yarn/` followed by 150 `x`s exits 0 on git
+/// 2.56).
+///
+/// A short one is returned as-is. A longer one keeps its start, cut on a
+/// character, and ends in `-` and eight hex digits of a hash of the whole of
+/// `text` — because a session's own branch is named from its title, and two
+/// names that differ only past the cut would otherwise fit to the same title
+/// and collide.
+pub fn fit_title(text: &str) -> String {
+    /// `-` and eight hex digits.
+    const SUFFIX_CHARS: usize = 9;
+    if text.chars().count() <= MAX_TITLE_CHARS {
+        return text.to_string();
     }
+    let keep: String = text.chars().take(MAX_TITLE_CHARS - SUFFIX_CHARS).collect();
+    format!("{keep}-{:08x}", fnv1a(text))
+}
+
+/// 32-bit FNV-1a: tiny, and stable across Rust versions and platforms
+/// (std's `DefaultHasher` promises neither), so a name always fits to the
+/// same title.
+fn fnv1a(text: &str) -> u32 {
+    text.bytes().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    })
 }
 
 #[cfg(test)]
@@ -89,9 +109,25 @@ mod tests {
         let long = format!("dependabot/{}", "é".repeat(MAX_TITLE_CHARS));
         let fitted = fit_title(&long);
         assert_eq!(fitted.chars().count(), MAX_TITLE_CHARS);
-        assert!(long.starts_with(fitted));
-        assert_eq!(normalize_title(fitted).unwrap(), fitted);
+        assert_eq!(normalize_title(&fitted).unwrap(), fitted);
         assert_eq!(fit_title("fix-auth"), "fix-auth");
+        let at_cap = "a".repeat(MAX_TITLE_CHARS);
+        assert_eq!(fit_title(&at_cap), at_cap);
+    }
+
+    /// A session's own branch is made from its title, so two names that
+    /// differ only past the limit must still fit to different titles — or the
+    /// second session's branch would collide with the first's. The cut keeps
+    /// the name's start, and the same name always fits the same way.
+    #[test]
+    fn names_that_differ_past_the_limit_fit_to_different_titles() {
+        let stem = format!("dependabot/npm_and_yarn/{}", "x".repeat(MAX_TITLE_CHARS));
+        let (a, b) = (format!("{stem}-1.2.3"), format!("{stem}-1.3.0"));
+        let (fa, fb) = (fit_title(&a), fit_title(&b));
+        assert_ne!(fa, fb);
+        assert_eq!(fa, fit_title(&a));
+        assert!(fa.starts_with("dependabot/npm_and_yarn/xxx"), "{fa}");
+        assert_eq!(fa.chars().count(), MAX_TITLE_CHARS);
     }
 
     #[test]

@@ -216,8 +216,10 @@ mod tests {
             BackendError::from(e),
             BackendError::InvalidRequest(_)
         ));
-        // A refused title keeps its sentence, exactly as the server's 400
-        // reaches a remote client.
+        // A refused title keeps its sentence, behind core's `Session error:`
+        // prefix — the text the server's 400 carries too. (A remote client's
+        // own pre-check, which never sends the request, reports the bare
+        // sentence, as it does for a refused message.)
         let e = CoreError::from(claude_commander_protocol::title::TitleRejection::Empty);
         assert!(matches!(
             BackendError::from(e),

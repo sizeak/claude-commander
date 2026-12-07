@@ -119,6 +119,12 @@ pub fn plan(
     if draft.title.is_empty() {
         return Err("Session name cannot be empty".into());
     }
+    // A changed title meets the shared title rule the server enforces; an
+    // unchanged one is not sent, so it is not re-judged.
+    if draft.title != model.original.title {
+        claude_commander_protocol::title::normalize_title(&draft.title)
+            .map_err(|e| e.to_string())?;
+    }
     if !model.programs.iter().any(|p| p.command == draft.program) {
         return Err("Choose a configured or retained program".into());
     }
@@ -250,6 +256,28 @@ mod tests {
         let decoded: claude_commander_protocol::api::EditSession =
             serde_json::from_value(json).unwrap();
         assert_eq!(decoded.section, Some(None));
+    }
+    /// A changed title must meet the shared title rule, so the editor refuses
+    /// one the server would; an unchanged title is not re-judged, so a
+    /// session titled before the rule can still have its other settings saved.
+    #[test]
+    fn a_changed_title_meets_the_title_rule_and_an_unchanged_one_is_kept() {
+        let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+        let model = model(&session(&long), &[], Some("main"), None);
+        let mut draft = model.original.clone();
+        draft.keep_alive = !draft.keep_alive;
+        let edit = plan(&model, draft).unwrap().edit;
+        assert!(edit.title.is_none());
+
+        for (title, says) in [("one\ntwo", "control character"), ("a\u{202E}b", "U+202E")] {
+            let mut draft = model.original.clone();
+            draft.title = title.into();
+            let err = plan(&model, draft).unwrap_err();
+            assert!(err.contains(says), "{title:?}: {err}");
+        }
+        let mut draft = model.original.clone();
+        draft.title = format!("{long}x");
+        assert!(plan(&model, draft).unwrap_err().contains("too long"));
     }
     #[test]
     fn unknown_pr_base_is_preserved_until_explicit_selection() {
