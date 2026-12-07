@@ -23,8 +23,9 @@ pub const MAX_TITLE_CHARS: usize = 100;
 ///
 /// Allowed: letters, marks, numbers, punctuation and symbols (`L`, `M`, `N`,
 /// `P`, `S`), private-use glyphs (`Co`: a Powerline or Nerd Font icon,
-/// drawn by the font that defines it) and the plain space — [`normalize_title`] first makes every
-/// other space one ([`OTHER_SPACES`]). So refused: the line and paragraph
+/// drawn by the font that defines it) and the plain space —
+/// [`normalize_title`] first makes every other space one
+/// ([`OTHER_SPACES`]). So refused: the line and paragraph
 /// separators (`Zl`, `Zp`), and every control, format (bidi overrides and
 /// isolates, the left-to-right and right-to-left marks, the zero-width
 /// space, the byte-order mark, tag characters outside a flag

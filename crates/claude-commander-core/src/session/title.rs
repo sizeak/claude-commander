@@ -10,12 +10,11 @@ use claude_commander_protocol::title::{MAX_TITLE_CHARS, cut_title_text, normaliz
 /// check exits 0 on `refs/heads/fix` + U+200B + `-login`, and on U+202E in
 /// place of U+200B).
 ///
-/// A name the rule accepts is returned as it accepts it (its spaces made
-/// plain ones). Otherwise the refused
-/// characters are dropped, the rest is cut on a character, and it ends in `-`
-/// and eight hex digits of a hash of the whole of `text`, so two names that
-/// differ only past the cut, or only by a dropped character, still fit to
-/// different titles.
+/// A name the rule accepts is returned as it accepts it: trimmed, its spaces
+/// made plain ones. Otherwise the refused characters are dropped, the rest
+/// is cut on a character, and it ends in `-` and eight hex digits of a hash
+/// of the whole of `text`, so two names that differ only past the cut, or
+/// only by a dropped character, still fit to different titles.
 pub(crate) fn fit_title(text: &str) -> String {
     /// `-` and eight hex digits.
     const SUFFIX_CHARS: usize = 9;
@@ -41,14 +40,6 @@ mod tests {
 
     /// A name past the limit is cut to exactly the limit, which the rule then
     /// accepts; a shorter one is untouched.
-    /// git allows a no-break space in a branch name; the rule makes it a
-    /// plain one rather than refusing the name, so no hash is needed.
-    #[test]
-    fn a_name_the_rule_accepts_once_spaced_is_not_hashed() {
-        assert_eq!(fit_title("fix\u{A0}login"), "fix login");
-        assert_eq!(fit_title("fix-login"), "fix-login");
-    }
-
     #[test]
     fn fit_title_cuts_to_the_limit_on_a_character() {
         let long = format!("dependabot/{}", "é".repeat(MAX_TITLE_CHARS));
@@ -58,6 +49,14 @@ mod tests {
         assert_eq!(fit_title("fix-auth"), "fix-auth");
         let at_cap = "a".repeat(MAX_TITLE_CHARS);
         assert_eq!(fit_title(&at_cap), at_cap);
+    }
+
+    /// git allows a no-break space in a branch name; the rule makes it a
+    /// plain one rather than refusing the name, so no hash is needed.
+    #[test]
+    fn a_name_the_rule_accepts_once_spaced_is_not_hashed() {
+        assert_eq!(fit_title("fix\u{A0}login"), "fix login");
+        assert_eq!(fit_title("fix-login"), "fix-login");
     }
 
     /// Two names that differ only past the limit still fit to different

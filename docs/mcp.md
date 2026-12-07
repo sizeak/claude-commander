@@ -73,12 +73,13 @@ raw keys.
   follows the same rules and also may not start with `-`. Its `title` must be
   one line of visible text, at most 100 characters (no control, bidi or other
   invisible character, such as a zero-width space); a title made from the
-  prompt drops any such character instead, and a title with nothing visible
-  in it is made from the prompt. Every session create, rename and edit
-  follows the same rule, so `POST /api/sessions` answers a title that breaks
-  it with a 400 saying why, as does a remote server of this version or later
-  — except a checkout (a title equal to its `base_branch`, as Checkout Branch
-  sends), whose title is fitted to the rule instead. A multi-line message is delivered as one
+  prompt drops any such character instead, and a title of nothing but
+  whitespace, joiners or invisible characters is made from the prompt. Every
+  session create, rename and edit follows the same rule, so
+  `POST /api/sessions` answers a title that breaks it with a 400 saying why,
+  as does a remote server of this version or later — except a checkout (a
+  title equal to its `base_branch`, as Checkout Branch sends), whose title is
+  fitted to the rule instead. A multi-line message is delivered as one
   bracketed paste, so its line breaks are line breaks in the agent's input
   rather than early submits. That needs the agent to have asked for bracketed
   paste, which agent TUIs do; a multi-line or tabbed message to a program that
