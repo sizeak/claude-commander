@@ -73,8 +73,8 @@ raw keys.
   follows the same rules and also may not start with `-`. Its `title` must be
   one line of visible text, at most 100 characters (no control, bidi or other
   invisible character, such as a zero-width space); a title made from the
-  prompt drops any such character instead, and a blank one is made from the
-  prompt. Every session create, rename and edit follows the same rule, so
+  prompt drops any such character instead, and a title with nothing visible
+  in it is made from the prompt. Every session create, rename and edit follows the same rule, so
   `POST /api/sessions` answers a title that breaks it with a 400 saying why,
   as does a remote server of this version or later — except a checkout (a
   title equal to its `base_branch`, as Checkout Branch sends), whose title is

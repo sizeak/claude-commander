@@ -69,12 +69,15 @@ const DRAWN_FORMAT: &str =
 static OTHER_SPACES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{Zs}--\x20]").expect("valid regex"));
 
-/// A subdivision flag (England's, Scotland's): a black flag, two to seven
-/// tag letters or digits naming the region, and a cancel tag. The only shape
-/// tag characters are allowed in, so they cannot carry hidden text.
+/// A subdivision flag (England's, Scotland's): a black flag, tags spelling
+/// an ISO 3166-2 code — two letters, then one to three letters or digits —
+/// and a cancel tag. The only shape tag characters are allowed in, which
+/// leaves them at most a short code's worth of hidden text, not a message.
 static FLAG_TAGS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\x{1F3F4}[\x{E0030}-\x{E0039}\x{E0061}-\x{E007A}]{2,7}\x{E007F}")
-        .expect("valid regex")
+    Regex::new(
+        r"\x{1F3F4}[\x{E0061}-\x{E007A}]{2}[\x{E0030}-\x{E0039}\x{E0061}-\x{E007A}]{1,3}\x{E007F}",
+    )
+    .expect("valid regex")
 });
 
 /// Nothing but joiners (and spaces between them): allowed characters, but
@@ -197,7 +200,8 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
 /// is not judged again — so a session titled before the rule can still be
 /// saved — else the title by [`normalize_title`], or why it is refused.
 pub fn changed_title(current: Option<&str>, typed: &str) -> Result<Option<String>, TitleRejection> {
-    if current.is_some_and(|current| plain_spaced(typed).trim() == current) {
+    let same = |current: &str| plain_spaced(typed).trim() == plain_spaced(current).trim();
+    if current.is_some_and(same) {
         return Ok(None);
     }
     normalize_title(typed).map(Some)
@@ -219,6 +223,10 @@ mod tests {
             changed_title(Some(&long), &format!(" {long}\u{3000}")),
             Ok(None)
         );
+        // A title stored before the rule, untrimmed or with other spaces,
+        // is unchanged when typed back as it is.
+        let old = format!(" {long}\u{3000}x");
+        assert_eq!(changed_title(Some(&old), &old), Ok(None));
         assert_eq!(changed_title(Some("old"), " new "), Ok(Some("new".into())));
         assert_eq!(changed_title(Some("old"), "  "), Err(TitleRejection::Empty));
         assert_eq!(
@@ -269,6 +277,13 @@ mod tests {
             // Tags outside a flag: an unterminated run, and one with no flag.
             ("\u{1F3F4}\u{E0067}\u{E0062} x", 0xE0067),
             ("x\u{E0067}\u{E0062}\u{E007F}", 0xE0067),
+            // A flag's tags that are no subdivision code: a word ("secret"),
+            // or a code starting with digits.
+            (
+                "\u{1F3F4}\u{E0073}\u{E0065}\u{E0063}\u{E0072}\u{E0065}\u{E0074}\u{E007F}",
+                0xE0073,
+            ),
+            ("\u{1F3F4}\u{E0031}\u{E0032}\u{E0033}\u{E007F}", 0xE0031),
         ] {
             assert_eq!(
                 normalize_title(raw),
@@ -301,6 +316,8 @@ mod tests {
     /// left-to-right or right-to-left mark reorders what is displayed. So any
     /// one is refused — except the joiners and variation selectors, which shape
     /// the visible characters beside them (Persian and Indic words, emoji).
+    /// Those are allowed anywhere, so they can still make two titles that look
+    /// the same differ: the price of not judging which neighbours they shape.
     #[test]
     fn titles_refuse_invisible_characters_but_keep_joiners() {
         for (raw, code) in [
