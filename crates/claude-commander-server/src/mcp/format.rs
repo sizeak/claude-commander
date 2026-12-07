@@ -13,7 +13,7 @@ use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
 use claude_commander_protocol::pr::{PrState, ReviewDecision};
 use claude_commander_protocol::session::{AgentState, SessionId};
-use claude_commander_protocol::title::title_text;
+use claude_commander_protocol::title::{cut_title_text, title_text};
 use claude_commander_viewmodel::activity::Activity;
 use serde_json::{Map, Value, json};
 
@@ -63,7 +63,7 @@ pub fn title_from_prompt(prompt: &str) -> String {
     }
     if title.is_empty() {
         // A single over-long first word: cut it rather than return nothing.
-        title = line.chars().take(TITLE_CHARS).collect();
+        title = cut_title_text(&line, TITLE_CHARS);
     }
     let title = title.trim_end_matches(|c: char| c.is_ascii_punctuation());
     if title.chars().any(char::is_alphanumeric) {
@@ -986,6 +986,13 @@ pub(crate) mod tests {
     fn a_title_from_a_prompt_drops_what_the_title_rule_refuses() {
         let title = title_from_prompt("Fix\u{200B} the\u{202E} login\u{200E}\tbug");
         assert_eq!(title, "Fix the login bug");
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        let cut = title_from_prompt(&format!("{}{england} release", "a".repeat(48)));
+        assert_eq!(
+            claude_commander_protocol::title::normalize_title(&cut).unwrap(),
+            cut,
+            "a cut through a flag must not leave its tags loose"
+        );
         assert_eq!(
             title_from_prompt("\u{FE0F}\nFix the login bug"),
             "Fix the login bug",

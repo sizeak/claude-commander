@@ -2792,8 +2792,11 @@ impl App {
         self.ui_state.modal = Modal::Input {
             title: "Rename Session".to_string(),
             prompt: "Enter new session name:".to_string(),
-            value: current_title.into(),
-            on_submit: InputAction::RenameSession { session_id },
+            value: current_title.clone().into(),
+            on_submit: InputAction::RenameSession {
+                session_id,
+                current: current_title,
+            },
             existing_branches: None,
             project_picker: None,
             program_picker: None,
@@ -2945,7 +2948,7 @@ impl App {
                 let workspace = self.active_workspace();
                 self.spawn_add_local_project(path, workspace);
             }
-            InputAction::RenameSession { session_id } => {
+            InputAction::RenameSession { session_id, .. } => {
                 let new_title = value.trim().to_string();
                 // Spawn the rename so a slow/degraded remote never blocks the
                 // event loop; `SessionMutationApplied` refreshes the view/tree

@@ -911,6 +911,12 @@ impl App {
                         let backend = server_picker.as_ref().and_then(|p| p.selected_backend());
                         let value = value.value().to_string();
                         let program = program_picker.as_ref().and_then(|p| p.selected_command());
+                        if let InputAction::RenameSession { current, .. } = &action
+                            && value.trim() == current
+                        {
+                            self.ui_state.modal = Modal::None;
+                            return;
+                        }
                         // A title the service would refuse is refused here,
                         // with the dialog — and the typed text — still open.
                         if action.names_a_session() && self.refuse_title(&value) {

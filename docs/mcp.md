@@ -77,7 +77,8 @@ raw keys.
   prompt. Every session create, rename and
   edit follows the same rule, so `POST /api/sessions` answers a title that
   breaks it with a 400 saying why, as does a remote server of this version or
-  later. A multi-line message is delivered as one bracketed paste, so its line
+  later — except a checkout (a title equal to its `base_branch`, as Checkout
+  Branch sends), whose title is fitted to the rule instead. A multi-line message is delivered as one bracketed paste, so its line
   breaks are line breaks in the agent's input rather than early submits. That
   needs the agent to have asked for bracketed paste, which agent TUIs do; a multi-line or tabbed message to a program that has not is refused
   ("… does not accept pasted text …; send it as one line") before anything is

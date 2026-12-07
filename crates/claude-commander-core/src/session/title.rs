@@ -1,7 +1,9 @@
 //! A checkout's session title, fitted to the shared title rule
 //! ([`claude_commander_protocol::title`]) from its branch's name.
 
-use claude_commander_protocol::title::{MAX_TITLE_CHARS, normalize_title, title_text};
+use claude_commander_protocol::title::{
+    MAX_TITLE_CHARS, cut_title_text, normalize_title, title_text,
+};
 
 /// `text` made a title the rule accepts, for a title made from an existing
 /// branch's name — which git does not cap at the title's length (`git
@@ -21,15 +23,14 @@ pub(crate) fn fit_title(text: &str) -> String {
     if normalize_title(text).as_deref() == Ok(text) {
         return text.to_string();
     }
-    let keep: String = title_text(text)
-        .chars()
-        .take(MAX_TITLE_CHARS - SUFFIX_CHARS)
-        .collect();
+    let keep = cut_title_text(&title_text(text), MAX_TITLE_CHARS - SUFFIX_CHARS);
     format!("{keep}-{:08x}", fnv1a(text))
 }
 
-/// 32-bit FNV-1a: tiny, and stable across Rust versions and platforms (std's
-/// `DefaultHasher` promises neither), so a name always fits to the same title.
+/// 32-bit FNV-1a: tiny, and a fixed algorithm, so a name always fits to the
+/// same title — std's `DefaultHasher` is not ("The internal algorithm is not
+/// specified, and so it and its hashes should not be relied upon over
+/// releases", `std::hash::DefaultHasher`'s docs).
 fn fnv1a(text: &str) -> u32 {
     text.bytes().fold(0x811c_9dc5, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
@@ -86,5 +87,15 @@ mod tests {
             fit_title("fix\u{200B}-login"),
             fit_title("fix\u{200E}-login")
         );
+    }
+
+    /// A cut through a subdivision flag would leave its tags loose, which the
+    /// rule refuses; the fitted title drops them instead.
+    #[test]
+    fn a_cut_through_a_flag_still_meets_the_rule() {
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        let name = format!("{}{england}{}", "x".repeat(89), "y".repeat(20));
+        let fitted = fit_title(&name);
+        assert_eq!(normalize_title(&fitted).unwrap(), fitted);
     }
 }

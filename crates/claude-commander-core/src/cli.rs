@@ -258,6 +258,19 @@ pub fn resolve_new_session_workspace(
     }
 }
 
+/// Why `new` would be refused for its title, checked before `--workspace`
+/// registers anything so a refused create changes nothing. A checkout's title
+/// ([`CreateSessionOpts::is_checkout`](crate::api::CreateSessionOpts)) is
+/// fitted by the service, not refused.
+pub fn refused_new_session_title(
+    opts: &crate::api::CreateSessionOpts,
+) -> Option<claude_commander_protocol::title::TitleRejection> {
+    if opts.is_checkout() {
+        return None;
+    }
+    claude_commander_protocol::title::normalize_title(&opts.title).err()
+}
+
 /// Build a JSON-serializable list of sessions, optionally including stopped ones.
 pub fn build_session_list(state: &AppState, include_stopped: bool) -> Vec<SessionJsonEntry> {
     let mut entries = Vec::new();
@@ -591,6 +604,29 @@ pub fn format_set_reviewed_human(outcome: &SetReviewedOutcome, reviewed: bool) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `new` refuses a title the service would before registering anything,
+    /// except a checkout's, which the service fits.
+    #[test]
+    fn a_new_sessions_title_is_judged_unless_it_is_a_checkouts() {
+        let opts = |title: &str, base: Option<&str>| crate::api::CreateSessionOpts {
+            project_path: "/repo".into(),
+            title: title.into(),
+            program: None,
+            initial_prompt: None,
+            effort: None,
+            mode: None,
+            model: None,
+            base_branch: base.map(String::from),
+            section: None,
+            stack_parent: None,
+        };
+        assert!(refused_new_session_title(&opts("fix auth", None)).is_none());
+        assert!(refused_new_session_title(&opts("a\nb", None)).is_some());
+        let long = "x".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+        assert!(refused_new_session_title(&opts(&long, Some(&long))).is_none());
+        assert!(refused_new_session_title(&opts(&long, Some("main"))).is_some());
+    }
     use crate::session::{Project, ProjectId, SessionStatus, WorktreeSession};
     use std::path::PathBuf;
 

@@ -10841,6 +10841,7 @@ async fn a_refused_title_keeps_the_dialog_open_with_its_text() {
         },
         InputAction::RenameSession {
             session_id: SessionId::new(),
+            current: "short".to_string(),
         },
     ];
     for action in actions {
@@ -10875,6 +10876,37 @@ async fn a_refused_title_keeps_the_dialog_open_with_its_text() {
             "{action:?}: {message}"
         );
     }
+}
+
+/// Renaming to the title a session already has is no change, so it is not
+/// judged: a session titled before the rule can open Rename and press Enter
+/// without being told its own title is refused.
+#[tokio::test]
+async fn an_unchanged_rename_closes_without_judging_the_title() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+    let mut app = make_test_app();
+    app.ui_state.modal = Modal::Input {
+        title: "T".to_string(),
+        prompt: "P".to_string(),
+        value: long.clone().into(),
+        on_submit: InputAction::RenameSession {
+            session_id: SessionId::new(),
+            current: long.clone(),
+        },
+        existing_branches: None,
+        project_picker: None,
+        program_picker: None,
+        server_picker: None,
+        section_picker: None,
+        focus: super::InputFocus::Name,
+        expanded: false,
+        mask: false,
+    };
+    app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    assert!(matches!(app.ui_state.modal, Modal::None));
+    assert!(app.ui_state.status_message.is_none());
 }
 
 #[tokio::test]

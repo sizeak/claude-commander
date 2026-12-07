@@ -36,7 +36,8 @@ pub const MAX_TITLE_CHARS: usize = 100;
 /// Then any default-ignorable code point is refused too, whatever its
 /// category, since none is visible: that catches the Hangul fillers, which
 /// are letters (`Lo`), the combining grapheme joiner, a mark (`Mn`), and the
-/// unassigned code points Unicode reserves for future invisible ones.
+/// unassigned code points Unicode reserves for future invisible ones. And
+/// U+2800, the blank Braille pattern: a symbol (`So`), but drawn as nothing.
 ///
 /// Except the joiners and variation selectors, invisible as they are,
 /// because they shape the visible characters beside them: the zero-width
@@ -44,7 +45,7 @@ pub const MAX_TITLE_CHARS: usize = 100;
 /// sequences, the variation selectors (`Mn`) in emoji and CJK.
 static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"[[^\p{{L}}\p{{M}}\p{{N}}\p{{P}}\p{{S}}\p{{Cn}}\x20]\p{{Default_Ignorable_Code_Point}}\p{{Noncharacter_Code_Point}}--[{JOINERS}]]"
+        r"[[^\p{{L}}\p{{M}}\p{{N}}\p{{P}}\p{{S}}\p{{Cn}}\x20]\p{{Default_Ignorable_Code_Point}}\p{{Noncharacter_Code_Point}}\x{{2800}}--[{JOINERS}]]"
     ))
     .expect("valid regex")
 });
@@ -53,9 +54,9 @@ static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
 /// regex character class.
 const JOINERS: &str = r"\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}";
 
-/// Every space separator (`Zs`) but the plain space: a no-break space
-/// (Option+Space on a Mac), the ideographic space a CJK input method types.
-/// Each is a space as the sender sees it, so it is made a plain one.
+/// Every space separator (`Zs`) but the plain space, such as a no-break space
+/// or the ideographic space (U+3000). Each is a space as the sender sees it,
+/// so it is made a plain one.
 static OTHER_SPACES: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[\p{Zs}--\x20]").expect("valid regex"));
 
@@ -143,6 +144,13 @@ pub fn title_text(text: &str) -> String {
     title
 }
 
+/// `text` made a title of at most `max` characters, by [`title_text`]: cut
+/// first, then cleaned, so a cut through a subdivision flag drops its loose
+/// tags rather than leaving what the rule refuses.
+pub fn cut_title_text(text: &str, max: usize) -> String {
+    title_text(&text.chars().take(max).collect::<String>())
+}
+
 /// The session title to use for `raw` — trimmed, its spaces made plain
 /// ones — or why it is refused.
 pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
@@ -177,7 +185,7 @@ mod tests {
     use super::*;
 
     /// A space is a space however it was typed — a no-break space, or the
-    /// ideographic space a CJK input method types — so it is made a plain
+    /// ideographic space (U+3000) of CJK text — so it is made a plain
     /// one rather than refused. A line or paragraph separator is a line
     /// break, refused as one.
     #[test]
@@ -211,6 +219,7 @@ mod tests {
             assert_eq!(normalize_title(kept).unwrap(), kept, "{kept:?}");
         }
         for (raw, code) in [
+            ("fix\u{2800}", 0x2800),
             ("a\u{FDD0}b", 0xFDD0),
             ("a\u{FFFF}b", 0xFFFF),
             // Tags outside a flag: an unterminated run, and one with no flag.

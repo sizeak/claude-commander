@@ -1579,6 +1579,9 @@ pub enum InputAction {
     ScanDirectory,
     RenameSession {
         session_id: SessionId,
+        /// The title the dialog opened with: submitting it unchanged renames
+        /// nothing.
+        current: String,
     },
     /// Step 1 of the add-remote-server flow: the server's display name.
     AddRemoteServerName,

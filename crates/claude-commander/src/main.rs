@@ -654,6 +654,28 @@ async fn main() -> Result<()> {
                 }
             };
 
+            let opts = claude_commander_core::api::CreateSessionOpts {
+                project_path,
+                title: name,
+                program,
+                initial_prompt,
+                effort,
+                mode,
+                model,
+                base_branch,
+                section,
+                stack_parent: None,
+            };
+            // A title the service would refuse is refused before `--workspace`
+            // registers anything (the service checks it again).
+            if let Some(rejection) = claude_commander_core::cli::refused_new_session_title(&opts) {
+                clap::Error::raw(
+                    clap::error::ErrorKind::InvalidValue,
+                    format!("{rejection}\n"),
+                )
+                .exit();
+            }
+
             // `--workspace` (clap-bound to `--path`): register the project in that
             // workspace first, so `create_session`'s own ensure finds it. An
             // existing project keeps its workspace — say so rather than
@@ -663,7 +685,7 @@ async fn main() -> Result<()> {
                 let tag =
                     claude_commander_core::cli::resolve_new_session_workspace(&snapshot, typed);
                 let id = match backend
-                    .ensure_project(project_path.clone(), tag.clone())
+                    .ensure_project(opts.project_path.clone(), tag.clone())
                     .await
                 {
                     Ok(id) => id,
@@ -685,24 +707,12 @@ async fn main() -> Result<()> {
             }
 
             match &remote {
-                Some(server) => println!("Creating session '{name}' on remote '{server}'..."),
-                None => println!("Creating session '{name}'..."),
+                Some(server) => {
+                    println!("Creating session '{}' on remote '{server}'...", opts.title)
+                }
+                None => println!("Creating session '{}'...", opts.title),
             }
-            let session_id = match backend
-                .create_session(claude_commander_core::api::CreateSessionOpts {
-                    project_path,
-                    title: name,
-                    program,
-                    initial_prompt,
-                    effort,
-                    mode,
-                    model,
-                    base_branch,
-                    section,
-                    stack_parent: None,
-                })
-                .await
-            {
+            let session_id = match backend.create_session(opts).await {
                 Ok(id) => id,
                 // Bad input (invalid program flags/name) is a usage error, not a
                 // transport failure — surface it the way clap would, whether it
