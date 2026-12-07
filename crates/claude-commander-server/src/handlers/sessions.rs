@@ -740,6 +740,8 @@ mod tests {
             ("one\ntwo", "The title contains a control character"),
             ("esc\x1b[2J", "The title contains a control character"),
             ("evil\u{202E}txt", "U+202E"),
+            ("login\u{200B}fix", "U+200B, an invisible character"),
+            ("\u{200E}login", "U+200E"),
         ] {
             let body = serde_json::json!({ "project_path": "/nonexistent/repo", "title": title });
             let (status, body) = post_json(router.clone(), "/sessions", body).await;
@@ -766,6 +768,10 @@ mod tests {
             (
                 serde_json::json!({ "op": "rename", "title": "a\u{202E}b" }),
                 "U+202E",
+            ),
+            (
+                serde_json::json!({ "op": "edit", "title": "zero\u{200B}width" }),
+                "U+200B",
             ),
             (
                 serde_json::json!({ "op": "edit", "title": long }),

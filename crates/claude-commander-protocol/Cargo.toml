@@ -23,6 +23,10 @@ serde_json = { workspace = true }
 # so the workspace resolves a single copy. Both cross-compile to mobile.
 uuid = { version = "1.23", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
+# The session title's character allow-list (`title.rs`), by Unicode general
+# category. Already in both lockfiles (core's, and `client/rust`'s through
+# other crates), so the cdylib gains no new crate.
+regex = "1.12"
 
 # TypeScript bindings for the browser page (`web/src/generated/`), written by the
 # `ts` feature's drift test. Optional and off by default: nothing in the normal

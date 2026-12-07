@@ -71,7 +71,11 @@ raw keys.
   characters and the Unicode line and paragraph separators. A bare number is
   allowed, so a numbered prompt can still be answered. `create_session`'s prompt
   follows the same rules and also may not start with `-`. Its `title` must be
-  one line of at most 100 characters, with no control or bidi characters —
+  one line of at most 100 characters of visible text: letters, marks, digits,
+  punctuation, symbols and the plain space, so no control, bidi or other
+  invisible character (a zero-width space, a left-to-right mark), though the
+  joiners and variation selectors that Persian, Indic scripts and emoji need
+  are kept. A title made from the prompt drops any such character instead. This is
   the rule every session create follows, not just this tool's: `POST
   /api/sessions` answers a title that breaks it with a 400 saying why, so
   the web page, the app, the TUI and the CLI are all held to it, and so is a

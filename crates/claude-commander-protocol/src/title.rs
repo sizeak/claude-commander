@@ -1,34 +1,72 @@
-//! The rule for a session's title as a caller gives it when creating a
-//! session: core's `CommanderService::create_session` (so `POST
-//! /api/sessions` and every frontend) and the MCP `create_session` tool.
+//! The rule for a session's title as a caller gives it: core's
+//! `CommanderService` create, rename and edit (so `POST /api/sessions`,
+//! `PATCH` and every frontend) and the MCP `create_session` tool.
 //!
 //! A wire contract, so it lives here: the server enforces it, and a remote
 //! client can check it before sending, with one definition between them (the
 //! precedent is [`crate::message`]).
 //!
-//! A title is one line of display text, read in a list and aloud: no control
-//! character at all (a newline included), none of the characters that make
-//! text display differently from how it reads
-//! ([`directional_formatting`]), and at most [`MAX_TITLE_CHARS`].
+//! A title is one line of visible text, read in a list and aloud, at most
+//! [`MAX_TITLE_CHARS`]. Its characters are an allow-list by Unicode general
+//! category (`REFUSED`), so a character nobody thought of — or one Unicode
+//! has yet to assign — is refused rather than let through.
 
-use crate::message::{directional, directional_formatting};
+use std::sync::LazyLock;
+
+use regex::Regex;
 
 /// The longest session title [`normalize_title`] accepts, in characters: a
 /// title is a label read in a list and aloud, not a description.
 pub const MAX_TITLE_CHARS: usize = 100;
 
+/// One character a title may not hold.
+///
+/// Allowed: letters, marks, numbers, punctuation and symbols (`L`, `M`, `N`,
+/// `P`, `S`) and the plain space. So refused: every other space and the line
+/// and paragraph separators (`Z` but U+0020), and every control, format
+/// (bidi overrides and isolates, the left-to-right and right-to-left marks,
+/// the zero-width space, the byte-order mark, tag characters), private-use,
+/// surrogate and unassigned code point (`C`).
+///
+/// Then any default-ignorable code point is refused too, whatever its
+/// category, since none is visible: that catches the Hangul fillers, which
+/// are letters (`Lo`), and the combining grapheme joiner, a mark (`Mn`).
+///
+/// Except the joiners and variation selectors, invisible as they are,
+/// because they shape the visible characters beside them: the zero-width
+/// non-joiner and joiner (`Cf`) in Persian and Indic words and emoji
+/// sequences, the variation selectors (`Mn`) in emoji and CJK.
+static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"[",
+        r"[^\p{L}\p{M}\p{N}\p{P}\p{S}\x20]",
+        r"\p{Default_Ignorable_Code_Point}",
+        r"--",
+        r"[\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]",
+        r"]",
+    ))
+    .expect("valid regex")
+});
+
+/// Nothing but joiners and variation selectors: allowed characters, but
+/// nothing to read.
+static ONLY_JOINERS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\A[\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]*\z").expect("valid regex")
+});
+
 /// Why a session title was refused. Its `Display` is a sentence to say back
 /// to the sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitleRejection {
-    /// Nothing but whitespace.
+    /// Nothing visible: empty, whitespace, or only joiners.
     Empty,
     /// Over [`MAX_TITLE_CHARS`]; `chars` is how long it was.
     TooLong { chars: usize },
-    /// Any control character, a newline included: a title is one line.
+    /// A control character, a newline included: a title is one line.
     ControlCharacter,
-    /// See [`crate::message::MessageRejection::DirectionalFormatting`].
-    DirectionalFormatting { code: u32 },
+    /// Any other character outside the allow-list (`REFUSED`): invisible,
+    /// or one that changes how the text around it is displayed.
+    Invisible { code: u32 },
 }
 
 impl std::fmt::Display for TitleRejection {
@@ -42,24 +80,54 @@ impl std::fmt::Display for TitleRejection {
             Self::ControlCharacter => f.write_str(
                 "The title contains a control character or line break. Use one line of plain text.",
             ),
-            Self::DirectionalFormatting { code } => write!(f, "The title {}", directional(*code)),
+            Self::Invisible { code } => write!(
+                f,
+                "The title contains U+{code:04X}, an invisible character. Use visible text only."
+            ),
         }
     }
 }
 
 impl std::error::Error for TitleRejection {}
 
+/// Why `c` may not be in a title, if it may not.
+fn refusal(c: char) -> Option<TitleRejection> {
+    let mut buf = [0; 4];
+    if c.is_control() {
+        Some(TitleRejection::ControlCharacter)
+    } else if REFUSED.is_match(c.encode_utf8(&mut buf)) {
+        Some(TitleRejection::Invisible { code: c as u32 })
+    } else {
+        None
+    }
+}
+
+/// `text` with every character a title refuses taken out, whitespace
+/// included where it is not a plain space.
+fn without_refused(text: &str) -> String {
+    text.chars().filter(|&c| refusal(c).is_none()).collect()
+}
+
+/// `text` with each run of whitespace made one plain space and every other
+/// character a title refuses dropped: a title made from something else that
+/// may hold them (a prompt's words), rather than a title refused for a
+/// character the caller never typed into one.
+pub fn title_text(text: &str) -> String {
+    text.split_whitespace()
+        .map(without_refused)
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The session title to use for `raw`, trimmed, or why it is refused.
 pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     let text = raw.trim();
-    if text.is_empty() {
+    if let Some(rejection) = text.chars().find_map(refusal) {
+        return Err(rejection);
+    }
+    if ONLY_JOINERS.is_match(text) {
         return Err(TitleRejection::Empty);
-    }
-    if text.chars().any(char::is_control) {
-        return Err(TitleRejection::ControlCharacter);
-    }
-    if let Some(c) = directional_formatting(text) {
-        return Err(TitleRejection::DirectionalFormatting { code: c as u32 });
     }
     let chars = text.chars().count();
     if chars > MAX_TITLE_CHARS {
@@ -68,24 +136,29 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     Ok(text.to_string())
 }
 
-/// `text` fitted to at most [`MAX_TITLE_CHARS`] characters, for a title made
-/// from something else that may be longer: an existing branch's name, which
-/// git does not cap at this length (`git check-ref-format
-/// refs/heads/dependabot/npm_and_yarn/` followed by 150 `x`s exits 0 on git
-/// 2.56).
+/// `text` made a title the rule accepts, for a title made from something
+/// else: an existing branch's name, which git does not cap at this length
+/// (`git check-ref-format refs/heads/dependabot/npm_and_yarn/` followed by
+/// 150 `x`s exits 0 on git 2.56) and lets hold characters a title refuses
+/// (the same check exits 0 on `refs/heads/fix` + U+200B + `-login`, and on
+/// U+202E in place of U+200B).
 ///
-/// A short one is returned as-is. A longer one keeps its start, cut on a
-/// character, and ends in `-` and eight hex digits of a hash of the whole of
-/// `text` — because a session's own branch is named from its title, and two
-/// names that differ only past the cut would otherwise fit to the same title
-/// and collide.
+/// A name the rule accepts is returned as-is. Otherwise the refused
+/// characters are dropped, the rest is cut on a character, and it ends in `-`
+/// and eight hex digits of a hash of the whole of `text` — because a
+/// session's own branch is named from its title, and two names that differ
+/// only past the cut, or only by a dropped character, would otherwise fit to
+/// the same title and collide.
 pub fn fit_title(text: &str) -> String {
     /// `-` and eight hex digits.
     const SUFFIX_CHARS: usize = 9;
-    if text.chars().count() <= MAX_TITLE_CHARS {
+    if normalize_title(text).as_deref() == Ok(text) {
         return text.to_string();
     }
-    let keep: String = text.chars().take(MAX_TITLE_CHARS - SUFFIX_CHARS).collect();
+    let keep: String = title_text(text)
+        .chars()
+        .take(MAX_TITLE_CHARS - SUFFIX_CHARS)
+        .collect();
     format!("{keep}-{:08x}", fnv1a(text))
 }
 
@@ -130,6 +203,65 @@ mod tests {
         assert_eq!(fa.chars().count(), MAX_TITLE_CHARS);
     }
 
+    /// An invisible character hides or disguises what a title says: a
+    /// zero-width space makes two titles that look the same differ, and a
+    /// left-to-right or right-to-left mark reorders what is displayed. So any
+    /// one is refused — except the joiners and variation selectors, which shape
+    /// the visible characters beside them (Persian and Indic words, emoji).
+    #[test]
+    fn titles_refuse_invisible_characters_but_keep_joiners() {
+        for (raw, code) in [
+            ("login\u{200B}fix", 0x200B),
+            ("\u{200E}login", 0x200E),
+            ("login\u{200F}", 0x200F),
+            ("a\u{061C}b", 0x061C),
+            ("a\u{2060}b", 0x2060),
+            ("\u{FEFF}login", 0xFEFF),
+            ("soft\u{00AD}hyphen", 0x00AD),
+            ("\u{3164}", 0x3164),
+            ("tag\u{E0041}", 0xE0041),
+        ] {
+            assert_eq!(
+                normalize_title(raw),
+                Err(TitleRejection::Invisible { code }),
+                "{raw:?}"
+            );
+        }
+        assert_eq!(
+            TitleRejection::Invisible { code: 0x200B }.to_string(),
+            "The title contains U+200B, an invisible character. Use visible text only."
+        );
+        for kept in ["می\u{200C}خواهم", "👨\u{200D}👩\u{200D}👧", "❤\u{FE0F} fix"] {
+            assert_eq!(normalize_title(kept).unwrap(), kept, "{kept:?}");
+        }
+        // Joiners alone are still nothing to read.
+        assert_eq!(
+            normalize_title("\u{200D}\u{FE0F}"),
+            Err(TitleRejection::Empty)
+        );
+    }
+
+    /// A branch name may hold characters a title refuses (git accepts a
+    /// zero-width space or a bidi override in a ref), so fitting drops them —
+    /// and adds the hash, so two names differing only by one stay apart.
+    #[test]
+    fn fit_title_drops_what_the_rule_refuses() {
+        for name in [
+            "fix\u{200B}-login",
+            "fix\u{202E}-login",
+            "fix\u{200E}-login",
+        ] {
+            let fitted = fit_title(name);
+            assert!(fitted.starts_with("fix-login-"), "{fitted:?}");
+            assert_eq!(normalize_title(&fitted).unwrap(), fitted);
+            assert_ne!(fitted, fit_title("fix-login"));
+        }
+        assert_ne!(
+            fit_title("fix\u{200B}-login"),
+            fit_title("fix\u{200E}-login")
+        );
+    }
+
     #[test]
     fn a_plain_title_passes_trimmed() {
         assert_eq!(normalize_title("  Login fix ").unwrap(), "Login fix");
@@ -148,7 +280,7 @@ mod tests {
         }
         assert_eq!(
             normalize_title("evil\u{202E}txt.exe"),
-            Err(TitleRejection::DirectionalFormatting { code: 0x202E })
+            Err(TitleRejection::Invisible { code: 0x202E })
         );
         assert_eq!(normalize_title("   "), Err(TitleRejection::Empty));
         let at_cap = "é".repeat(MAX_TITLE_CHARS);

@@ -13,6 +13,7 @@ use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
 use claude_commander_protocol::pr::{PrState, ReviewDecision};
 use claude_commander_protocol::session::{AgentState, SessionId};
+use claude_commander_protocol::title::title_text;
 use claude_commander_viewmodel::activity::Activity;
 use serde_json::{Map, Value, json};
 
@@ -41,9 +42,16 @@ const DEFAULT_TITLE: &str = "New session";
 /// spoken back and makes a sensible branch name — or [`DEFAULT_TITLE`] when
 /// that line has no letter or digit.
 pub fn title_from_prompt(prompt: &str) -> String {
-    let line = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    // Only the characters a title may hold: a prompt is checked for
+    // invisible ones only at a line's start, and the caller gave no title to
+    // be refused over one.
+    let line = prompt
+        .lines()
+        .map(title_text)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
     let mut title = String::new();
-    for word in line.split_whitespace().take(TITLE_WORDS) {
+    for word in line.split(' ').take(TITLE_WORDS) {
         let next = title.chars().count() + usize::from(!title.is_empty()) + word.chars().count();
         if next > TITLE_CHARS {
             break;
@@ -55,7 +63,7 @@ pub fn title_from_prompt(prompt: &str) -> String {
     }
     if title.is_empty() {
         // A single over-long first word: cut it rather than return nothing.
-        title = line.trim().chars().take(TITLE_CHARS).collect();
+        title = line.chars().take(TITLE_CHARS).collect();
     }
     let title = title.trim_end_matches(|c: char| c.is_ascii_punctuation());
     if title.chars().any(char::is_alphanumeric) {
@@ -969,5 +977,18 @@ pub(crate) mod tests {
             assert_eq!(title_from_prompt(prompt), DEFAULT_TITLE, "{prompt:?}");
         }
         assert_eq!(title_from_prompt("Fix it?"), "Fix it");
+    }
+
+    /// A prompt may carry characters the title rule refuses (only a line's
+    /// start is checked for invisible ones), so the title made from it drops
+    /// them rather than failing a create the caller gave no title for.
+    #[test]
+    fn a_title_from_a_prompt_drops_what_the_title_rule_refuses() {
+        let title = title_from_prompt("Fix\u{200B} the\u{202E} login\u{200E}\tbug");
+        assert_eq!(title, "Fix the login bug");
+        assert_eq!(
+            claude_commander_protocol::title::normalize_title(&title).unwrap(),
+            title
+        );
     }
 }

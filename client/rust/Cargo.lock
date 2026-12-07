@@ -646,6 +646,7 @@ name = "claude-commander-protocol"
 version = "0.40.0"
 dependencies = [
  "chrono",
+ "regex",
  "serde",
  "serde_json",
  "uuid",
