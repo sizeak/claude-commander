@@ -1276,9 +1276,28 @@ impl CommanderService {
     /// Create a session from `opts`. Its title must meet the shared title rule
     /// ([`normalize_title`](claude_commander_protocol::title::normalize_title)),
     /// checked before anything else so a refused one touches no tmux or git,
-    /// and is stored trimmed.
+    /// and is stored trimmed — except a title equal to `base_branch`, which
+    /// is fitted to the rule (see below).
     pub async fn create_session(&self, opts: CreateSessionOpts) -> Result<SessionId> {
-        let title = claude_commander_protocol::title::normalize_title(&opts.title)?;
+        // Checkout Branch titles a session with the branch it checks out — as
+        // every client version has — and a branch name may break the title
+        // rule (git allows a longer one). So that title is fitted to the rule
+        // (`fit_title`) rather than refused, and the session's branch is named
+        // from the whole base, as it was before titles had a rule.
+        let checkout = opts
+            .base_branch
+            .as_deref()
+            .filter(|base| *base == opts.title);
+        let (title, branch) = match checkout {
+            Some(base) => (
+                crate::session::title::fit_title(base),
+                Some(self.manager.generate_branch_name(base)),
+            ),
+            None => (
+                claude_commander_protocol::title::normalize_title(&opts.title)?,
+                None,
+            ),
+        };
         self.telemetry.feature("session.create");
         // One provider governs this entire create, including a stacked
         // session's eventual launch prompt after the awaited setup steps.
@@ -1310,15 +1329,6 @@ impl CommanderService {
         // CLI's `new -d <path> --workspace`).
         let project_id = self.ensure_project(path, None).await?;
 
-        // A session's branch is named from its title. A title fitted from the
-        // base branch (`fit_title`: Checkout Branch's) names it from the whole
-        // base instead, so a long base names the same branch a short one
-        // would — adopted when naming leaves it unchanged.
-        let branch = opts
-            .base_branch
-            .as_deref()
-            .filter(|base| claude_commander_protocol::title::fit_title(base) == title)
-            .map(|base| self.manager.generate_branch_name(base));
         let session_id = self
             .manager
             .prepare_session(&project_id, title, Some(program), branch)

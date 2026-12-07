@@ -10,6 +10,7 @@ mod branch_reconcile;
 pub mod lookup;
 mod manager;
 pub mod section;
+pub(crate) mod title;
 mod types;
 pub mod workspace;
 

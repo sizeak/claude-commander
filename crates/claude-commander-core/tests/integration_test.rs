@@ -2764,15 +2764,16 @@ async fn probing_the_only_session_survives_server_shutdown() {
     }
 }
 
-/// Checkout Branch titles its session `fit_title(branch)` and passes the
-/// branch as `base_branch`. A branch name past the title limit is fitted, but
-/// the session must still work on that branch — not fork a new one named
-/// from the fitted title — as it did before titles had a limit.
+/// Checkout Branch titles its session with the branch it checks out and
+/// passes the branch as `base_branch`, as every client version has. A name
+/// past the title limit is fitted into the title by the service, not refused
+/// — and the session still works on that branch rather than forking a new
+/// one named from the fitted title.
 #[tokio::test]
 async fn a_checkout_of_a_branch_past_the_title_limit_adopts_that_branch() {
     use claude_commander_core::api::{CommanderService, CreateSessionOpts};
     use claude_commander_core::telemetry::FrontendInfo;
-    use claude_commander_protocol::title::{MAX_TITLE_CHARS, fit_title};
+    use claude_commander_protocol::title::{MAX_TITLE_CHARS, normalize_title};
 
     if !tmux_available().await {
         eprintln!("Skipping test: tmux not available");
@@ -2801,7 +2802,7 @@ async fn a_checkout_of_a_branch_past_the_title_limit_adopts_that_branch() {
     let session_id = service
         .create_session(CreateSessionOpts {
             project_path: repo_path.clone(),
-            title: fit_title(&branch),
+            title: branch.clone(),
             program: Some("bash".to_string()),
             initial_prompt: None,
             effort: None,
@@ -2814,11 +2815,14 @@ async fn a_checkout_of_a_branch_past_the_title_limit_adopts_that_branch() {
         .await
         .unwrap();
 
-    let session_branch = {
+    let (session_branch, title) = {
         let state = store.read().await;
-        state.get_session(&session_id).unwrap().branch.clone()
+        let session = state.get_session(&session_id).unwrap();
+        (session.branch.clone(), session.title.clone())
     };
     assert_eq!(session_branch, branch);
+    assert_eq!(normalize_title(&title).unwrap(), title);
+    assert!(title.starts_with("fix-xxx"), "{title}");
 
     let _ = manager.kill_session(&session_id, true).await;
     drop(repo_temp_dir);

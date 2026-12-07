@@ -1329,13 +1329,13 @@ impl App {
         // in the list (it short-circuits on exact title == branch match)
         // and the worktree directory still comes out sensibly because
         // `sanitize_name` handles slashes and special chars. A name the title
-        // rule would refuse is fitted to it (`fit_title`), and core still
-        // names the session's branch from the whole `base_branch`.
+        // rule would refuse is fitted to it by the service, which recognises
+        // a title equal to `base_branch`.
         self.spawn_create_session(
             backend_id,
             claude_commander_core::api::CreateSessionOpts {
                 project_path,
-                title: claude_commander_protocol::title::fit_title(&branch_name),
+                title: branch_name.clone(),
                 program: None,
                 initial_prompt: None,
                 effort: None,

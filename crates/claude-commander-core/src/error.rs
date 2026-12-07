@@ -55,7 +55,7 @@ pub enum SessionError {
     #[error("{0}")]
     InvalidMessage(#[from] claude_commander_protocol::message::MessageRejection),
 
-    /// A new session's title that breaks the shared title rule
+    /// A session title (on create, rename or edit) that breaks the shared title rule
     /// ([`claude_commander_protocol::title::normalize_title`]). Its own
     /// `Display` is already a sentence, so it is shown as-is.
     #[error("{0}")]

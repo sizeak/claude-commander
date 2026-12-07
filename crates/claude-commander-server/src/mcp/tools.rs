@@ -22,7 +22,7 @@ use claude_commander_core::telemetry::FrontendInfo;
 use claude_commander_protocol::api::{CreateSessionOpts, ProjectInfo, SessionInfo};
 use claude_commander_protocol::message::normalize_message;
 use claude_commander_protocol::session::AgentState;
-use claude_commander_protocol::title::normalize_title;
+use claude_commander_protocol::title::{TitleRejection, normalize_title};
 use claude_commander_viewmodel::resolve::match_projects;
 use rmcp::{
     ErrorData, ServerHandler,
@@ -584,14 +584,12 @@ impl CommanderMcp {
                 .map_err(|r| text(format!("About the prompt: {r}"), None))?;
             // An explicit title follows the shared title rule, checked here
             // before the fleet lookup (a server of this version or later
-            // checks it again in its `create_session`); an omitted (or blank)
-            // one is made from the prompt's first words below.
-            let title = title
-                .as_deref()
-                .filter(|t| !t.trim().is_empty())
-                .map(normalize_title)
-                .transpose()
-                .map_err(|r| text(r.to_string(), None))?;
+            // checks it again in its `create_session`); an omitted one, or one
+            // the rule finds empty, is made from the prompt's first words below.
+            let title = match title.as_deref().map(normalize_title) {
+                None | Some(Err(TitleRejection::Empty)) => None,
+                Some(title) => Some(title.map_err(|r| text(r.to_string(), None))?),
+            };
             let fleet = self.fleet("look up projects").await?;
             let server = server.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let target = fleet
@@ -2051,6 +2049,28 @@ mod tests {
         assert!(restart.contains("Did you mean"), "{restart}");
         assert!(buildbox.sent_messages().is_empty());
         assert!(buildbox.restarted_sessions().is_empty());
+    }
+
+    /// A title with nothing to read — blank, or only joiners, which the title
+    /// rule counts as empty — is taken as omitted: the session is titled from
+    /// the prompt, not refused.
+    #[tokio::test]
+    async fn create_session_titles_an_empty_title_from_the_prompt() {
+        let dir = TempDir::new().unwrap();
+        let buildbox = remote("buildbox", "webapp", &[]);
+        let mcp = fleet_with(
+            &dir,
+            &[],
+            &[("buildbox", buildbox.clone())],
+            McpAccess::Write,
+        );
+        for blank in ["  ", "\u{FE0F}", "\u{200D} \u{200D}"] {
+            let created = create_on(&mcp, Some("buildbox"), "webapp", Some(blank)).await;
+            assert_eq!(
+                created, "Started Look into the hung tmux server in webapp on buildbox.",
+                "{blank:?}"
+            );
+        }
     }
 
     /// `server` picks where create_session starts the session: a named remote

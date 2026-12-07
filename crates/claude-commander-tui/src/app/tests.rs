@@ -6172,33 +6172,6 @@ async fn first_created_session(
 }
 
 #[tokio::test]
-async fn checkout_of_a_long_branch_fits_the_title_but_keeps_the_branch() {
-    // A checkout is titled with the branch's name, which git lets run past the
-    // title limit; the title is fitted (`fit_title`) and the whole branch is
-    // still checked out.
-    let (remote_snap, _sid, remote_pid) = snapshot_with_one_session();
-    let mut app = build_app_with_mock_remotes(vec![("buildbox", remote_snap)]);
-    app.bootstrap_backend_views().await;
-    app.refresh_backend_view(BackendId(1)).await;
-
-    let branch = format!(
-        "renovate/{}",
-        "x".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS)
-    );
-    app.start_checkout_session(remote_pid, branch.clone()).await;
-
-    let created = first_created_session(&app, BackendId(1))
-        .await
-        .expect("create must be spawned");
-    assert_eq!(
-        created.title,
-        claude_commander_protocol::title::fit_title(&branch)
-    );
-    assert_ne!(created.title, branch);
-    assert_eq!(created.base_branch.as_deref(), Some(branch.as_str()));
-}
-
-#[tokio::test]
 async fn delete_merged_pr_sessions_sweeps_remote_backends() {
     // A merged-PR session living on a remote backend must be swept by the bulk
     // "Delete merged-PR sessions" command — candidates come from every backend
