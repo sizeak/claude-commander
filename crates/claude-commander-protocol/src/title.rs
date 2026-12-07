@@ -22,12 +22,13 @@ pub const MAX_TITLE_CHARS: usize = 100;
 /// One character a title may not hold.
 ///
 /// Allowed: letters, marks, numbers, punctuation and symbols (`L`, `M`, `N`,
-/// `P`, `S`) and the plain space — [`normalize_title`] first makes every
+/// `P`, `S`), private-use glyphs (`Co`: a Powerline or Nerd Font icon,
+/// drawn by the font that defines it) and the plain space — [`normalize_title`] first makes every
 /// other space one ([`OTHER_SPACES`]). So refused: the line and paragraph
 /// separators (`Zl`, `Zp`), and every control, format (bidi overrides and
 /// isolates, the left-to-right and right-to-left marks, the zero-width
 /// space, the byte-order mark, tag characters outside a flag
-/// ([`FLAG_TAGS`])) and private-use code point (`Cc`, `Cf`, `Co`).
+/// ([`FLAG_TAGS`])) and surrogate (`Cc`, `Cf`, `Cs`).
 ///
 /// An unassigned code point (`Cn`) is allowed: it is most likely an emoji
 /// newer than this build's Unicode tables, visible on the sender's device —
@@ -46,7 +47,7 @@ pub const MAX_TITLE_CHARS: usize = 100;
 /// Mongolian. And the format characters that are drawn ([`DRAWN_FORMAT`]).
 static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"[[^\p{{L}}\p{{M}}\p{{N}}\p{{P}}\p{{S}}\p{{Cn}}\x20]\p{{Default_Ignorable_Code_Point}}\p{{Noncharacter_Code_Point}}\x{{2800}}--[{JOINERS}{DRAWN_FORMAT}]]"
+        r"[[^\p{{L}}\p{{M}}\p{{N}}\p{{P}}\p{{S}}\p{{Co}}\p{{Cn}}\x20]\p{{Default_Ignorable_Code_Point}}\p{{Noncharacter_Code_Point}}\x{{2800}}--[{JOINERS}{DRAWN_FORMAT}]]"
     ))
     .expect("valid regex")
 });
@@ -169,24 +170,24 @@ pub fn cut_title_text(text: &str, max: usize) -> String {
 pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     let spaced = plain_spaced(raw);
     let text = spaced.trim();
-    // Nothing to read once what the rule refuses is left out (only joiners,
-    // or only invisible characters): empty, rather than refused for one.
+    let refused: Vec<char> = refused(text)
+        .map(|found| {
+            let mut c = found.as_str().chars();
+            c.next().expect("a match is one character")
+        })
+        .collect();
+    // The only whitespace left once other spaces are plain ones is a control
+    // or a line or paragraph separator: a line break either way.
+    if refused.iter().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(TitleRejection::ControlCharacter);
+    }
+    // Nothing to read once the invisible characters are left out (only
+    // joiners, say): empty, rather than refused for one.
     if title_text(text).is_empty() {
         return Err(TitleRejection::Empty);
     }
-    if let Some(found) = refused(text).next() {
-        let c = found
-            .as_str()
-            .chars()
-            .next()
-            .expect("a match is one character");
-        // The only whitespace left once other spaces are plain ones is a
-        // control or a line or paragraph separator: a line break either way.
-        return Err(if c.is_control() || c.is_whitespace() {
-            TitleRejection::ControlCharacter
-        } else {
-            TitleRejection::Invisible { code: c as u32 }
-        });
+    if let Some(&c) = refused.first() {
+        return Err(TitleRejection::Invisible { code: c as u32 });
     }
     let chars = text.chars().count();
     if chars > MAX_TITLE_CHARS {
@@ -200,7 +201,9 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
 /// is not judged again — so a session titled before the rule can still be
 /// saved — else the title by [`normalize_title`], or why it is refused.
 pub fn changed_title(current: Option<&str>, typed: &str) -> Result<Option<String>, TitleRejection> {
-    let same = |current: &str| plain_spaced(typed).trim() == plain_spaced(current).trim();
+    // Typed back as it is, or trimmed, is unchanged; any other difference —
+    // tidying a title stored before the rule, say — is a new title.
+    let same = |current: &str| typed == current || plain_spaced(typed).trim() == current;
     if current.is_some_and(same) {
         return Ok(None);
     }
@@ -234,6 +237,11 @@ mod tests {
             Err(TitleRejection::TooLong { chars: 101 })
         );
         assert_eq!(changed_title(None, " new "), Ok(Some("new".into())));
+        // Tidying a title stored before the rule is a change, and is saved.
+        assert_eq!(
+            changed_title(Some(" fix\u{A0}auth "), "fix auth"),
+            Ok(Some("fix auth".into()))
+        );
     }
 
     /// A space is a space however it was typed — a no-break space, or the
@@ -267,7 +275,13 @@ mod tests {
     #[test]
     fn new_emoji_and_subdivision_flags_pass() {
         let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
-        for kept in ["\u{1FAC8} fix", &format!("{england} release")] {
+        // A private-use glyph is drawn by the font that defines it: here
+        // Powerline's branch icon.
+        for kept in [
+            "\u{1FAC8} fix",
+            &format!("{england} release"),
+            "\u{E0A0} fix",
+        ] {
             assert_eq!(normalize_title(kept).unwrap(), kept, "{kept:?}");
         }
         for (raw, code) in [
@@ -379,7 +393,15 @@ mod tests {
     /// newline included), no bidi control, and at most [`MAX_TITLE_CHARS`].
     #[test]
     fn titles_refuse_controls_bidi_and_length() {
-        for raw in ["two\nlines", "tab\there", "bell\x07", "esc\x1b[2J"] {
+        // Only controls is still a control, not an empty title.
+        for raw in [
+            "two\nlines",
+            "tab\there",
+            "bell\x07",
+            "esc\x1b[2J",
+            "\x07",
+            "\u{200B}\x1b",
+        ] {
             assert_eq!(
                 normalize_title(raw),
                 Err(TitleRejection::ControlCharacter),
