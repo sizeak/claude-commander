@@ -2937,7 +2937,8 @@ impl App {
                 self.spawn_add_local_project(path, workspace);
             }
             InputAction::RenameSession { session_id, .. } => {
-                let new_title = value.trim().to_string();
+                // Already the title by the shared rule (`judge_title`).
+                let new_title = value;
                 // Spawn the rename so a slow/degraded remote never blocks the
                 // event loop; `SessionMutationApplied` refreshes the view/tree
                 // and keeps the renamed session selected.

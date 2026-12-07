@@ -2680,30 +2680,25 @@ impl CommanderService {
         Ok(compute_branch_diff(&worktree_path, &main_branch).await)
     }
 
-    /// The title `typed` gives session `id`, judged as
-    /// [`changed_title`](claude_commander_viewmodel::title::changed_title)
-    /// does: `None` when it is the title the session already has, which is
-    /// not judged again; a missing session's is judged in full.
+    /// The title `typed` gives session `id`, by
+    /// [`changed_title`](claude_commander_protocol::title::changed_title):
+    /// `None` when it is the title the session already has. A refused title
+    /// is reported before a missing session, judged as a new one.
     async fn title_change(&self, id: &SessionId, typed: &str) -> Result<Option<String>> {
-        let current = self
-            .store
-            .read()
-            .await
-            .get_session(id)
-            .map(|s| s.title.clone());
-        Ok(match current {
-            Some(current) => claude_commander_viewmodel::title::changed_title(&current, typed)?,
-            None => Some(claude_commander_protocol::title::normalize_title(typed)?),
-        })
+        let state = self.store.read().await;
+        let session = state.get_session(id);
+        let title = claude_commander_protocol::title::changed_title(
+            session.map(|s| s.title.as_str()),
+            typed,
+        )?;
+        session.ok_or(SessionError::NotFound(*id))?;
+        Ok(title)
     }
 
     /// Rename a session's title, held to the shared title rule
-    /// ([`normalize_title`](claude_commander_protocol::title::normalize_title))
-    /// before the session is looked up — unless it is unchanged.
+    /// ([`title_change`](Self::title_change)).
     pub async fn rename_session(&self, id: &SessionId, title: impl Into<String>) -> Result<()> {
-        let title = self.title_change(id, &title.into()).await?;
-        self.ensure_session_exists(id).await?;
-        let Some(title) = title else {
+        let Some(title) = self.title_change(id, &title.into()).await? else {
             return Ok(());
         };
         self.telemetry.feature("session.rename");

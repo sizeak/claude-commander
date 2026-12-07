@@ -2052,8 +2052,8 @@ mod tests {
     }
 
     /// A title with nothing to read — blank, or only joiners or invisible
-    /// characters, which the title rule counts as empty — is taken as omitted: the session is titled from
-    /// the prompt, not refused.
+    /// characters, which the title rule counts as empty — is taken as
+    /// omitted: the session is titled from the prompt, not refused.
     #[tokio::test]
     async fn create_session_titles_an_empty_title_from_the_prompt() {
         let dir = TempDir::new().unwrap();

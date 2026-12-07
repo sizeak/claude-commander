@@ -86,7 +86,8 @@ static ONLY_JOINERS: LazyLock<Regex> =
 /// to the sender.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TitleRejection {
-    /// Nothing visible: empty, whitespace, or only joiners.
+    /// Nothing visible: empty, or only whitespace, joiners or invisible
+    /// characters.
     Empty,
     /// Over [`MAX_TITLE_CHARS`]; `chars` is how long it was.
     TooLong { chars: usize },
@@ -163,7 +164,7 @@ pub fn cut_title_text(text: &str, max: usize) -> String {
 /// The session title to use for `raw` — trimmed, its spaces made plain
 /// ones — or why it is refused.
 pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
-    let spaced = OTHER_SPACES.replace_all(raw, " ");
+    let spaced = plain_spaced(raw);
     let text = spaced.trim();
     // Nothing to read once what the rule refuses is left out (only joiners,
     // or only invisible characters): empty, rather than refused for one.
@@ -191,9 +192,41 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     Ok(text.to_string())
 }
 
+/// The new title `typed` gives a session titled `current` (`None` for a new
+/// session): `Ok(None)` when it is the title the session already has, which
+/// is not judged again — so a session titled before the rule can still be
+/// saved — else the title by [`normalize_title`], or why it is refused.
+pub fn changed_title(current: Option<&str>, typed: &str) -> Result<Option<String>, TitleRejection> {
+    if current.is_some_and(|current| plain_spaced(typed).trim() == current) {
+        return Ok(None);
+    }
+    normalize_title(typed).map(Some)
+}
+
+/// `text` with every space made a plain one ([`OTHER_SPACES`]).
+fn plain_spaced(text: &str) -> std::borrow::Cow<'_, str> {
+    OTHER_SPACES.replace_all(text, " ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unchanged_title_is_not_judged_and_a_changed_one_is() {
+        let long = "t".repeat(MAX_TITLE_CHARS + 1);
+        assert_eq!(
+            changed_title(Some(&long), &format!(" {long}\u{3000}")),
+            Ok(None)
+        );
+        assert_eq!(changed_title(Some("old"), " new "), Ok(Some("new".into())));
+        assert_eq!(changed_title(Some("old"), "  "), Err(TitleRejection::Empty));
+        assert_eq!(
+            changed_title(None, &long),
+            Err(TitleRejection::TooLong { chars: 101 })
+        );
+        assert_eq!(changed_title(None, " new "), Ok(Some("new".into())));
+    }
 
     /// A space is a space however it was typed — a no-break space, or the
     /// ideographic space (U+3000) of CJK text — so it is made a plain

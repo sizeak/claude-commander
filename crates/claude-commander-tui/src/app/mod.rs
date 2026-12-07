@@ -1618,13 +1618,12 @@ impl InputAction {
         typed: &str,
     ) -> Option<std::result::Result<Option<String>, claude_commander_protocol::title::TitleRejection>>
     {
+        use claude_commander_protocol::title::changed_title;
         match self {
             Self::CreateSession { .. } | Self::CreateStackedSession { .. } => {
-                Some(claude_commander_protocol::title::normalize_title(typed).map(Some))
+                Some(changed_title(None, typed))
             }
-            Self::RenameSession { current, .. } => Some(
-                claude_commander_viewmodel::title::changed_title(current, typed),
-            ),
+            Self::RenameSession { current, .. } => Some(changed_title(Some(current), typed)),
             _ => None,
         }
     }

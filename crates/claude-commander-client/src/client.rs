@@ -628,8 +628,10 @@ impl RemoteClient {
     // still have happened" rather than as a failure to retry.
 
     /// Create a session (`POST /sessions`). Its title is checked first
-    /// ([`CreateSessionOpts::title_rejection`]), as [`check_title`] does for
-    /// a rename.
+    /// ([`CreateSessionOpts::title_rejection`]), so a refused one is a local
+    /// [`ClientError::InvalidRequest`] without a round trip. A rename's or
+    /// edit's is not: a title the session already has is accepted whatever
+    /// it is, and only the server knows that title.
     pub async fn create_session(&self, opts: CreateSessionOpts) -> ClientResult<SessionId> {
         if let Some(rejection) = opts.title_rejection() {
             return Err(ClientError::InvalidRequest(rejection.to_string()));
@@ -672,13 +674,12 @@ impl RemoteClient {
         self.delete_ok(self.session_url(id, &[])).await
     }
 
-    /// Edit a session. A new title in `edit` is [`check_title`]d first.
+    /// Edit a session.
     pub async fn edit_session(
         &self,
         id: SessionId,
         edit: claude_commander_protocol::api::EditSession,
     ) -> ClientResult<claude_commander_protocol::api::EditSessionOutcome> {
-        edit.title.as_deref().map(check_title).transpose()?;
         let result = self
             .patch_json(self.session_url(id, &[]), &PatchSession::Edit(edit.clone()))
             .await;
@@ -758,9 +759,7 @@ impl RemoteClient {
         Ok(outcome)
     }
 
-    /// Rename a session. Its new title is [`check_title`]d first.
     pub async fn rename_session(&self, id: SessionId, title: String) -> ClientResult<()> {
-        check_title(&title)?;
         let body = PatchSession::Rename(RenameSession { title });
         self.patch_json_ok(self.session_url(id, &[]), &body).await
     }
@@ -1195,16 +1194,6 @@ fn diff_side_param(side: DiffSide) -> &'static str {
     }
 }
 
-/// A session title checked against the shared rule
-/// ([`claude_commander_protocol::title::normalize_title`]) before it is sent,
-/// so a refused one is a local [`ClientError::InvalidRequest`] without a round
-/// trip. The server checks it again.
-fn check_title(title: &str) -> ClientResult<()> {
-    claude_commander_protocol::title::normalize_title(title)
-        .map(drop)
-        .map_err(|e| ClientError::InvalidRequest(e.to_string()))
-}
-
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -1537,20 +1526,23 @@ mod tests {
         let client = unreachable_client();
         let id = SessionId::new();
         for title in ["  ", "one\ntwo", "a\u{202E}b", "a\u{200B}b", long.as_str()] {
-            let edit = claude_commander_protocol::api::EditSession {
-                title: Some(title.into()),
-                ..Default::default()
-            };
-            for err in [
-                client.create_session(opts(title)).await.unwrap_err(),
-                client.rename_session(id, title.into()).await.unwrap_err(),
-                client.edit_session(id, edit).await.unwrap_err(),
-            ] {
-                assert!(
-                    matches!(&err, ClientError::InvalidRequest(m) if m.starts_with("The title")),
-                    "{title:?}: expected a local InvalidRequest, got {err:?}"
-                );
-            }
+            let err = client.create_session(opts(title)).await.unwrap_err();
+            assert!(
+                matches!(&err, ClientError::InvalidRequest(m) if m.starts_with("The title")),
+                "{title:?}: expected a local InvalidRequest, got {err:?}"
+            );
+        }
+        // A rename's or edit's goes to the wire whatever it is: it may be the
+        // title the session already has, which the server accepts.
+        let edit = claude_commander_protocol::api::EditSession {
+            title: Some(long.clone()),
+            ..Default::default()
+        };
+        for err in [
+            client.rename_session(id, long.clone()).await.unwrap_err(),
+            client.edit_session(id, edit).await.unwrap_err(),
+        ] {
+            assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
         }
         // A plain title goes to the wire (nothing listens, so it fails there).
         let err = unreachable_client()

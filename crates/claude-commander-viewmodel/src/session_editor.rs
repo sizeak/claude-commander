@@ -116,8 +116,9 @@ pub fn plan(
     draft: SessionEditorDraft,
 ) -> Result<SessionEditorPlan, String> {
     // Only a changed title is sent, so only it meets the rule.
-    let title = crate::title::changed_title(&model.original.title, &draft.title)
-        .map_err(|e| e.to_string())?;
+    let title =
+        claude_commander_protocol::title::changed_title(Some(&model.original.title), &draft.title)
+            .map_err(|e| e.to_string())?;
     if !model.programs.iter().any(|p| p.command == draft.program) {
         return Err("Choose a configured or retained program".into());
     }

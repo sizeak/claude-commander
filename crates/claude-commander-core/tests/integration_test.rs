@@ -2768,8 +2768,8 @@ async fn probing_the_only_session_survives_server_shutdown() {
 /// passes the branch as `base_branch`, as every client version has. A name
 /// past the title limit is fitted into the title by the service, not refused
 /// — and the session's branch is still named from the whole name, not the
-/// fitted title: so a name branch naming leaves unchanged (lowercase, no
-/// `/`, no prefix — as here) is that branch, as it was before the rule.
+/// fitted title. So a name that branch naming leaves unchanged (as here) is
+/// the checked-out branch itself, as it was before the rule.
 #[tokio::test]
 async fn a_checkout_past_the_title_limit_names_its_branch_from_the_whole_name() {
     use claude_commander_core::api::{CommanderService, CreateSessionOpts};

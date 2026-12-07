@@ -911,7 +911,7 @@ impl App {
                         let backend = server_picker.as_ref().and_then(|p| p.selected_backend());
                         let value = value.value().to_string();
                         let program = program_picker.as_ref().and_then(|p| p.selected_command());
-                        match action.judge_title(&value) {
+                        let value = match action.judge_title(&value) {
                             // A title the service would refuse is refused here,
                             // with the dialog — and the typed text — still open.
                             Some(Err(rejection)) => {
@@ -923,8 +923,9 @@ impl App {
                                 self.ui_state.modal = Modal::None;
                                 return;
                             }
-                            _ => {}
-                        }
+                            Some(Ok(Some(title))) => title,
+                            None => value,
+                        };
                         self.ui_state.modal = Modal::None;
                         self.handle_input_submit(action, value, program, backend)
                             .await;
