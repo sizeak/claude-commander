@@ -39,20 +39,29 @@ pub const MAX_TITLE_CHARS: usize = 100;
 /// unassigned code points Unicode reserves for future invisible ones. And
 /// U+2800, the blank Braille pattern: a symbol (`So`), but drawn as nothing.
 ///
-/// Except the joiners and variation selectors, invisible as they are,
-/// because they shape the visible characters beside them: the zero-width
-/// non-joiner and joiner (`Cf`) in Persian and Indic words and emoji
-/// sequences, the variation selectors (`Mn`) in emoji and CJK.
+/// Except the joiners and variation selectors ([`JOINERS`]), invisible as
+/// they are, because they shape the visible characters beside them: the
+/// zero-width non-joiner and joiner (`Cf`) in Persian and Indic words and
+/// emoji sequences, the variation selectors (`Mn`) in emoji, CJK and
+/// Mongolian. And the format characters that are drawn ([`DRAWN_FORMAT`]).
 static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
-        r"[[^\p{{L}}\p{{M}}\p{{N}}\p{{P}}\p{{S}}\p{{Cn}}\x20]\p{{Default_Ignorable_Code_Point}}\p{{Noncharacter_Code_Point}}\x{{2800}}--[{JOINERS}]]"
+        r"[[^\p{{L}}\p{{M}}\p{{N}}\p{{P}}\p{{S}}\p{{Cn}}\x20]\p{{Default_Ignorable_Code_Point}}\p{{Noncharacter_Code_Point}}\x{{2800}}--[{JOINERS}{DRAWN_FORMAT}]]"
     ))
     .expect("valid regex")
 });
 
 /// The joiners and variation selectors [`REFUSED`] keeps, as the inside of a
-/// regex character class.
-const JOINERS: &str = r"\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}";
+/// regex character class: the zero-width non-joiner and joiner, the
+/// variation selectors, and the Mongolian free variation selectors.
+const JOINERS: &str =
+    r"\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}\x{180B}-\x{180D}\x{180F}";
+
+/// The format characters (`Cf`) that are drawn, not invisible: the prepended
+/// concatenation marks that Arabic, Syriac and Kaithi number signs and the
+/// end-of-ayah mark are written with. [`REFUSED`] keeps them.
+const DRAWN_FORMAT: &str =
+    r"\x{0600}-\x{0605}\x{06DD}\x{070F}\x{0890}\x{0891}\x{08E2}\x{110BD}\x{110CD}";
 
 /// Every space separator (`Zs`) but the plain space, such as a no-break space
 /// or the ideographic space (U+3000). Each is a space as the sender sees it,
@@ -156,6 +165,11 @@ pub fn cut_title_text(text: &str, max: usize) -> String {
 pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     let spaced = OTHER_SPACES.replace_all(raw, " ");
     let text = spaced.trim();
+    // Nothing to read once what the rule refuses is left out (only joiners,
+    // or only invisible characters): empty, rather than refused for one.
+    if title_text(text).is_empty() {
+        return Err(TitleRejection::Empty);
+    }
     if let Some(found) = refused(text).next() {
         let c = found
             .as_str()
@@ -169,9 +183,6 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
         } else {
             TitleRejection::Invisible { code: c as u32 }
         });
-    }
-    if ONLY_JOINERS.is_match(text) {
-        return Err(TitleRejection::Empty);
     }
     let chars = text.chars().count();
     if chars > MAX_TITLE_CHARS {
@@ -224,7 +235,7 @@ mod tests {
             ("a\u{FFFF}b", 0xFFFF),
             // Tags outside a flag: an unterminated run, and one with no flag.
             ("\u{1F3F4}\u{E0067}\u{E0062} x", 0xE0067),
-            ("\u{E0067}\u{E0062}\u{E007F}", 0xE0067),
+            ("x\u{E0067}\u{E0062}\u{E007F}", 0xE0067),
         ] {
             assert_eq!(
                 normalize_title(raw),
@@ -267,7 +278,7 @@ mod tests {
             ("a\u{2060}b", 0x2060),
             ("\u{FEFF}login", 0xFEFF),
             ("soft\u{00AD}hyphen", 0x00AD),
-            ("\u{3164}", 0x3164),
+            ("a\u{3164}", 0x3164),
             ("tag\u{E0041}", 0xE0041),
         ] {
             assert_eq!(
@@ -280,11 +291,27 @@ mod tests {
             TitleRejection::Invisible { code: 0x200B }.to_string(),
             "The title contains U+200B, a character that is invisible or changes how text is displayed. Use visible text only."
         );
-        for kept in ["می\u{200C}خواهم", "👨\u{200D}👩\u{200D}👧", "❤\u{FE0F} fix"] {
+        for kept in [
+            "می\u{200C}خواهم",
+            "👨\u{200D}👩\u{200D}👧",
+            "❤\u{FE0F} fix",
+            // A Mongolian free variation selector shapes its letter too.
+            "ᠠ\u{180B}",
+            // The Arabic end-of-ayah mark is a format character, but drawn.
+            "\u{06DD}١٢",
+        ] {
             assert_eq!(normalize_title(kept).unwrap(), kept, "{kept:?}");
         }
-        // Joiners alone are still nothing to read, spaced out or not.
-        for blank in ["\u{200D}\u{FE0F}", "\u{200D} \u{200D}", "\u{FE0F} \u{FE0F}"] {
+        // Joiners alone are still nothing to read, spaced out or not — and
+        // nor is a title of only refused invisible characters, which is
+        // empty rather than refused for one of them.
+        for blank in [
+            "\u{200D}\u{FE0F}",
+            "\u{200D} \u{200D}",
+            "\u{FE0F} \u{FE0F}",
+            "\u{200B}",
+            "\u{200E} \u{200B}",
+        ] {
             assert_eq!(
                 normalize_title(blank),
                 Err(TitleRejection::Empty),

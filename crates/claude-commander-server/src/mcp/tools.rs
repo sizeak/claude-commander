@@ -2051,8 +2051,8 @@ mod tests {
         assert!(buildbox.restarted_sessions().is_empty());
     }
 
-    /// A title with nothing to read — blank, or only joiners, which the title
-    /// rule counts as empty — is taken as omitted: the session is titled from
+    /// A title with nothing to read — blank, or only joiners or invisible
+    /// characters, which the title rule counts as empty — is taken as omitted: the session is titled from
     /// the prompt, not refused.
     #[tokio::test]
     async fn create_session_titles_an_empty_title_from_the_prompt() {
@@ -2064,7 +2064,7 @@ mod tests {
             &[("buildbox", buildbox.clone())],
             McpAccess::Write,
         );
-        for blank in ["  ", "\u{FE0F}", "\u{200D} \u{200D}"] {
+        for blank in ["  ", "\u{FE0F}", "\u{200D} \u{200D}", "\u{200B}"] {
             let created = create_on(&mcp, Some("buildbox"), "webapp", Some(blank)).await;
             assert_eq!(
                 created, "Started Look into the hung tmux server in webapp on buildbox.",

@@ -39,13 +39,13 @@ fn exit_with(exit: claude_commander_core::cli::CliExit) -> ! {
     std::process::exit(exit.code);
 }
 
-/// Unwrap a session lookup for a one-shot command, exiting on a miss or an
-/// ambiguous query ([`claude_commander_core::cli::session_lookup_exit`]).
 /// Exit the way clap reports a usage error, with `message` as its text.
 fn usage_exit(kind: clap::error::ErrorKind, message: impl std::fmt::Display) -> ! {
     clap::Error::raw(kind, format!("{message}\n")).exit()
 }
 
+/// Unwrap a session lookup for a one-shot command, exiting on a miss or an
+/// ambiguous query ([`claude_commander_core::cli::session_lookup_exit`]).
 fn session_or_exit<T>(lookup: claude_commander_core::Result<Option<T>>, query: &str) -> Result<T> {
     match claude_commander_core::cli::session_lookup_exit(lookup, query)? {
         Ok(found) => Ok(found),

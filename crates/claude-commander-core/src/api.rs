@@ -1278,7 +1278,8 @@ impl CommanderService {
     /// checked before anything else so a refused one touches no tmux or git,
     /// and is stored trimmed — except a checkout's
     /// ([`CreateSessionOpts::is_checkout`]), which is fitted to the rule
-    /// (`fit_title`), its branch named from the whole base.
+    /// (`fit_title`), its branch named from the whole base as a short one
+    /// would be.
     pub async fn create_session(&self, opts: CreateSessionOpts) -> Result<SessionId> {
         // A checkout's title is its base branch's name.
         let (title, branch) = if opts.is_checkout() {
@@ -2679,12 +2680,32 @@ impl CommanderService {
         Ok(compute_branch_diff(&worktree_path, &main_branch).await)
     }
 
+    /// The title `typed` gives session `id`, judged as
+    /// [`changed_title`](claude_commander_viewmodel::title::changed_title)
+    /// does: `None` when it is the title the session already has, which is
+    /// not judged again; a missing session's is judged in full.
+    async fn title_change(&self, id: &SessionId, typed: &str) -> Result<Option<String>> {
+        let current = self
+            .store
+            .read()
+            .await
+            .get_session(id)
+            .map(|s| s.title.clone());
+        Ok(match current {
+            Some(current) => claude_commander_viewmodel::title::changed_title(&current, typed)?,
+            None => Some(claude_commander_protocol::title::normalize_title(typed)?),
+        })
+    }
+
     /// Rename a session's title, held to the shared title rule
     /// ([`normalize_title`](claude_commander_protocol::title::normalize_title))
-    /// before the session is looked up.
+    /// before the session is looked up — unless it is unchanged.
     pub async fn rename_session(&self, id: &SessionId, title: impl Into<String>) -> Result<()> {
-        let title = claude_commander_protocol::title::normalize_title(&title.into())?;
+        let title = self.title_change(id, &title.into()).await?;
         self.ensure_session_exists(id).await?;
+        let Some(title) = title else {
+            return Ok(());
+        };
         self.telemetry.feature("session.rename");
         let id = *id;
         self.store
@@ -2733,12 +2754,11 @@ impl CommanderService {
         id: &SessionId,
         edit: claude_commander_protocol::api::EditSession,
     ) -> Result<claude_commander_protocol::api::EditSessionOutcome> {
-        // Only a title the edit changes is sent, so only a new one is judged.
-        let title = edit
-            .title
-            .as_deref()
-            .map(claude_commander_protocol::title::normalize_title)
-            .transpose()?;
+        // A title the session already has is not judged, nor set.
+        let title = match edit.title.as_deref() {
+            Some(typed) => self.title_change(id, typed).await?,
+            None => None,
+        };
         let program = edit.program.map(|v| v.trim().to_string());
         if program.as_ref().is_some_and(|v| v.is_empty()) {
             return Err(SessionError::InvalidProgram("program cannot be empty".into()).into());
@@ -7900,6 +7920,34 @@ mod tests {
         // The original title is untouched.
         let state = svc.store().read().await;
         assert_eq!(state.get_session(&sid).unwrap().title, "task");
+    }
+
+    /// A title a session already has is no change, so it is not judged: a
+    /// session titled before the title rule can be "renamed" to itself, and
+    /// edited with its title sent along, by any client.
+    #[tokio::test]
+    async fn an_unchanged_title_is_not_judged_on_rename_or_edit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (_pid, sid) = seed_project_session(&svc).await;
+        let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+        let stored = long.clone();
+        svc.store()
+            .mutate(move |state| state.get_session_mut(&sid).unwrap().title = stored)
+            .await
+            .unwrap();
+
+        svc.rename_session(&sid, format!(" {long} ")).await.unwrap();
+        let edit = claude_commander_protocol::api::EditSession {
+            title: Some(long.clone()),
+            keep_alive: Some(true),
+            ..Default::default()
+        };
+        svc.edit_session(&sid, edit).await.unwrap();
+        let state = svc.store().read().await;
+        let session = state.get_session(&sid).unwrap();
+        assert_eq!(session.title, long);
+        assert!(session.keep_alive);
     }
 
     #[tokio::test]

@@ -255,7 +255,7 @@ impl CreateSessionOpts {
     /// longer one), so the server fits such a title to the rule rather than
     /// refusing it, and names the session's branch from the whole base.
     pub fn is_checkout(&self) -> bool {
-        self.base_branch.as_deref() == Some(self.title.as_str())
+        !self.title.trim().is_empty() && self.base_branch.as_deref() == Some(self.title.as_str())
     }
 
     /// Why the server would refuse this create for its title, if it would: a
@@ -827,6 +827,11 @@ mod tests {
         let long = "x".repeat(crate::title::MAX_TITLE_CHARS + 1);
         assert!(opts(&long, Some(&long)).title_rejection().is_none());
         assert!(opts(&long, Some("main")).title_rejection().is_some());
+        // A blank title is no checkout, even with a blank base to match.
+        for blank in ["", "  "] {
+            assert!(!opts(blank, Some(blank)).is_checkout(), "{blank:?}");
+            assert!(opts(blank, Some(blank)).title_rejection().is_some());
+        }
     }
 
     /// The small response envelopes are built by the server and parsed by every
