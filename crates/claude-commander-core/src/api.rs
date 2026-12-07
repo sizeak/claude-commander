@@ -2685,13 +2685,16 @@ impl CommanderService {
     /// `None` when it is the title the session already has. A refused title
     /// is reported before a missing session, judged as a new one.
     async fn title_change(&self, id: &SessionId, typed: &str) -> Result<Option<String>> {
-        let state = self.store.read().await;
-        let session = state.get_session(id);
-        let title = claude_commander_protocol::title::changed_title(
-            session.map(|s| s.title.as_str()),
-            typed,
-        )?;
-        session.ok_or(SessionError::NotFound(*id))?;
+        // Judged after the lock is released: a title can be a whole request
+        // body, and the store's writers should not wait on reading it.
+        let current = self
+            .store
+            .read()
+            .await
+            .get_session(id)
+            .map(|s| s.title.clone());
+        let title = claude_commander_protocol::title::changed_title(current.as_deref(), typed)?;
+        current.ok_or(SessionError::NotFound(*id))?;
         Ok(title)
     }
 

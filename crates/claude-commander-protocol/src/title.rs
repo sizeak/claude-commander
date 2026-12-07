@@ -128,11 +128,15 @@ impl std::error::Error for TitleRejection {}
 /// Every character in `text` the rule refuses: a [`REFUSED`] match outside a
 /// subdivision flag ([`FLAG_TAGS`]), whose tags are allowed. The one
 /// definition both [`normalize_title`] and [`title_text`] judge by.
+///
+/// Both kinds of match come in order, so one pass walks them together: the
+/// time is linear in `text`, not in matches times flags.
 fn refused(text: &str) -> impl Iterator<Item = regex::Match<'_>> {
-    let flags: Vec<_> = FLAG_TAGS.find_iter(text).map(|m| m.range()).collect();
-    REFUSED
-        .find_iter(text)
-        .filter(move |m| !flags.iter().any(|flag| flag.contains(&m.start())))
+    let mut flags = FLAG_TAGS.find_iter(text).map(|m| m.range()).peekable();
+    REFUSED.find_iter(text).filter(move |m| {
+        while flags.next_if(|flag| flag.end <= m.start()).is_some() {}
+        !flags.peek().is_some_and(|flag| flag.contains(&m.start()))
+    })
 }
 
 /// `text` with each run of whitespace made one plain space and every other
@@ -167,7 +171,8 @@ pub fn cut_title_text(text: &str, max: usize) -> String {
 }
 
 /// The session title to use for `raw` — trimmed, its spaces made plain
-/// ones — or why it is refused.
+/// ones — or why it is refused. The trim takes any whitespace, so a line
+/// break or tab at either end (a pasted line's) is dropped, not refused.
 pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     let spaced = plain_spaced(raw);
     let text = spaced.trim();
@@ -392,6 +397,29 @@ mod tests {
 
     /// A title is one line of display text: no control character at all (a
     /// newline included), no bidi control, and at most [`MAX_TITLE_CHARS`].
+    /// Judging a title is linear in its size, however it is crafted: many
+    /// flags and many refused characters once took time in their product,
+    /// and a request body can hold megabytes of both.
+    #[test]
+    fn a_crafted_title_is_judged_in_linear_time() {
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        let judge = |n: usize| {
+            let raw = format!("{}{}", england.repeat(n), "\u{200B}".repeat(n));
+            let started = std::time::Instant::now();
+            assert_eq!(
+                normalize_title(&raw),
+                Err(TitleRejection::Invisible { code: 0x200B })
+            );
+            started.elapsed()
+        };
+        // Four times the size: about four times the time if linear, sixteen
+        // if quadratic. The slower of two small runs, against the faster of
+        // two large ones, so noise favours neither.
+        let small = judge(2_500).max(judge(2_500));
+        let large = judge(10_000).min(judge(10_000));
+        assert!(large < small * 10, "{small:?} then {large:?}");
+    }
+
     #[test]
     fn titles_refuse_controls_bidi_and_length() {
         // Only controls is still a control, not an empty title.
