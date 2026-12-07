@@ -113,18 +113,15 @@ pub fn load_options(model: &mut SessionEditorModel, options: &CreateOptions) {
 
 pub fn plan(
     model: &SessionEditorModel,
-    mut draft: SessionEditorDraft,
+    draft: SessionEditorDraft,
 ) -> Result<SessionEditorPlan, String> {
-    draft.title = draft.title.trim().into();
-    if draft.title.is_empty() {
-        return Err("Session name cannot be empty".into());
-    }
-    // A changed title meets the shared title rule the server enforces; an
-    // unchanged one is not sent, so it is not re-judged.
-    if draft.title != model.original.title {
-        claude_commander_protocol::title::normalize_title(&draft.title)
-            .map_err(|e| e.to_string())?;
-    }
+    // A changed title meets the shared title rule the server enforces (which
+    // trims it, and refuses an empty one); an unchanged one is not sent, so it
+    // is not re-judged.
+    let title = (draft.title.trim() != model.original.title)
+        .then(|| claude_commander_protocol::title::normalize_title(&draft.title))
+        .transpose()
+        .map_err(|e| e.to_string())?;
     if !model.programs.iter().any(|p| p.command == draft.program) {
         return Err("Choose a configured or retained program".into());
     }
@@ -144,7 +141,7 @@ pub fn plan(
     let changed_program = draft.program != original.program;
     let requires_restart = changed_program && draft.program != model.live_program;
     let edit = claude_commander_protocol::api::EditSession {
-        title: (draft.title != original.title).then_some(draft.title),
+        title,
         program: changed_program.then_some(draft.program),
         section: (draft.section != original.section).then_some(draft.section),
         keep_alive: (draft.keep_alive != original.keep_alive).then_some(draft.keep_alive),
@@ -269,7 +266,11 @@ mod tests {
         let edit = plan(&model, draft).unwrap().edit;
         assert!(edit.title.is_none());
 
-        for (title, says) in [("one\ntwo", "control character"), ("a\u{202E}b", "U+202E")] {
+        for (title, says) in [
+            ("  ", "The title is empty"),
+            ("one\ntwo", "control character"),
+            ("a\u{202E}b", "U+202E"),
+        ] {
             let mut draft = model.original.clone();
             draft.title = title.into();
             let err = plan(&model, draft).unwrap_err();

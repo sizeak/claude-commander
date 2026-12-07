@@ -3,9 +3,7 @@
 //! MCP input policy, not a wire contract: no route or client applies it, so
 //! it lives here rather than in `claude_commander_protocol`. It builds on the
 //! protocol's message rules ([`normalize_message`]), which the message route
-//! and the remote client share. The session title's rule is a wire contract
-//! — `POST /api/sessions` enforces it too — so it is
-//! `claude_commander_protocol::title`'s.
+//! and the remote client share.
 
 use claude_commander_protocol::message::{MessageRejection, normalize_message};
 

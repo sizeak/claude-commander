@@ -1328,13 +1328,9 @@ impl App {
         // `display_branch` from rendering a redundant `[branch]` annotation
         // in the list (it short-circuits on exact title == branch match)
         // and the worktree directory still comes out sensibly because
-        // `sanitize_name` handles slashes and special chars. A name past the
-        // shared title limit (git allows one; see `fit_title`) is fitted
-        // to it, or `create_session` would refuse it — cut, with a hash of
-        // the whole name so two names alike up to the cut still get
-        // different session branches; the list then annotates the full
-        // branch. `base_branch` forks the worktree from the existing
-        // branch, whole.
+        // `sanitize_name` handles slashes and special chars. A name the title
+        // rule would refuse is fitted to it (`fit_title`); `base_branch`
+        // keeps the whole name.
         self.spawn_create_session(
             backend_id,
             claude_commander_core::api::CreateSessionOpts {
@@ -2843,10 +2839,7 @@ impl App {
         let Err(rejection) = claude_commander_protocol::title::normalize_title(value) else {
             return false;
         };
-        self.ui_state.status_message = Some((
-            rejection.to_string(),
-            Instant::now() + Duration::from_secs(3),
-        ));
+        self.set_status_message(rejection.to_string(), 3);
         true
     }
 
@@ -2866,9 +2859,6 @@ impl App {
                 project_id,
                 section,
             } => {
-                if self.refuse_title(&value) {
-                    return;
-                }
                 self.ui_state.modal = Modal::None;
                 // The Server field is authoritative when present; only fall back
                 // to deriving the backend from the project when it isn't shown.
@@ -2906,9 +2896,6 @@ impl App {
                 project_id,
                 parent_session_id,
             } => {
-                if self.refuse_title(&value) {
-                    return;
-                }
                 self.ui_state.modal = Modal::None;
                 let backend_id = self.backend_of_project(project_id);
                 let Some(project_path) = self
@@ -2959,9 +2946,6 @@ impl App {
                 self.spawn_add_local_project(path, workspace);
             }
             InputAction::RenameSession { session_id } => {
-                if self.refuse_title(&value) {
-                    return;
-                }
                 let new_title = value.trim().to_string();
                 // Spawn the rename so a slow/degraded remote never blocks the
                 // event loop; `SessionMutationApplied` refreshes the view/tree

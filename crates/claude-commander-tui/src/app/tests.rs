@@ -6134,22 +6134,9 @@ async fn checkout_branch_submits_against_remote_backend() {
         "remote checkout must not raise a 'Project not found' error modal"
     );
 
-    let mock = app
-        .backend(BackendId(1))
-        .unwrap()
-        .backend
-        .as_any()
-        .downcast_ref::<MockBackend>()
-        .unwrap();
-    let mut created = None;
-    for _ in 0..50 {
-        if let Some(opts) = mock.created_sessions().into_iter().next() {
-            created = Some(opts);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    let created = created.expect("create must be spawned against the remote backend");
+    let created = first_created_session(&app, BackendId(1))
+        .await
+        .expect("create must be spawned against the remote backend");
     assert_eq!(
         created.project_path,
         std::path::PathBuf::from("/tmp/rp"),
@@ -6162,48 +6149,52 @@ async fn checkout_branch_submits_against_remote_backend() {
     );
 }
 
-#[tokio::test]
-async fn checkout_of_a_long_branch_fits_the_title_but_keeps_the_branch() {
-    // A session started from an existing branch is titled with the branch's
-    // name, but git allows names past the shared title limit that
-    // `create_session` enforces (`git check-ref-format` accepts a 174-character
-    // `refs/heads/dependabot/npm_and_yarn/xxx…`). The title is fitted to it (`fit_title`); the
-    // branch checked out is still the whole name.
-    let (remote_snap, _sid, remote_pid) = snapshot_with_one_session();
-    let mut app = build_app_with_mock_remotes(vec![("buildbox", remote_snap)]);
-    app.bootstrap_backend_views().await;
-    app.refresh_backend_view(BackendId(1)).await;
-
-    let max = claude_commander_protocol::title::MAX_TITLE_CHARS;
-    let branch = format!("renovate/{}", "x".repeat(max));
-    app.start_checkout_session(remote_pid, branch.clone()).await;
-
+/// The first create spawned against the mock remote `backend`, waiting up to
+/// half a second for the spawned task to send it.
+async fn first_created_session(
+    app: &App,
+    backend: BackendId,
+) -> Option<claude_commander_core::api::CreateSessionOpts> {
     let mock = app
-        .backend(BackendId(1))
+        .backend(backend)
         .unwrap()
         .backend
         .as_any()
         .downcast_ref::<MockBackend>()
         .unwrap();
-    let mut created = None;
     for _ in 0..50 {
         if let Some(opts) = mock.created_sessions().into_iter().next() {
-            created = Some(opts);
-            break;
+            return Some(opts);
         }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    let created = created.expect("create must be spawned");
-    assert!(
-        claude_commander_protocol::title::normalize_title(&created.title).is_ok(),
-        "title must pass the shared rule: {:?}",
-        created.title
+    None
+}
+
+#[tokio::test]
+async fn checkout_of_a_long_branch_fits_the_title_but_keeps_the_branch() {
+    // A checkout is titled with the branch's name, which git lets run past the
+    // title limit; the title is fitted (`fit_title`) and the whole branch is
+    // still checked out.
+    let (remote_snap, _sid, remote_pid) = snapshot_with_one_session();
+    let mut app = build_app_with_mock_remotes(vec![("buildbox", remote_snap)]);
+    app.bootstrap_backend_views().await;
+    app.refresh_backend_view(BackendId(1)).await;
+
+    let branch = format!(
+        "renovate/{}",
+        "x".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS)
     );
-    assert_eq!(created.title.chars().count(), max);
+    app.start_checkout_session(remote_pid, branch.clone()).await;
+
+    let created = first_created_session(&app, BackendId(1))
+        .await
+        .expect("create must be spawned");
     assert_eq!(
         created.title,
         claude_commander_protocol::title::fit_title(&branch)
     );
+    assert_ne!(created.title, branch);
     assert_eq!(created.base_branch.as_deref(), Some(branch.as_str()));
 }
 

@@ -1660,9 +1660,8 @@ mod tests {
     }
 
     /// create_session's prompt follows the message rules, and its title the
-    /// shared title rule (`claude_commander_protocol::title`): one line, no
-    /// bidi controls, at most 100 characters. Nothing is started for a
-    /// refused one.
+    /// shared title rule (`claude_commander_protocol::title::normalize_title`).
+    /// Nothing is started for a refused one.
     #[tokio::test]
     async fn create_session_refuses_a_bad_prompt_or_title() {
         let dir = TempDir::new().unwrap();

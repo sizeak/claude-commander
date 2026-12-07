@@ -627,13 +627,10 @@ impl RemoteClient {
     // timeout here is ClientError::TimedOut, which it answers with "may
     // still have happened" rather than as a failure to retry.
 
-    /// Create a session (`POST /sessions`). The title is checked against the
-    /// shared contract ([`claude_commander_protocol::title::normalize_title`])
-    /// first, so a refused one is a local [`ClientError::InvalidRequest`]
-    /// without a round trip; the server checks it again.
+    /// Create a session (`POST /sessions`). Its title is [`check_title`]d
+    /// first.
     pub async fn create_session(&self, opts: CreateSessionOpts) -> ClientResult<SessionId> {
-        claude_commander_protocol::title::normalize_title(&opts.title)
-            .map_err(|e| ClientError::InvalidRequest(e.to_string()))?;
+        check_title(&opts.title)?;
         let env: CreatedId<SessionId> = self
             .post_json_within(
                 self.endpoint(&["sessions"]),
@@ -672,11 +669,13 @@ impl RemoteClient {
         self.delete_ok(self.session_url(id, &[])).await
     }
 
+    /// Edit a session. A new title in `edit` is [`check_title`]d first.
     pub async fn edit_session(
         &self,
         id: SessionId,
         edit: claude_commander_protocol::api::EditSession,
     ) -> ClientResult<claude_commander_protocol::api::EditSessionOutcome> {
+        edit.title.as_deref().map(check_title).transpose()?;
         let result = self
             .patch_json(self.session_url(id, &[]), &PatchSession::Edit(edit.clone()))
             .await;
@@ -756,7 +755,9 @@ impl RemoteClient {
         Ok(outcome)
     }
 
+    /// Rename a session. Its new title is [`check_title`]d first.
     pub async fn rename_session(&self, id: SessionId, title: String) -> ClientResult<()> {
+        check_title(&title)?;
         let body = PatchSession::Rename(RenameSession { title });
         self.patch_json_ok(self.session_url(id, &[]), &body).await
     }
@@ -1191,6 +1192,16 @@ fn diff_side_param(side: DiffSide) -> &'static str {
     }
 }
 
+/// A session title checked against the shared rule
+/// ([`claude_commander_protocol::title::normalize_title`]) before it is sent,
+/// so a refused one is a local [`ClientError::InvalidRequest`] without a round
+/// trip. The server checks it again.
+fn check_title(title: &str) -> ClientResult<()> {
+    claude_commander_protocol::title::normalize_title(title)
+        .map(drop)
+        .map_err(|e| ClientError::InvalidRequest(e.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -1506,7 +1517,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_session_rejects_a_refused_title_without_a_request() {
+    async fn a_refused_title_is_rejected_without_a_request() {
         let opts = |title: &str| CreateSessionOpts {
             project_path: "/repo".into(),
             title: title.into(),
@@ -1520,15 +1531,23 @@ mod tests {
             stack_parent: None,
         };
         let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
-        for title in ["  ", "one\ntwo", "a\u{202E}b", long.as_str()] {
-            let err = unreachable_client()
-                .create_session(opts(title))
-                .await
-                .expect_err("a refused title must not be sent");
-            assert!(
-                matches!(&err, ClientError::InvalidRequest(m) if m.starts_with("The title")),
-                "{title:?}: expected a local InvalidRequest, got {err:?}"
-            );
+        let client = unreachable_client();
+        let id = SessionId::new();
+        for title in ["  ", "one\ntwo", "a\u{202E}b", "a\u{200B}b", long.as_str()] {
+            let edit = claude_commander_protocol::api::EditSession {
+                title: Some(title.into()),
+                ..Default::default()
+            };
+            for err in [
+                client.create_session(opts(title)).await.unwrap_err(),
+                client.rename_session(id, title.into()).await.unwrap_err(),
+                client.edit_session(id, edit).await.unwrap_err(),
+            ] {
+                assert!(
+                    matches!(&err, ClientError::InvalidRequest(m) if m.starts_with("The title")),
+                    "{title:?}: expected a local InvalidRequest, got {err:?}"
+                );
+            }
         }
         // A plain title goes to the wire (nothing listens, so it fails there).
         let err = unreachable_client()

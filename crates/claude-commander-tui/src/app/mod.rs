@@ -1607,6 +1607,19 @@ pub enum InputAction {
     },
 }
 
+impl InputAction {
+    /// Whether the submitted text is a session's title, held to the shared
+    /// title rule.
+    pub fn names_a_session(&self) -> bool {
+        matches!(
+            self,
+            Self::CreateSession { .. }
+                | Self::CreateStackedSession { .. }
+                | Self::RenameSession { .. }
+        )
+    }
+}
+
 /// Action to perform when confirm modal is confirmed
 #[derive(Debug, Clone)]
 pub enum ConfirmAction {

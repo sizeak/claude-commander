@@ -201,7 +201,7 @@ mod tests {
         assert_eq!(status, 400);
         let err: ApiErrorBody = json(&bytes);
         assert!(
-            err.error.message.contains("Session name cannot be empty"),
+            err.error.message.contains("The title is empty"),
             "{}",
             err.error.message
         );

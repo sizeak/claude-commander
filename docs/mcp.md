@@ -71,19 +71,14 @@ raw keys.
   characters and the Unicode line and paragraph separators. A bare number is
   allowed, so a numbered prompt can still be answered. `create_session`'s prompt
   follows the same rules and also may not start with `-`. Its `title` must be
-  one line of at most 100 characters of visible text: letters, marks, digits,
-  punctuation, symbols and the plain space, so no control, bidi or other
-  invisible character (a zero-width space, a left-to-right mark), though the
-  joiners and variation selectors that Persian, Indic scripts and emoji need
-  are kept. A title made from the prompt drops any such character instead. This is
-  the rule every session create follows, not just this tool's: `POST
-  /api/sessions` answers a title that breaks it with a 400 saying why, so
-  the web page, the app, the TUI and the CLI are all held to it, and so is a
-  session started on a remote server of this version or later. A new title
-  given by renaming or editing a session is held to it the same way. A multi-line message is delivered as one bracketed
-  paste, so its line breaks are line breaks in the agent's input rather than early
-  submits. That needs the agent to have asked for bracketed paste, which agent
-  TUIs do; a multi-line or tabbed message to a program that has not is refused
+  one line of at most 100 visible characters (no control, bidi or other
+  invisible character, such as a zero-width space); a title made from the
+  prompt drops any such character instead. Every session create, rename and
+  edit follows the same rule, so `POST /api/sessions` answers a title that
+  breaks it with a 400 saying why, as does a remote server of this version or
+  later. A multi-line message is delivered as one bracketed paste, so its line
+  breaks are line breaks in the agent's input rather than early submits. That
+  needs the agent to have asked for bracketed paste, which agent TUIs do; a multi-line or tabbed message to a program that has not is refused
   ("… does not accept pasted text …; send it as one line") before anything is
   typed. tmux older than 3.7 cannot report whether an agent asked, so there
   every multi-line or tabbed message is refused; one-line messages still go. A stopped session is answered with a suggestion to restart it, and so

@@ -37,22 +37,19 @@ pub const MAX_TITLE_CHARS: usize = 100;
 /// non-joiner and joiner (`Cf`) in Persian and Indic words and emoji
 /// sequences, the variation selectors (`Mn`) in emoji and CJK.
 static REFUSED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(concat!(
-        r"[",
-        r"[^\p{L}\p{M}\p{N}\p{P}\p{S}\x20]",
-        r"\p{Default_Ignorable_Code_Point}",
-        r"--",
-        r"[\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]",
-        r"]",
+    Regex::new(&format!(
+        r"[[^\p{{L}}\p{{M}}\p{{N}}\p{{P}}\p{{S}}\x20]\p{{Default_Ignorable_Code_Point}}--[{JOINERS}]]"
     ))
     .expect("valid regex")
 });
 
-/// Nothing but joiners and variation selectors: allowed characters, but
-/// nothing to read.
-static ONLY_JOINERS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\A[\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}]*\z").expect("valid regex")
-});
+/// The joiners and variation selectors [`REFUSED`] keeps, as the inside of a
+/// regex character class.
+const JOINERS: &str = r"\x{200C}\x{200D}\x{FE00}-\x{FE0F}\x{E0100}-\x{E01EF}";
+
+/// Nothing but joiners: allowed characters, but nothing to read.
+static ONLY_JOINERS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"\A[{JOINERS}]*\z")).expect("valid regex"));
 
 /// Why a session title was refused. Its `Display` is a sentence to say back
 /// to the sender.
@@ -90,41 +87,38 @@ impl std::fmt::Display for TitleRejection {
 
 impl std::error::Error for TitleRejection {}
 
-/// Why `c` may not be in a title, if it may not.
-fn refusal(c: char) -> Option<TitleRejection> {
-    let mut buf = [0; 4];
-    if c.is_control() {
-        Some(TitleRejection::ControlCharacter)
-    } else if REFUSED.is_match(c.encode_utf8(&mut buf)) {
-        Some(TitleRejection::Invisible { code: c as u32 })
-    } else {
-        None
-    }
-}
-
-/// `text` with every character a title refuses taken out, whitespace
-/// included where it is not a plain space.
-fn without_refused(text: &str) -> String {
-    text.chars().filter(|&c| refusal(c).is_none()).collect()
-}
-
 /// `text` with each run of whitespace made one plain space and every other
 /// character a title refuses dropped: a title made from something else that
 /// may hold them (a prompt's words), rather than a title refused for a
 /// character the caller never typed into one.
 pub fn title_text(text: &str) -> String {
-    text.split_whitespace()
-        .map(without_refused)
-        .filter(|word| !word.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut title = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        let word = REFUSED.replace_all(word, "");
+        if !word.is_empty() {
+            if !title.is_empty() {
+                title.push(' ');
+            }
+            title.push_str(&word);
+        }
+    }
+    title
 }
 
 /// The session title to use for `raw`, trimmed, or why it is refused.
 pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     let text = raw.trim();
-    if let Some(rejection) = text.chars().find_map(refusal) {
-        return Err(rejection);
+    if let Some(found) = REFUSED.find(text) {
+        let c = found
+            .as_str()
+            .chars()
+            .next()
+            .expect("a match is one character");
+        return Err(if c.is_control() {
+            TitleRejection::ControlCharacter
+        } else {
+            TitleRejection::Invisible { code: c as u32 }
+        });
     }
     if ONLY_JOINERS.is_match(text) {
         return Err(TitleRejection::Empty);

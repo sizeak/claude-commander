@@ -115,8 +115,7 @@ fn directional(code: u32) -> String {
 }
 
 /// The first bidi embedding, override or isolate, or Unicode line or
-/// paragraph separator, in `text`. (The session title's rule,
-/// [`crate::title`], is an allow-list instead, so it refuses these and more.)
+/// paragraph separator, in `text`.
 fn directional_formatting(text: &str) -> Option<char> {
     text.chars().find(|c| {
         matches!(

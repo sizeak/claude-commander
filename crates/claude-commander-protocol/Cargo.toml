@@ -24,9 +24,13 @@ serde_json = { workspace = true }
 uuid = { version = "1.23", features = ["v4", "serde"] }
 chrono = { version = "0.4", features = ["serde"] }
 # The session title's character allow-list (`title.rs`), by Unicode general
-# category. Already in both lockfiles (core's, and `client/rust`'s through
-# other crates), so the cdylib gains no new crate.
-regex = "1.12"
+# category. Already in both lockfiles, so no new crate is downloaded; only the
+# two Unicode tables the rule reads are compiled in, to keep the cdylib small.
+regex = { version = "1.12", default-features = false, features = [
+    "std",
+    "unicode-gencat",
+    "unicode-bool",
+] }
 
 # TypeScript bindings for the browser page (`web/src/generated/`), written by the
 # `ts` feature's drift test. Optional and off by default: nothing in the normal
