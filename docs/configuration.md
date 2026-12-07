@@ -458,7 +458,8 @@ address as a reminder.
 Protocol, so Claude (including voice) or Claude Code can ask what your sessions
 are doing. It runs only while the server runs, on its own port, with its own
 bearer token — never the `[server]` token — and is off by default. Setup,
-tools and the Cloudflare tunnel recipe are in [docs/mcp.md](mcp.md).
+tools, and the Cloudflare Tunnel + Access setup that gives Claude an OAuth
+sign-in, are in [docs/mcp.md](mcp.md).
 
 With `include_remote_servers = true` it also answers about the sessions on every
 `[[remote_servers]]` entry, labelled by server. That extends the MCP token's reach
