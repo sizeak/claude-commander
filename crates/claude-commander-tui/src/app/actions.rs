@@ -2937,8 +2937,6 @@ impl App {
                 self.spawn_add_local_project(path, workspace);
             }
             InputAction::RenameSession { session_id, .. } => {
-                // Already the title by the shared rule (`judge_title`).
-                let new_title = value;
                 // Spawn the rename so a slow/degraded remote never blocks the
                 // event loop; `SessionMutationApplied` refreshes the view/tree
                 // and keeps the renamed session selected.
@@ -2946,7 +2944,7 @@ impl App {
                 let backend = self.backend_arc(backend_id);
                 let tx = self.event_loop.sender();
                 tokio::spawn(async move {
-                    let _ = backend.rename_session(session_id, new_title).await;
+                    let _ = backend.rename_session(session_id, value).await; // judged by `judge_title`
                     let _ = tx
                         .send(AppEvent::StateUpdate(StateUpdate::SessionMutationApplied {
                             backend_id: backend_id.0,

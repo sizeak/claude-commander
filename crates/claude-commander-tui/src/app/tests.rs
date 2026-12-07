@@ -10846,7 +10846,7 @@ async fn a_refused_title_keeps_the_dialog_open_with_its_text() {
     ];
     for action in actions {
         let mut app = make_test_app();
-        app.ui_state.modal = input_modal(&long, action.clone());
+        app.ui_state.modal = input_modal(&long, action.clone(), false);
         app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await;
         match &app.ui_state.modal {
@@ -10879,6 +10879,7 @@ async fn an_unchanged_rename_closes_without_judging_the_title() {
             session_id: SessionId::new(),
             current: long.clone(),
         },
+        false,
     );
     app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .await;
@@ -11903,15 +11904,11 @@ fn toast(app: &App) -> String {
 
 /// A plain text prompt (the Add Project flow's), optionally masked.
 fn text_input_modal(value: &str, mask: bool) -> Modal {
-    let mut modal = input_modal(value, InputAction::AddProject);
-    if let Modal::Input { mask: m, .. } = &mut modal {
-        *m = mask;
-    }
-    modal
+    input_modal(value, InputAction::AddProject, mask)
 }
 
 /// An input dialog holding `value`, submitting `action`.
-fn input_modal(value: &str, action: InputAction) -> Modal {
+fn input_modal(value: &str, action: InputAction, mask: bool) -> Modal {
     Modal::Input {
         title: String::new(),
         prompt: String::new(),
@@ -11924,7 +11921,7 @@ fn input_modal(value: &str, action: InputAction) -> Modal {
         section_picker: None,
         focus: crate::app::InputFocus::Name,
         expanded: false,
-        mask: false,
+        mask,
     }
 }
 
