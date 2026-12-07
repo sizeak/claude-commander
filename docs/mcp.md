@@ -244,87 +244,293 @@ claude mcp add --transport http commander http://127.0.0.1:7880/mcp \
 - **Host allow-list.** Requests whose `Host` is not in `allowed_hosts` are refused
   with 403, which defeats DNS rebinding against a loopback listener.
 
-## Behind a Cloudflare tunnel and MCP portal
+## Behind a Cloudflare Tunnel, with Cloudflare Access for OAuth
 
 The deployment this was built for: Claude (web, mobile, voice) reaches Commander
-on a home machine with no inbound ports open, through a Cloudflare MCP portal for
-user sign-in and a Cloudflare Tunnel for transport — with `cloudflared` running
-on a **different machine on the LAN** from Commander. Hostnames and addresses
-below are placeholders.
+on a home machine with no inbound ports open. Cloudflare provides both halves:
+
+- a **Cloudflare Tunnel** carries requests from Cloudflare's edge to your LAN,
+  with `cloudflared` running on a machine there (here a **different** one from
+  Commander's);
+- **Cloudflare Access** does the OAuth. Claude's custom connectors sign in with
+  OAuth, but Commander accepts only its static bearer token. An Access **MCP
+  portal** is an OAuth server that Claude registers with and signs you in to,
+  and it calls Commander for you with the bearer token.
 
 ```
-Claude ──▶ MCP portal (OAuth) ──▶ Cloudflare edge ──▶ cloudflared (LAN host A)
-                                                         │ plain HTTP across the LAN
-                                                         ▼
-                                       Commander MCP listener (LAN host B, :7880)
+Claude ──OAuth──▶ MCP portal          (mcp.example.com, an Access app)
+                    │ Authorization: Bearer <[mcp] token>
+                    │ + an Access service token
+                    ▼
+                  origin hostname     (commander-mcp.example.com, an Access app)
+                    │ Cloudflare Tunnel
+                    ▼
+                  cloudflared         (LAN host A)
+                    │ plain HTTP across the LAN
+                    ▼
+                  Commander MCP listener (LAN host B, :7880)
 ```
 
-1. **Bind to Commander's LAN address.** `cloudflared` is on another machine, so
-   loopback is out of reach:
+Commander has no OAuth of its own and never sees who signed in. Only the
+portal does, and it decides who gets in. Hostnames and addresses below are
+placeholders. You need a Cloudflare account with a Zero Trust organisation, a
+DNS zone on Cloudflare for both hostnames, and an identity provider in Zero
+Trust (a one-time PIN by email is enough).
 
-   ```toml
-   [mcp]
-   enabled = true
-   bind = "192.168.1.50"     # Commander's LAN address (or "0.0.0.0")
-   ```
+Each step names its place in the Cloudflare dashboard. Where there is one, it
+also gives the equivalent `cf` CLI command, for reading the configuration back.
 
-   The MCP listener **requires** `[mcp] token`, on this bind as on any other.
-   Normally it is generated and saved on the first run; if it cannot be saved
-   (or was removed by hand) MCP does not start and the server says why, rather
-   than guarding a LAN-reachable port with a per-run token nobody can read.
-2. **Route the tunnel to the MCP port.** In the tunnel's configuration, add a
-   public hostname, e.g. `commander-mcp.example.com`, whose service is
-   `http://192.168.1.50:7880` — Commander's LAN address and the MCP port, **not**
-   the API's 7878. Routing it to the API would expose the full session-control
-   surface.
-3. **Allow the hostnames clients will send.** By default `cloudflared` passes the
-   public hostname through as the `Host` header, and a LAN client (Claude Code on
-   another machine) sends the address it dialled, e.g. `192.168.1.50:7880`. List
-   both — an entry without a port matches any port — keeping loopback for local
-   clients:
+### 1. Commander: bind to the LAN and allow the hostnames
 
-   ```toml
-   [mcp]
-   allowed_hosts = [
-     "localhost", "127.0.0.1", "::1",
-     "commander-mcp.example.com",   # forwarded by cloudflared
-     "192.168.1.50",                # LAN clients dialling Commander directly
-   ]
-   ```
+`cloudflared` is on another machine, so loopback is out of reach:
 
-   A request with any other `Host` is a 403, and the server logs a warning naming
-   the refused host and the `allowed_hosts` key, so a missing entry is easy to
-   spot.
-4. **Protect the hostname with Cloudflare Access** — an Access application on
-   `commander-mcp.example.com` whose policy admits only the portal (a service-auth
-   policy), so the public hostname is not usable by anyone who learns it.
-5. **Put an MCP portal in front.** Add `https://commander-mcp.example.com/mcp` as a
-   server in a Cloudflare MCP portal, configured to send
-   `Authorization: Bearer <[mcp] token>` to it. The portal handles OAuth sign-in
-   for Claude and prefixes tool names with the server's name (so `overview`
-   appears as something like `commander_overview`).
-6. **Connect Claude** to the portal's URL as a custom connector.
+```toml
+[mcp]
+enabled = true
+bind = "192.168.1.50"     # Commander's LAN address (or "0.0.0.0")
+allowed_hosts = [
+  "localhost", "127.0.0.1", "::1",
+  "commander-mcp.example.com",   # forwarded by cloudflared
+  "192.168.1.50",                # LAN clients dialling Commander directly
+]
+```
 
-**The LAN hop is the weak link.** Cloudflare Access protects the public hostname,
-not Commander's port: anything on the LAN can connect to `192.168.1.50:7880`
-directly and bypass Cloudflare entirely. There the MCP bearer token is the only
-gate — every method and path on the port is checked against it before anything
-else runs — and it crosses the LAN **in plaintext**, readable by anything that
-can observe that traffic. So:
+Start the server. On the first run it generates `[mcp] token` and writes it to
+`config.toml`; copy it, since the portal needs it in step 5. The MCP listener
+**requires** that token on this bind as on any other. If it cannot be saved (or
+was removed by hand) MCP does not start and the server says why, rather than
+guarding a LAN-reachable port with a per-run token nobody can read.
+
+By default `cloudflared` passes the public hostname through as the `Host`
+header. A LAN client (Claude Code on another machine) sends the address it
+dialled, e.g. `192.168.1.50:7880`, and an entry without a port matches any
+port. A request with any other `Host` is a 403, and the server logs a warning
+naming the refused host and the `allowed_hosts` key. A tunnel configured with an
+origin `httpHostHeader` override sends that value instead, and then that is the
+value `allowed_hosts` must contain.
+
+Check from the `cloudflared` machine that it can reach Commander. This should
+answer 401, because the request carries no token:
+
+```sh
+curl -si http://192.168.1.50:7880/mcp -H 'Host: commander-mcp.example.com'
+```
+
+A refused connection or a timeout means a firewall on Commander's machine is
+blocking the port.
+
+### 2. Tunnel: route the origin hostname to the MCP port
+
+If you have no tunnel yet, create one: Zero Trust → Networks → Tunnels →
+**Create a tunnel** → **Cloudflared**, name it, and run the install command it
+shows on LAN host A. That installs `cloudflared` as a service, already
+holding the tunnel's token.
+
+Then add a public hostname (published application route) to the tunnel:
+
+| Field | Value |
+|---|---|
+| Hostname | `commander-mcp.example.com` |
+| Path | `^/mcp` |
+| Service | `http://192.168.1.50:7880` — Commander's LAN address and the **MCP** port |
+
+Never route it to the API's port 7878: that would expose the full
+session-control surface. The path rule is belt and braces, because the MCP
+port serves only `/mcp` anyway. A locally managed tunnel's `config.yml` says the
+same:
+
+```yaml
+ingress:
+  - hostname: commander-mcp.example.com
+    path: ^/mcp
+    service: http://192.168.1.50:7880
+  # ...your other rules...
+  - service: http_status:404
+```
+
+`cf tunnels list` shows the tunnel's id, and
+`cf tunnels config get <tunnel-id>` shows its routes.
+
+### 3. Access: a service token for the portal
+
+Zero Trust → Access → Service credentials → Service Tokens → **Create Service
+Token**, named e.g. `mcp-portal-to-commander`. Copy the Client ID and Client
+Secret now, because the secret is shown only once. Note the expiry date too
+(a year by default). When the token expires, the portal can no longer reach
+Commander.
+
+`cf zero-trust access service-tokens list` shows its name and `expires_at`.
+
+### 4. Access: lock the origin hostname
+
+As soon as step 2 is done, the origin hostname is public, guarded only by the
+bearer token. Put an Access application in front of it. Under Zero Trust →
+Access → Applications → **Add an application** → **Self-hosted**, on
+`commander-mcp.example.com`, add two policies:
+
+| Policy | Action | Include |
+|---|---|---|
+| Email login | Allow | your email |
+| MCP portal service auth | **Service Auth** | the service token from step 3 |
+
+The Service Auth policy is what lets the portal through. Without it the portal
+gets the Access login page instead of Commander. The Allow policy lets you
+open the origin in a browser to test it.
+
+Check it: `curl -si https://commander-mcp.example.com/mcp` should now answer
+with a redirect to the Cloudflare login, not with Commander's 401.
+
+### 5. Access: add Commander as an MCP server
+
+Zero Trust → Access → AI controls → MCP Portals → **MCP servers** → **Add
+MCP server**:
+
+- **Name and id:** e.g. `commander`. The portal prefixes tool names with it,
+  so `overview` appears as `commander_overview`.
+- **HTTP URL:** `https://commander-mcp.example.com/mcp`.
+- **Authentication:** **bearer**, sending three headers on every request:
+
+  | Header | Value |
+  |---|---|
+  | `Authorization` | `Bearer <[mcp] token>` |
+  | `CF-Access-Client-Id` | the service token's Client ID |
+  | `CF-Access-Client-Secret` | the service token's Client Secret |
+
+  The first is for Commander, the other two for the origin's Access app.
+- **Access policy:** Allow, include your email.
+
+Save it. The portal connects and syncs the tool list: 6 tools at
+`access = "read"`, 10 at `"write"`. If it shows none or reports an error, the
+portal could not reach Commander (see [Troubleshooting](#troubleshooting)).
+
+The CLI form sends all three headers as one JSON object:
+
+```sh
+cf mcp servers create --id commander --name commander \
+  --hostname https://commander-mcp.example.com/mcp \
+  --auth-type bearer \
+  --auth-credentials '{"headers":{"Authorization":"Bearer <[mcp] token>","CF-Access-Client-Id":"<client id>","CF-Access-Client-Secret":"<client secret>"}}'
+```
+
+A plain string in `--auth-credentials` is sent as `Authorization: Bearer
+<string>`, which is enough without step 4's Access app. A server's
+authentication type cannot be changed after it is created: if you created one
+as `unauthenticated` or `oauth`, delete it and create it again. To change
+credentials, update them with `cf mcp servers update`.
+`cf mcp servers read commander` should show `"auth_type": "bearer"`,
+`"authentication_status": "connected"` and `"status": "ready"`. The CLI never
+shows the credentials back.
+
+### 6. Access: the MCP portal, which does the OAuth
+
+MCP Portals → **Add server portal**:
+
+- **Custom domain:** e.g. `mcp.example.com`. This is the address Claude
+  connects to, and it must differ from the origin hostname.
+- **Servers:** add `commander`, with **Require user auth** turned **off**
+  (`on_behalf: false`). With it off, the portal uses the server's credentials
+  from step 5 for every user. With it on, it would try to send each user
+  through Commander's own sign-in, and Commander has none.
+- **Access policy:** Allow, include your email. This is the sign-in Claude
+  shows you. Anyone the policy admits can use every tool Commander serves, so
+  keep it to yourself, or to people you would give `[mcp] token` to.
+
+Save it. Creating a portal also creates an Access application for its domain,
+with OAuth turned on: dynamic client registration lets Claude register itself
+as an OAuth client, without a client id set up in advance. Restrict where it
+may send you after sign-in. Edit the portal (**⋯ → Edit → Advanced settings
+→ Allowed redirect URIs**) and add:
+
+- `https://claude.ai/api/mcp/auth_callback`
+- `https://claude.com/api/mcp/auth_callback`
+- any port on `localhost` and the loopback address, for Claude Code, which
+  receives the OAuth callback on a local port.
+
+The portal's Access application should then read like this (in
+`cf zero-trust access applications list`, as `"type": "mcp_portal"`):
+
+```json
+"oauth_configuration": {
+  "enabled": true,
+  "dynamic_client_registration": {
+    "enabled": true,
+    "allowed_uris": [
+      "https://claude.ai/api/mcp/auth_callback",
+      "https://claude.com/api/mcp/auth_callback"
+    ],
+    "allow_any_on_localhost": true,
+    "allow_any_on_loopback": true
+  }
+}
+```
+
+Its session duration (24 hours by default) is how long a sign-in lasts.
+
+### 7. Keep bot protection off the portal
+
+Under the zone's Security → Bots, make sure Bot Fight Mode or a managed
+challenge does not apply to `mcp.example.com`. A challenge page breaks the OAuth
+exchange, because MCP clients cannot solve it.
+
+Check the portal: `curl -si https://mcp.example.com/mcp` should answer **401**
+with a `WWW-Authenticate` header. That header is how a client discovers it has
+to sign in.
+
+### 8. Connect Claude
+
+Both use `https://mcp.example.com/mcp`, the portal, never the origin hostname:
+
+- **claude.ai:** Settings → Connectors → **Add custom connector**. Give the
+  portal URL and leave the OAuth client id and secret empty. Connecting opens the
+  Cloudflare sign-in. The connector belongs to your account, so the phone app
+  has it too.
+- **Claude Code:**
+
+  ```sh
+  claude mcp add --transport http commander https://mcp.example.com/mcp
+  ```
+
+  then run `/mcp` in a session and choose to authenticate. Don't pass
+  `--header`: the portal, not Claude Code, holds the bearer token. (For Claude
+  Code on the LAN, connecting directly with the token, as in
+  [Claude Code](#claude-code), also works and needs no Cloudflare at all.)
+
+Besides Commander's tools, the portal adds its own: `portal_list_servers`,
+`portal_toggle_servers` and `portal_toggle_single_server`.
+
+Claude Code, the claude.ai web connector and voice mode in the Claude phone
+app have all been checked end to end through this setup. How often the portal
+asks you to sign in again has not.
+
+### Rotating credentials
+
+- **`[mcp] token`:** after changing it in `config.toml` (or deleting it so a new
+  one is generated) and restarting, update the `Authorization` header on the
+  portal's `commander` server. Until then, every call returns 401.
+- **The service token:** create a new one before the old one expires, add it
+  to the origin's Service Auth policy, update the two `CF-Access-Client-*`
+  headers, and then revoke the old one.
+
+Clients keep their OAuth sign-in through both rotations.
+
+### The LAN hop is the weak link
+
+Cloudflare Access protects the public hostname, not Commander's port: anything
+on the LAN can connect to `192.168.1.50:7880` directly and bypass Cloudflare
+entirely. There the MCP bearer token is the only gate (every method and path on
+the port is checked against it before anything else runs), and it crosses the
+LAN **in plaintext**, readable by anything that can observe that traffic. So:
 
 - firewall the MCP port to accept connections only from the `cloudflared` host
   (and any LAN machine you run Claude Code on), e.g. with `nftables`/`ufw` on
   Commander's machine;
 - treat the MCP token as a secret, distinct from `[server] token` (the server
-  will not start MCP if they match), and rotate it by deleting it and restarting
-  if you suspect it leaked.
+  will not start MCP if they match), and rotate it as above if you suspect it
+  leaked.
 
-Cloudflare's dashboards and APIs change; treat steps 2, 4 and 5 as the shape of
-the setup rather than click-by-click instructions, and check Cloudflare's own
-documentation for the current way to configure each. That `cloudflared` forwards
-the public hostname as `Host` is its default as observed in this deployment; a
-tunnel configured with an origin `httpHostHeader` override sends that value
-instead, which is then what `allowed_hosts` must contain.
+Cloudflare's dashboards and APIs change. Treat the dashboard paths above as the
+shape of the setup rather than click-by-click instructions, and check
+Cloudflare's own documentation for the current way to configure each step.
 
 The transport is stateless and answers each request with a single JSON response
 (no long-lived event streams), so a proxy's idle-connection timeout does not cut
@@ -341,6 +547,9 @@ it off mid-session.
 | MCP not started: "[mcp] token must differ from [server] token" | Set a different `[mcp] token`, or delete it to have one generated. While MCP is enabled, the settings modal refuses an edit that would cause this. |
 | MCP not started: "[mcp] port must differ from [server] port" | Give `[mcp] port` its own port (the default is 7880). While MCP is enabled, the settings modal refuses an edit that would cause this. |
 | MCP not started: "could not bind …" | Something else holds the MCP port — often another Commander server already running. |
+| Portal lists no Commander tools, or calls fail with an Access login page | The portal cannot get past the origin's Access application: no **Service Auth** policy for its service token, the `CF-Access-Client-*` headers are wrong, or the service token has expired. Create a new token, add it to the policy and update the headers. |
+| Portal's calls return 401 | The portal's `Authorization` header does not hold the current `[mcp] token`, for example after the token changed. |
+| Claude's sign-in fails with a redirect error | The client's callback is not in the portal's **Allowed redirect URIs**. |
 
 In the TUI "MCP not started" is a status message, and the API keeps serving; the
 standalone server prints the same reason and exits.
