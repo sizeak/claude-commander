@@ -740,7 +740,7 @@ mod tests {
             ("one\ntwo", "The title contains a control character"),
             ("esc\x1b[2J", "The title contains a control character"),
             ("evil\u{202E}txt", "U+202E"),
-            ("login\u{200B}fix", "U+200B, an invisible character"),
+            ("login\u{200B}fix", "U+200B, a character that is invisible"),
             ("\u{200E}login", "U+200E"),
         ] {
             let body = serde_json::json!({ "project_path": "/nonexistent/repo", "title": title });

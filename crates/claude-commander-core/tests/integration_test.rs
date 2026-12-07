@@ -2763,3 +2763,66 @@ async fn probing_the_only_session_survives_server_shutdown() {
         assert!(!exists, "probe #{attempt}: a killed session must be absent");
     }
 }
+
+/// Checkout Branch titles its session `fit_title(branch)` and passes the
+/// branch as `base_branch`. A branch name past the title limit is fitted, but
+/// the session must still work on that branch — not fork a new one named
+/// from the fitted title — as it did before titles had a limit.
+#[tokio::test]
+async fn a_checkout_of_a_branch_past_the_title_limit_adopts_that_branch() {
+    use claude_commander_core::api::{CommanderService, CreateSessionOpts};
+    use claude_commander_core::telemetry::FrontendInfo;
+    use claude_commander_protocol::title::MAX_TITLE_CHARS;
+    use claude_commander_viewmodel::title::fit_title;
+
+    if !tmux_available().await {
+        eprintln!("Skipping test: tmux not available");
+        return;
+    }
+
+    let (repo_temp_dir, repo_path) = create_test_repo().await;
+    let branch = format!("fix-{}", "x".repeat(MAX_TITLE_CHARS));
+    run_git(&repo_path, &["branch", &branch]).await;
+
+    let state_temp_dir = TempDir::new().unwrap();
+    let worktrees_dir = TempDir::new().unwrap();
+    let config = Config {
+        worktrees_dir: Some(worktrees_dir.path().to_path_buf()),
+        ..Config::default()
+    };
+    let config_store = create_isolated_config_store(&state_temp_dir, config);
+    let store = create_isolated_store(&state_temp_dir);
+    let manager = SessionManager::new(config_store.clone(), store.clone(), "");
+    let service = CommanderService::new(
+        config_store,
+        store.clone(),
+        FrontendInfo::new("integration-test", "0.0.0"),
+    );
+
+    let session_id = service
+        .create_session(CreateSessionOpts {
+            project_path: repo_path.clone(),
+            title: fit_title(&branch),
+            program: Some("bash".to_string()),
+            initial_prompt: None,
+            effort: None,
+            mode: None,
+            model: None,
+            base_branch: Some(branch.clone()),
+            section: None,
+            stack_parent: None,
+        })
+        .await
+        .unwrap();
+
+    let session_branch = {
+        let state = store.read().await;
+        state.get_session(&session_id).unwrap().branch.clone()
+    };
+    assert_eq!(session_branch, branch);
+
+    let _ = manager.kill_session(&session_id, true).await;
+    drop(repo_temp_dir);
+    drop(state_temp_dir);
+    drop(worktrees_dir);
+}

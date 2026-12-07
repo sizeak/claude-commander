@@ -987,6 +987,11 @@ pub(crate) mod tests {
         let title = title_from_prompt("Fix\u{200B} the\u{202E} login\u{200E}\tbug");
         assert_eq!(title, "Fix the login bug");
         assert_eq!(
+            title_from_prompt("\u{FE0F}\nFix the login bug"),
+            "Fix the login bug",
+            "a line of only joiners has no word to take"
+        );
+        assert_eq!(
             claude_commander_protocol::title::normalize_title(&title).unwrap(),
             title
         );
