@@ -627,12 +627,12 @@ impl RemoteClient {
     // timeout here is ClientError::TimedOut, which it answers with "may
     // still have happened" rather than as a failure to retry.
 
-    /// Create a session (`POST /sessions`). Its title is [`check_title`]d
-    /// first, unless it is a checkout's, which the server fits to the rule
-    /// ([`CreateSessionOpts::is_checkout`]).
+    /// Create a session (`POST /sessions`). Its title is checked first
+    /// ([`CreateSessionOpts::title_rejection`]), as [`check_title`] does for
+    /// a rename.
     pub async fn create_session(&self, opts: CreateSessionOpts) -> ClientResult<SessionId> {
-        if !opts.is_checkout() {
-            check_title(&opts.title)?;
+        if let Some(rejection) = opts.title_rejection() {
+            return Err(ClientError::InvalidRequest(rejection.to_string()));
         }
         let env: CreatedId<SessionId> = self
             .post_json_within(

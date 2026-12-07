@@ -10823,6 +10823,24 @@ async fn a_failed_clone_poll_reports_the_transport_error() {
     }
 }
 
+/// A plain input dialog holding `value`, submitting `action`.
+fn title_input_modal(value: &str, action: InputAction) -> Modal {
+    Modal::Input {
+        title: "T".to_string(),
+        prompt: "P".to_string(),
+        value: value.into(),
+        on_submit: action,
+        existing_branches: None,
+        project_picker: None,
+        program_picker: None,
+        server_picker: None,
+        section_picker: None,
+        focus: super::InputFocus::Name,
+        expanded: false,
+        mask: false,
+    }
+}
+
 /// A title the shared rule refuses is refused while the dialog is still
 /// open — with the rule's sentence, and the typed text kept to fix — rather
 /// than after the create or rename has closed it.
@@ -10846,20 +10864,7 @@ async fn a_refused_title_keeps_the_dialog_open_with_its_text() {
     ];
     for action in actions {
         let mut app = make_test_app();
-        app.ui_state.modal = Modal::Input {
-            title: "T".to_string(),
-            prompt: "P".to_string(),
-            value: long.clone().into(),
-            on_submit: action.clone(),
-            existing_branches: None,
-            project_picker: None,
-            program_picker: None,
-            server_picker: None,
-            section_picker: None,
-            focus: super::InputFocus::Name,
-            expanded: false,
-            mask: false,
-        };
+        app.ui_state.modal = title_input_modal(&long, action.clone());
         app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await;
         match &app.ui_state.modal {
@@ -10886,23 +10891,13 @@ async fn an_unchanged_rename_closes_without_judging_the_title() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
     let mut app = make_test_app();
-    app.ui_state.modal = Modal::Input {
-        title: "T".to_string(),
-        prompt: "P".to_string(),
-        value: long.clone().into(),
-        on_submit: InputAction::RenameSession {
+    app.ui_state.modal = title_input_modal(
+        &long,
+        InputAction::RenameSession {
             session_id: SessionId::new(),
             current: long.clone(),
         },
-        existing_branches: None,
-        project_picker: None,
-        program_picker: None,
-        server_picker: None,
-        section_picker: None,
-        focus: super::InputFocus::Name,
-        expanded: false,
-        mask: false,
-    };
+    );
     app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
         .await;
     assert!(matches!(app.ui_state.modal, Modal::None));

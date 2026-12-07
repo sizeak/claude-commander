@@ -1611,15 +1611,22 @@ pub enum InputAction {
 }
 
 impl InputAction {
-    /// Whether the submitted text is a session's title, held to the shared
-    /// title rule.
-    pub fn names_a_session(&self) -> bool {
-        matches!(
-            self,
-            Self::CreateSession { .. }
-                | Self::CreateStackedSession { .. }
-                | Self::RenameSession { .. }
-        )
+    /// For an action whose text is a session's title, that title judged by
+    /// the shared rule: `Ok(None)` for a rename that changes nothing.
+    pub fn judge_title(
+        &self,
+        typed: &str,
+    ) -> Option<std::result::Result<Option<String>, claude_commander_protocol::title::TitleRejection>>
+    {
+        match self {
+            Self::CreateSession { .. } | Self::CreateStackedSession { .. } => {
+                Some(claude_commander_protocol::title::normalize_title(typed).map(Some))
+            }
+            Self::RenameSession { current, .. } => Some(
+                claude_commander_viewmodel::title::changed_title(current, typed),
+            ),
+            _ => None,
+        }
     }
 }
 

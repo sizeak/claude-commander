@@ -1,9 +1,7 @@
 //! A checkout's session title, fitted to the shared title rule
 //! ([`claude_commander_protocol::title`]) from its branch's name.
 
-use claude_commander_protocol::title::{
-    MAX_TITLE_CHARS, cut_title_text, normalize_title, title_text,
-};
+use claude_commander_protocol::title::{MAX_TITLE_CHARS, cut_title_text, normalize_title};
 
 /// `text` made a title the rule accepts, for a title made from an existing
 /// branch's name — which git does not cap at the title's length (`git
@@ -23,14 +21,13 @@ pub(crate) fn fit_title(text: &str) -> String {
     if normalize_title(text).as_deref() == Ok(text) {
         return text.to_string();
     }
-    let keep = cut_title_text(&title_text(text), MAX_TITLE_CHARS - SUFFIX_CHARS);
+    let keep = cut_title_text(text, MAX_TITLE_CHARS - SUFFIX_CHARS);
     format!("{keep}-{:08x}", fnv1a(text))
 }
 
 /// 32-bit FNV-1a: tiny, and a fixed algorithm, so a name always fits to the
-/// same title — std's `DefaultHasher` is not ("The internal algorithm is not
-/// specified, and so it and its hashes should not be relied upon over
-/// releases", `std::hash::DefaultHasher`'s docs).
+/// same title — unlike std's `DefaultHasher`, whose docs say its algorithm is
+/// unspecified across releases.
 fn fnv1a(text: &str) -> u32 {
     text.bytes().fold(0x811c_9dc5, |hash, byte| {
         (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)

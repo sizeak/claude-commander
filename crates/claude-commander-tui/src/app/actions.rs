@@ -2834,18 +2834,6 @@ impl App {
         });
     }
 
-    /// Whether `value`, a session title typed into a dialog, breaks the shared
-    /// title rule ([`claude_commander_protocol::title::normalize_title`]) — and
-    /// if so, saying why in the status bar. The service enforces the same rule;
-    /// checking here first lets a dialog stay open with the text to fix.
-    pub(super) fn refuse_title(&mut self, value: &str) -> bool {
-        let Err(rejection) = claude_commander_protocol::title::normalize_title(value) else {
-            return false;
-        };
-        self.set_status_message(rejection.to_string(), 3);
-        true
-    }
-
     /// Handle input modal submission. `program` is the command chosen in the
     /// new-session program picker, or `None` for flows without a picker (which
     /// then fall back to the first configured program inside `prepare_session`,

@@ -911,16 +911,19 @@ impl App {
                         let backend = server_picker.as_ref().and_then(|p| p.selected_backend());
                         let value = value.value().to_string();
                         let program = program_picker.as_ref().and_then(|p| p.selected_command());
-                        if let InputAction::RenameSession { current, .. } = &action
-                            && value.trim() == current
-                        {
-                            self.ui_state.modal = Modal::None;
-                            return;
-                        }
-                        // A title the service would refuse is refused here,
-                        // with the dialog — and the typed text — still open.
-                        if action.names_a_session() && self.refuse_title(&value) {
-                            return;
+                        match action.judge_title(&value) {
+                            // A title the service would refuse is refused here,
+                            // with the dialog — and the typed text — still open.
+                            Some(Err(rejection)) => {
+                                self.set_status_message(rejection.to_string(), 3);
+                                return;
+                            }
+                            // A rename that changes nothing.
+                            Some(Ok(None)) => {
+                                self.ui_state.modal = Modal::None;
+                                return;
+                            }
+                            _ => {}
                         }
                         self.ui_state.modal = Modal::None;
                         self.handle_input_submit(action, value, program, backend)

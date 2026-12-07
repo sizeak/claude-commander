@@ -257,6 +257,16 @@ impl CreateSessionOpts {
     pub fn is_checkout(&self) -> bool {
         self.base_branch.as_deref() == Some(self.title.as_str())
     }
+
+    /// Why the server would refuse this create for its title, if it would: a
+    /// title breaking the rule, unless it is a checkout's, which is fitted.
+    /// For a caller checking before it sends, or before other work.
+    pub fn title_rejection(&self) -> Option<crate::title::TitleRejection> {
+        if self.is_checkout() {
+            return None;
+        }
+        crate::title::normalize_title(&self.title).err()
+    }
 }
 
 /// A project (git repository) as returned by the workspace/list endpoints.
@@ -796,6 +806,28 @@ impl ApiErrorBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A create's title is judged by the rule, except a checkout's.
+    #[test]
+    fn a_create_title_is_judged_unless_it_is_a_checkouts() {
+        let opts = |title: &str, base: Option<&str>| CreateSessionOpts {
+            project_path: "/repo".into(),
+            title: title.into(),
+            program: None,
+            initial_prompt: None,
+            effort: None,
+            mode: None,
+            model: None,
+            base_branch: base.map(String::from),
+            section: None,
+            stack_parent: None,
+        };
+        assert!(opts("fix auth", None).title_rejection().is_none());
+        assert!(opts("a\nb", None).title_rejection().is_some());
+        let long = "x".repeat(crate::title::MAX_TITLE_CHARS + 1);
+        assert!(opts(&long, Some(&long)).title_rejection().is_none());
+        assert!(opts(&long, Some("main")).title_rejection().is_some());
+    }
 
     /// The small response envelopes are built by the server and parsed by every
     /// client, so their exact JSON is pinned here — these were ad-hoc `json!`

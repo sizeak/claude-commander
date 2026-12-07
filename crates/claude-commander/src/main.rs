@@ -41,6 +41,11 @@ fn exit_with(exit: claude_commander_core::cli::CliExit) -> ! {
 
 /// Unwrap a session lookup for a one-shot command, exiting on a miss or an
 /// ambiguous query ([`claude_commander_core::cli::session_lookup_exit`]).
+/// Exit the way clap reports a usage error, with `message` as its text.
+fn usage_exit(kind: clap::error::ErrorKind, message: impl std::fmt::Display) -> ! {
+    clap::Error::raw(kind, format!("{message}\n")).exit()
+}
+
 fn session_or_exit<T>(lookup: claude_commander_core::Result<Option<T>>, query: &str) -> Result<T> {
     match claude_commander_core::cli::session_lookup_exit(lookup, query)? {
         Ok(found) => Ok(found),
@@ -668,12 +673,8 @@ async fn main() -> Result<()> {
             };
             // A title the service would refuse is refused before `--workspace`
             // registers anything (the service checks it again).
-            if let Some(rejection) = claude_commander_core::cli::refused_new_session_title(&opts) {
-                clap::Error::raw(
-                    clap::error::ErrorKind::InvalidValue,
-                    format!("{rejection}\n"),
-                )
-                .exit();
+            if let Some(rejection) = opts.title_rejection() {
+                usage_exit(clap::error::ErrorKind::InvalidValue, rejection);
             }
 
             // `--workspace` (clap-bound to `--path`): register the project in that
@@ -690,8 +691,7 @@ async fn main() -> Result<()> {
                 {
                     Ok(id) => id,
                     Err(claude_commander_core::backend::BackendError::InvalidRequest(msg)) => {
-                        clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{msg}\n"))
-                            .exit();
+                        usage_exit(clap::error::ErrorKind::InvalidValue, msg);
                     }
                     Err(e) => return Err(e.into()),
                 };
@@ -718,8 +718,7 @@ async fn main() -> Result<()> {
                 // transport failure — surface it the way clap would, whether it
                 // came from the local backend or a remote server's 400.
                 Err(claude_commander_core::backend::BackendError::InvalidRequest(msg)) => {
-                    clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, format!("{msg}\n"))
-                        .exit();
+                    usage_exit(clap::error::ErrorKind::ArgumentConflict, msg);
                 }
                 Err(e) => return Err(e.into()),
             };
