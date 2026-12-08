@@ -921,16 +921,15 @@ impl App {
                             // A rename that changes nothing is not sent, as the
                             // session editor sends no unchanged title: from a
                             // stale view it would undo another client's rename.
-                            Some(Ok(None)) => {
-                                self.ui_state.modal = Modal::None;
-                                return;
-                            }
-                            Some(Ok(Some(title))) => title,
-                            None => value,
+                            Some(Ok(None)) => None,
+                            Some(Ok(Some(title))) => Some(title),
+                            None => Some(value),
                         };
                         self.ui_state.modal = Modal::None;
-                        self.handle_input_submit(action, value, program, backend)
-                            .await;
+                        if let Some(value) = value {
+                            self.handle_input_submit(action, value, program, backend)
+                                .await;
+                        }
                     }
                 }
             }

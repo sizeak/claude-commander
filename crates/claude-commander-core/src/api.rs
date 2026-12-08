@@ -2748,14 +2748,12 @@ impl CommanderService {
             let (base, pending) = self
                 .store
                 .try_mutate(move |state| {
-                    // A refused title, then a missing session (which a title
-                    // reports itself), before anything is retargeted.
-                    match title {
-                        Some(title) => _ = title.apply(sid, state)?,
-                        None if state.get_session(&sid).is_none() => {
-                            return Err(SessionError::NotFound(sid).into());
-                        }
-                        None => {}
+                    // Errors come before any retarget: a refused title first,
+                    // then a missing session (`apply` reports either).
+                    if let Some(title) = title {
+                        title.apply(sid, state)?;
+                    } else if state.get_session(&sid).is_none() {
+                        return Err(SessionError::NotFound(sid).into());
                     }
                     let base = edit
                         .base
@@ -4439,12 +4437,16 @@ fn remove_partial_clone(dest: &Path) {
     }
 }
 
-/// A title typed for an existing session (a rename, or an edit's), held to
-/// [`changed_title`]'s rule in two halves: judged when made, before the
-/// store's lock is taken (a title can be a whole request body), and compared
-/// under it with the title on disk, which another instance may have changed.
+/// A title typed for an existing session (a rename, or an edit's):
+/// [`changed_title`] split in two, so a change to it must be mirrored here.
+/// Judged when made ([`normalize_title`]), before the store's lock is taken
+/// (a title can be a whole request body), and compared under it with the
+/// title on disk ([`title_unchanged`]), which another instance may have
+/// changed.
 ///
 /// [`changed_title`]: claude_commander_protocol::title::changed_title
+/// [`normalize_title`]: claude_commander_protocol::title::normalize_title
+/// [`title_unchanged`]: claude_commander_protocol::title::title_unchanged
 struct TitleEdit {
     typed: String,
     judged: std::result::Result<String, claude_commander_protocol::title::TitleRejection>,

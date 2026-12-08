@@ -323,6 +323,7 @@ impl App {
                 title,
                 prompt,
                 value,
+                on_submit,
                 existing_branches,
                 project_picker,
                 program_picker,
@@ -345,14 +346,12 @@ impl App {
                         &self.config.branch_prefix,
                         branches,
                     )
-                    // Only through its title, which must meet the rule: a
-                    // name it refuses is a job for Checkout Branch, which the
-                    // service fits a title for.
-                    .map(|b| {
-                        match claude_commander_protocol::title::normalize_title(value.value()) {
-                            Ok(_) => format!("↳ existing branch: {b} — will check out"),
-                            Err(_) => format!("↳ existing branch — use Checkout Branch: {b}"),
-                        }
+                    // New Session checks the branch out only through its title,
+                    // so a name the title rule refuses cannot reach it; Checkout
+                    // Branch can, since the service fits that title.
+                    .map(|b| match on_submit.judge_title(value.value()) {
+                        Some(Err(_)) => format!("↳ existing branch — use Checkout Branch: {b}"),
+                        _ => format!("↳ existing branch: {b} — will check out"),
                     })
                 });
 
