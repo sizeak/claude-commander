@@ -3115,13 +3115,18 @@ fn the_existing_branch_hint_follows_the_title_rule() {
         "x".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS)
     );
     // A name refused for anything but its length is fixed by editing it, so
-    // the hint says why instead.
-    for (name, says) in [
-        ("fix-login", "will check out"),
-        (branch.as_str(), "use Checkout Branch"),
-        ("fix-login\u{200B}", "U+200B"),
+    // the hint says why instead. And under a branch prefix a checkout names
+    // its own branch `prefix/prefix-…`, forking rather than checking this one
+    // out, so Checkout Branch is no advice there either.
+    let prefixed = format!("si/{branch}");
+    for (prefix, name, existing, says) in [
+        ("", "fix-login", "fix-login", "will check out"),
+        ("", branch.as_str(), branch.as_str(), "use Checkout Branch"),
+        ("", "fix-login\u{200B}", "fix-login", "U+200B"),
+        ("si", branch.as_str(), prefixed.as_str(), "too long"),
     ] {
         let mut app = make_test_app();
+        app.config.branch_prefix = prefix.into();
         let mut modal = input_modal(
             name,
             InputAction::CreateSession {
@@ -3134,12 +3139,16 @@ fn the_existing_branch_hint_follows_the_title_rule() {
             existing_branches, ..
         } = &mut modal
         {
-            *existing_branches = Some(vec!["fix-login".into(), branch.clone()]);
+            *existing_branches = Some(vec![existing.into()]);
         }
         app.ui_state.modal = modal;
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
         terminal.draw(|f| app.render(f)).unwrap();
-        assert!(buffer_text(&terminal).contains(says), "{name}: {says}");
+        let text = buffer_text(&terminal);
+        assert!(text.contains(says), "{prefix:?} {name}: {says}");
+        if !prefix.is_empty() {
+            assert!(!text.contains("Checkout Branch"), "{prefix:?} {name}");
+        }
     }
 }
 

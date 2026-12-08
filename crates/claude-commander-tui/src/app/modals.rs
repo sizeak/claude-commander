@@ -348,11 +348,18 @@ impl App {
                         branches,
                     )
                     // New Session checks the branch out only through its title,
-                    // so a name too long for one cannot reach it; Checkout
-                    // Branch can, since the service fits that title. A name
-                    // refused for anything else is fixed by editing it.
+                    // so a name too long for one cannot reach it. Checkout
+                    // Branch can, since the service fits that title — but
+                    // only when it names its branch as the branch itself (no
+                    // prefix to add, nothing to sanitize). Any other refusal
+                    // is said, to fix by editing.
                     .map(|b| match on_submit.judge_title(value.value()) {
-                        Some(Err(TitleRejection::TooLong { .. })) => {
+                        Some(Err(TitleRejection::TooLong { .. }))
+                            if claude_commander_core::session::candidate_branch_name(
+                                b,
+                                &self.config.branch_prefix,
+                            ) == b =>
+                        {
                             format!("↳ existing branch — use Checkout Branch: {b}")
                         }
                         Some(Err(rejection)) => format!("↳ {rejection}"),
