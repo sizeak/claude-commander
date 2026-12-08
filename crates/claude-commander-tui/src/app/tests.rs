@@ -3102,10 +3102,11 @@ fn keybindings_settings_state(app: &App, search: Option<&str>) -> crate::app::Se
 }
 
 /// New Session names an existing branch only through its title, and a title
-/// the rule refuses never reaches the service — so for such a branch the
-/// hint points to Checkout Branch rather than promising a checkout.
+/// the rule refuses never reaches the service — so the existing-branch hint
+/// promises a checkout only for a title the rule accepts: a name too long
+/// for one is pointed at Checkout Branch, any other refusal is said.
 #[test]
-fn an_existing_branch_the_title_rule_refuses_is_pointed_at_checkout_branch() {
+fn the_existing_branch_hint_follows_the_title_rule() {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
 
@@ -3113,9 +3114,12 @@ fn an_existing_branch_the_title_rule_refuses_is_pointed_at_checkout_branch() {
         "fix-{}",
         "x".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS)
     );
+    // A name refused for anything but its length is fixed by editing it, so
+    // the hint says why instead.
     for (name, says) in [
         ("fix-login", "will check out"),
         (branch.as_str(), "use Checkout Branch"),
+        ("fix-login\u{200B}", "U+200B"),
     ] {
         let mut app = make_test_app();
         let mut modal = input_modal(
