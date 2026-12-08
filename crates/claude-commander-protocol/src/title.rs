@@ -395,8 +395,6 @@ mod tests {
         assert_eq!(normalize_title("  Login fix ").unwrap(), "Login fix");
     }
 
-    /// A title is one line of display text: no control character at all (a
-    /// newline included), no bidi control, and at most [`MAX_TITLE_CHARS`].
     /// Judging a title is linear in its size, however it is crafted: many
     /// flags and many refused characters once took time in their product,
     /// and a request body can hold megabytes of both.
@@ -420,6 +418,8 @@ mod tests {
         assert!(large < small * 10, "{small:?} then {large:?}");
     }
 
+    /// A title is one line of display text: no control character at all (a
+    /// newline included), no bidi control, and at most [`MAX_TITLE_CHARS`].
     #[test]
     fn titles_refuse_controls_bidi_and_length() {
         // Only controls is still a control, not an empty title.

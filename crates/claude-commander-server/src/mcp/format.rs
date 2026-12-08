@@ -65,11 +65,9 @@ pub fn title_from_prompt(prompt: &str) -> String {
         // A single over-long first word: cut it rather than return nothing.
         title = cut_title_text(&line, TITLE_CHARS);
     }
-    // Trimmed again after the punctuation, so the title said back is the one
-    // the session is created with ("Fix it ." is "Fix it").
-    let title = title
-        .trim_end_matches(|c: char| c.is_ascii_punctuation())
-        .trim_end();
+    // Spaces go with the punctuation, so the title said back is the one the
+    // session is created with ("Fix it ." is "Fix it").
+    let title = title.trim_end_matches(|c: char| c.is_ascii_punctuation() || c == ' ');
     if title.chars().any(char::is_alphanumeric) {
         title.to_string()
     } else {
@@ -982,6 +980,7 @@ pub(crate) mod tests {
         }
         assert_eq!(title_from_prompt("Fix it?"), "Fix it");
         assert_eq!(title_from_prompt("Fix it ."), "Fix it");
+        assert_eq!(title_from_prompt("Fix it . ."), "Fix it");
     }
 
     /// A prompt may carry characters the title rule refuses (only a line's
