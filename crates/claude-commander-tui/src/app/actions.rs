@@ -33,13 +33,23 @@ pub(super) async fn delete_sessions_in_sequence(
     tx: tokio::sync::mpsc::Sender<AppEvent>,
 ) {
     for (backend, sid) in deletes {
-        if let Err(e) = backend.delete_session(sid).await {
-            let _ = tx
-                .send(AppEvent::StateUpdate(StateUpdate::Error {
-                    message: format!("Failed to delete session: {e}"),
-                }))
-                .await;
-        }
+        report_failure(&tx, "delete session", backend.delete_session(sid).await).await;
+    }
+}
+
+/// Report a spawned mutation's failure, if it failed, as "Failed to {what}":
+/// its dialog has closed, so this is the only word the user gets.
+async fn report_failure<T>(
+    tx: &tokio::sync::mpsc::Sender<AppEvent>,
+    what: &str,
+    result: std::result::Result<T, impl std::fmt::Display>,
+) {
+    if let Err(e) = result {
+        let _ = tx
+            .send(AppEvent::StateUpdate(StateUpdate::Error {
+                message: format!("Failed to {what}: {e}"),
+            }))
+            .await;
     }
 }
 
@@ -1865,13 +1875,8 @@ impl App {
         let backend = self.backend_arc(self.backend_of_session(session_id));
         let tx = self.event_loop.sender();
         tokio::spawn(async move {
-            if let Err(e) = backend.delete_session(session_id).await {
-                let _ = tx
-                    .send(AppEvent::StateUpdate(StateUpdate::Error {
-                        message: format!("Failed to delete session: {e}"),
-                    }))
-                    .await;
-            }
+            let result = backend.delete_session(session_id).await;
+            report_failure(&tx, "delete session", result).await;
         });
     }
 
@@ -2947,13 +2952,8 @@ impl App {
                     // Judged by `judge_title` already, but the backend can
                     // still refuse: a missing session, a transport failure,
                     // or a remote whose title rule differs from this one.
-                    if let Err(e) = backend.rename_session(session_id, value).await {
-                        let _ = tx
-                            .send(AppEvent::StateUpdate(StateUpdate::Error {
-                                message: format!("Failed to rename session: {e}"),
-                            }))
-                            .await;
-                    }
+                    let result = backend.rename_session(session_id, value).await;
+                    report_failure(&tx, "rename session", result).await;
                     let _ = tx
                         .send(AppEvent::StateUpdate(StateUpdate::SessionMutationApplied {
                             backend_id: backend_id.0,
@@ -3240,13 +3240,8 @@ impl App {
                 let backend = self.backend_arc(backend_id);
                 let tx = self.event_loop.sender();
                 tokio::spawn(async move {
-                    if let Err(e) = backend.remove_project(project_id).await {
-                        let _ = tx
-                            .send(AppEvent::StateUpdate(StateUpdate::Error {
-                                message: format!("Failed to remove project: {e}"),
-                            }))
-                            .await;
-                    }
+                    let result = backend.remove_project(project_id).await;
+                    report_failure(&tx, "remove project", result).await;
                 });
             }
             ConfirmAction::AddRemoteServerAnyway { server } => {

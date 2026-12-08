@@ -12,9 +12,10 @@ use claude_commander_protocol::title::{MAX_TITLE_CHARS, cut_title_text, normaliz
 ///
 /// A name the rule accepts is returned as it accepts it: trimmed, its spaces
 /// made plain ones. Otherwise the refused characters are dropped, the rest
-/// is cut on a character, and it ends in `-` and eight hex digits of a hash
-/// of the whole of `text`, so two names that differ only past the cut, or
-/// only by a dropped character, still fit to different titles.
+/// is cut on a character (or is `branch`, if nothing the rule allows is
+/// left), and it ends in `-` and eight hex digits of a hash of the whole of
+/// `text`, so two names that differ only past the cut, or only by a dropped
+/// character, still fit to different titles.
 pub(crate) fn fit_title(text: &str) -> String {
     /// `-` and eight hex digits.
     const SUFFIX_CHARS: usize = 9;
