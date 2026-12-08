@@ -345,7 +345,15 @@ impl App {
                         &self.config.branch_prefix,
                         branches,
                     )
-                    .map(|b| format!("↳ existing branch: {} — will check out", b))
+                    // Only through its title, which must meet the rule: a
+                    // name it refuses is a job for Checkout Branch, which the
+                    // service fits a title for.
+                    .map(|b| {
+                        match claude_commander_protocol::title::normalize_title(value.value()) {
+                            Ok(_) => format!("↳ existing branch: {b} — will check out"),
+                            Err(_) => format!("↳ existing branch — use Checkout Branch: {b}"),
+                        }
+                    })
                 });
 
                 // Secret entry (e.g. a bearer token) renders as bullets; the

@@ -918,12 +918,15 @@ impl App {
                                 self.set_status_message(rejection.to_string(), 3);
                                 return;
                             }
+                            // A rename that changes nothing is not sent, as the
+                            // session editor sends no unchanged title: from a
+                            // stale view it would undo another client's rename.
+                            Some(Ok(None)) => {
+                                self.ui_state.modal = Modal::None;
+                                return;
+                            }
                             Some(Ok(Some(title))) => title,
-                            // A title unchanged from when the dialog opened is
-                            // sent as typed, unjudged, for the service to
-                            // compare with the title the session has now; text
-                            // that is no title is passed on as it is.
-                            Some(Ok(None)) | None => value,
+                            None => value,
                         };
                         self.ui_state.modal = Modal::None;
                         self.handle_input_submit(action, value, program, backend)

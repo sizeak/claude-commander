@@ -2950,10 +2950,9 @@ impl App {
                 let backend = self.backend_arc(backend_id);
                 let tx = self.event_loop.sender();
                 tokio::spawn(async move {
-                    // Judged by `judge_title` unless unchanged, but the
-                    // backend can still refuse: a missing session, a
-                    // transport failure, or a remote whose title rule
-                    // differs from this one.
+                    // Judged by `judge_title` already, but the backend can
+                    // still refuse: a missing session, a transport failure,
+                    // or a remote whose title rule differs from this one.
                     let result = backend.rename_session(session_id, value).await;
                     report_failure(&tx, "rename session", result).await;
                     let _ = tx

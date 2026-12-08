@@ -3101,6 +3101,44 @@ fn keybindings_settings_state(app: &App, search: Option<&str>) -> crate::app::Se
     }
 }
 
+/// New Session names an existing branch only through its title, and a title
+/// the rule refuses never reaches the service — so for such a branch the
+/// hint points to Checkout Branch rather than promising a checkout.
+#[test]
+fn an_existing_branch_the_title_rule_refuses_is_pointed_at_checkout_branch() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let branch = format!(
+        "fix-{}",
+        "x".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS)
+    );
+    for (name, says) in [
+        ("fix-login", "will check out"),
+        (branch.as_str(), "use Checkout Branch"),
+    ] {
+        let mut app = make_test_app();
+        let mut modal = input_modal(
+            name,
+            InputAction::CreateSession {
+                project_id: ProjectId::new(),
+                section: None,
+            },
+            false,
+        );
+        if let Modal::Input {
+            existing_branches, ..
+        } = &mut modal
+        {
+            *existing_branches = Some(vec!["fix-login".into(), branch.clone()]);
+        }
+        app.ui_state.modal = modal;
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        assert!(buffer_text(&terminal).contains(says), "{name}: {says}");
+    }
+}
+
 #[test]
 fn render_keybindings_tab_draws_section_headers() {
     use ratatui::Terminal;
@@ -10865,13 +10903,12 @@ async fn a_refused_title_keeps_the_dialog_open_with_its_text() {
     }
 }
 
-/// Renaming to the title a session had when the dialog opened is not judged
-/// here: a session titled before the rule can open Rename and press Enter
-/// without being told its own title is refused. It is still sent, for the
-/// service to compare with the title the session has now — another client
-/// may have renamed it meanwhile.
+/// Renaming to the title a session had when the dialog opened is no change,
+/// so it is neither judged nor sent: a session titled before the rule can
+/// open Rename and press Enter without being told its own title is refused,
+/// and a stale view cannot undo another client's rename.
 #[tokio::test]
-async fn an_unchanged_rename_is_sent_unjudged() {
+async fn an_unchanged_rename_closes_without_sending() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
     let mut app = make_test_app();
@@ -10887,20 +10924,19 @@ async fn an_unchanged_rename_is_sent_unjudged() {
         .await;
     assert!(matches!(app.ui_state.modal, Modal::None));
     assert!(app.ui_state.status_message.is_none());
-    // Sent: the backend answers (this session does not exist) or applies it.
-    loop {
-        let event = tokio::time::timeout(std::time::Duration::from_secs(2), app.event_loop.next())
-            .await
-            .expect("the rename was sent")
-            .expect("the loop is open");
-        if matches!(
-            event,
-            AppEvent::StateUpdate(
-                StateUpdate::Error { .. } | StateUpdate::SessionMutationApplied { .. }
-            )
-        ) {
-            break;
-        }
+    // Not sent: a rename would answer (this session does not exist).
+    while let Ok(Some(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), app.event_loop.next()).await
+    {
+        assert!(
+            !matches!(
+                event,
+                AppEvent::StateUpdate(
+                    StateUpdate::Error { .. } | StateUpdate::SessionMutationApplied { .. }
+                )
+            ),
+            "an unchanged rename was sent"
+        );
     }
 }
 
