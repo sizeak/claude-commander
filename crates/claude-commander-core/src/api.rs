@@ -4437,38 +4437,29 @@ fn remove_partial_clone(dest: &Path) {
     }
 }
 
-/// A title typed for an existing session (a rename, or an edit's):
-/// [`changed_title`] split in two, so a change to it must be mirrored here.
-/// Judged when made ([`normalize_title`]), before the store's lock is taken
-/// (a title can be a whole request body), and compared under it with the
-/// title on disk ([`title_unchanged`]), which another instance may have
-/// changed.
+/// A title typed for an existing session (a rename, or an edit's), judged
+/// before the store's lock is taken ([`TitleChange::new`]) and compared under
+/// it with the title on disk, which another instance may have changed.
 ///
-/// [`changed_title`]: claude_commander_protocol::title::changed_title
-/// [`normalize_title`]: claude_commander_protocol::title::normalize_title
-/// [`title_unchanged`]: claude_commander_protocol::title::title_unchanged
-struct TitleEdit {
-    typed: String,
-    judged: std::result::Result<String, claude_commander_protocol::title::TitleRejection>,
-}
+/// [`TitleChange::new`]: claude_commander_protocol::title::TitleChange::new
+struct TitleEdit(claude_commander_protocol::title::TitleChange);
 
 impl TitleEdit {
     fn new(typed: String) -> Self {
-        let judged = claude_commander_protocol::title::normalize_title(&typed);
-        Self { typed, judged }
+        Self(claude_commander_protocol::title::TitleChange::new(&typed))
     }
 
     /// Set session `id`'s title in `state` unless unchanged: whether it was
     /// set, or why not — a refused title before a missing session.
     fn apply(self, id: SessionId, state: &mut AppState) -> Result<bool> {
         let Some(session) = state.get_session_mut(&id) else {
-            self.judged?;
+            self.0.against(None)?;
             return Err(SessionError::NotFound(id).into());
         };
-        if claude_commander_protocol::title::title_unchanged(&session.title, &self.typed) {
+        let Some(title) = self.0.against(Some(&session.title))? else {
             return Ok(false);
-        }
-        session.title = self.judged?;
+        };
+        session.title = title;
         Ok(true)
     }
 }

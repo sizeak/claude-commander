@@ -207,17 +207,40 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
 /// is not judged again — so a session titled before the rule can still be
 /// saved — else the title by [`normalize_title`], or why it is refused.
 pub fn changed_title(current: Option<&str>, typed: &str) -> Result<Option<String>, TitleRejection> {
-    if current.is_some_and(|current| title_unchanged(current, typed)) {
-        return Ok(None);
-    }
-    normalize_title(typed).map(Some)
+    TitleChange::new(typed).against(current)
 }
 
-/// Whether `typed` is the title `current` already is: typed back as it is,
-/// or trimmed. Any other difference — tidying a title stored before the
-/// rule, say — is a new title.
-pub fn title_unchanged(current: &str, typed: &str) -> bool {
-    typed == current || plain_spaced(typed).trim() == current
+/// [`changed_title`] in two steps, for a caller that must judge a title
+/// before it can read the current one: [`new`](Self::new) does the work over
+/// the typed text — a title can be a whole request body — and
+/// [`against`](Self::against) only compares strings, so it can run under a
+/// lock (core judges first, then compares with the title on disk).
+#[derive(Debug, Clone)]
+pub struct TitleChange {
+    typed: String,
+    trimmed: String,
+    judged: Result<String, TitleRejection>,
+}
+
+impl TitleChange {
+    pub fn new(typed: &str) -> Self {
+        Self {
+            typed: typed.to_string(),
+            trimmed: plain_spaced(typed).trim().to_string(),
+            judged: normalize_title(typed),
+        }
+    }
+
+    /// The title this gives a session titled `current`, as [`changed_title`]
+    /// says. Unchanged is typed back as it is, or trimmed; any other
+    /// difference — tidying a title stored before the rule, say — is a new
+    /// title.
+    pub fn against(self, current: Option<&str>) -> Result<Option<String>, TitleRejection> {
+        if current.is_some_and(|current| self.typed == current || self.trimmed == current) {
+            return Ok(None);
+        }
+        self.judged.map(Some)
+    }
 }
 
 /// `text` with every space made a plain one ([`OTHER_SPACES`]).
