@@ -4446,15 +4446,17 @@ struct TitleEdit(claude_commander_protocol::title::TitleChange);
 
 impl TitleEdit {
     fn new(typed: String) -> Self {
-        Self(claude_commander_protocol::title::TitleChange::new(&typed))
+        Self(claude_commander_protocol::title::TitleChange::new(typed))
     }
 
     /// Set session `id`'s title in `state` unless unchanged: whether it was
     /// set, or why not — a refused title before a missing session.
     fn apply(self, id: SessionId, state: &mut AppState) -> Result<bool> {
         let Some(session) = state.get_session_mut(&id) else {
-            self.0.against(None)?;
-            return Err(SessionError::NotFound(id).into());
+            return Err(match self.0.rejection() {
+                Some(rejection) => SessionError::InvalidTitle(rejection).into(),
+                None => SessionError::NotFound(id).into(),
+            });
         };
         let Some(title) = self.0.against(Some(&session.title))? else {
             return Ok(false);

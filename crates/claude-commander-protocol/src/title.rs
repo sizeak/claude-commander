@@ -82,10 +82,9 @@ static FLAG_TAGS: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid regex")
 });
 
-/// Nothing but joiners (and spaces between them): allowed characters, but
-/// nothing to read.
+/// A word of nothing but joiners: allowed characters, but nothing to read.
 static ONLY_JOINERS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(&format!(r"\A[ {JOINERS}]*\z")).expect("valid regex"));
+    LazyLock::new(|| Regex::new(&format!(r"\A[{JOINERS}]*\z")).expect("valid regex"));
 
 /// Why a session title was refused. Its `Display` is a sentence to say back
 /// to the sender.
@@ -100,7 +99,8 @@ pub enum TitleRejection {
     /// title is one line.
     ControlCharacter,
     /// Any other character outside the allow-list (`REFUSED`): invisible,
-    /// or one that changes how the text around it is displayed.
+    /// or one that changes how the text around it is displayed. Or the first
+    /// of a word of nothing but joiners, which is an invisible word.
     Invisible { code: u32 },
 }
 
@@ -220,21 +220,33 @@ pub fn changed_title(current: Option<&str>, typed: &str) -> Result<Option<String
 /// before it can read the current one: [`new`](Self::new) does the work over
 /// the typed text — a title can be a whole request body — and
 /// [`against`](Self::against) only compares strings, so it can run under a
-/// lock (core judges first, then compares with the title on disk).
+/// lock.
 #[derive(Debug, Clone)]
 pub struct TitleChange {
     typed: String,
-    trimmed: String,
     judged: Result<String, TitleRejection>,
+    /// The typed title trimmed, its spaces made plain ones — which a judged
+    /// title already is, so kept only for a refused one.
+    refused_trimmed: Option<String>,
 }
 
 impl TitleChange {
-    pub fn new(typed: &str) -> Self {
+    pub fn new(typed: impl Into<String>) -> Self {
+        let typed = typed.into();
+        let judged = normalize_title(&typed);
+        let refused_trimmed = judged
+            .is_err()
+            .then(|| plain_spaced(&typed).trim().to_string());
         Self {
-            typed: typed.to_string(),
-            trimmed: plain_spaced(typed).trim().to_string(),
-            judged: normalize_title(typed),
+            typed,
+            judged,
+            refused_trimmed,
         }
+    }
+
+    /// Why the typed title is refused as a new one, if it is.
+    pub fn rejection(&self) -> Option<TitleRejection> {
+        self.judged.as_ref().err().copied()
     }
 
     /// The title this gives a session titled `current`, as [`changed_title`]
@@ -242,7 +254,12 @@ impl TitleChange {
     /// difference — tidying a title stored before the rule, say — is a new
     /// title.
     pub fn against(self, current: Option<&str>) -> Result<Option<String>, TitleRejection> {
-        if current.is_some_and(|current| self.typed == current || self.trimmed == current) {
+        let trimmed = self
+            .judged
+            .as_deref()
+            .ok()
+            .or(self.refused_trimmed.as_deref());
+        if current.is_some_and(|current| self.typed == current || trimmed == Some(current)) {
             return Ok(None);
         }
         self.judged.map(Some)
