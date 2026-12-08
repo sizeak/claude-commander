@@ -22,6 +22,8 @@ pub(crate) fn fit_title(text: &str) -> String {
         return title;
     }
     let keep = cut_title_text(text, MAX_TITLE_CHARS - SUFFIX_CHARS);
+    // A name of nothing the rule allows still gets a word to read.
+    let keep = if keep.is_empty() { "branch" } else { &keep };
     format!("{keep}-{:08x}", fnv1a(text))
 }
 
@@ -57,6 +59,15 @@ mod tests {
     fn a_name_the_rule_accepts_once_spaced_is_not_hashed() {
         assert_eq!(fit_title("fix\u{A0}login"), "fix login");
         assert_eq!(fit_title("fix-login"), "fix-login");
+    }
+
+    /// git accepts a branch named only by a zero-width space; its title is
+    /// still something to read, not a bare hash.
+    #[test]
+    fn a_name_of_nothing_the_rule_allows_still_has_a_word() {
+        let fitted = fit_title("\u{200B}");
+        assert!(fitted.starts_with("branch-"), "{fitted}");
+        assert_eq!(normalize_title(&fitted).unwrap(), fitted);
     }
 
     /// Two names that differ only past the limit still fit to different

@@ -10887,6 +10887,38 @@ async fn an_unchanged_rename_closes_without_judging_the_title() {
     assert!(app.ui_state.status_message.is_none());
 }
 
+/// A rename the backend refuses — here, of a session that is gone — is
+/// reported, not dropped: the dialog has closed, so this is the only word.
+#[tokio::test]
+async fn a_failed_rename_is_reported() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = make_test_app();
+    app.ui_state.modal = input_modal(
+        "new title",
+        InputAction::RenameSession {
+            session_id: SessionId::new(),
+            current: "old title".into(),
+        },
+        false,
+    );
+    app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    let message = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), app.event_loop.next())
+            .await
+            .expect("an event")
+            .expect("the loop is open");
+        match event {
+            AppEvent::StateUpdate(StateUpdate::Error { message }) => break message,
+            AppEvent::StateUpdate(StateUpdate::SessionMutationApplied { .. }) => {
+                panic!("the rename's failure was not reported")
+            }
+            _ => {}
+        }
+    };
+    assert!(message.starts_with("Failed to rename session"), "{message}");
+}
+
 #[tokio::test]
 async fn ctrl_r_refetches_the_repo_list_but_plain_r_types_into_the_filter() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

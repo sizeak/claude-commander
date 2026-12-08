@@ -401,21 +401,17 @@ mod tests {
     #[test]
     fn a_crafted_title_is_judged_in_linear_time() {
         let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
-        let judge = |n: usize| {
-            let raw = format!("{}{}", england.repeat(n), "\u{200B}".repeat(n));
-            let started = std::time::Instant::now();
-            assert_eq!(
-                normalize_title(&raw),
-                Err(TitleRejection::Invisible { code: 0x200B })
-            );
-            started.elapsed()
-        };
-        // Four times the size: about four times the time if linear, sixteen
-        // if quadratic. The slower of two small runs, against the faster of
-        // two large ones, so noise favours neither.
-        let small = judge(2_500).max(judge(2_500));
-        let large = judge(10_000).min(judge(10_000));
-        assert!(large < small * 10, "{small:?} then {large:?}");
+        let raw = format!("{}{}", england.repeat(20_000), "\u{200B}".repeat(20_000));
+        let started = std::time::Instant::now();
+        assert_eq!(
+            normalize_title(&raw),
+            Err(TitleRejection::Invisible { code: 0x200B })
+        );
+        // A bound far from both: in a debug build this takes about a second
+        // linear, and took 28 quadratic — so a loaded runner has room, and
+        // the old cost still fails.
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     }
 
     /// A title is one line of display text: no control character at all (a
