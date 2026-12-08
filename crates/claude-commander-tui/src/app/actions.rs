@@ -1336,12 +1336,12 @@ impl App {
 
         // Use the branch name as the session title. This keeps
         // `display_branch` from rendering a redundant `[branch]` annotation
-        // in the list (it short-circuits on exact title == branch match —
-        // except for a name the service fits, whose title then differs)
+        // in the list (it short-circuits on exact title == branch match)
         // and the worktree directory still comes out sensibly because
         // `sanitize_name` handles slashes and special chars. A name the title
         // rule would refuse is fitted to it by the service, which recognises
-        // a title equal to `base_branch`.
+        // a title equal to `base_branch` (so that row does show the
+        // annotation).
         self.spawn_create_session(
             backend_id,
             claude_commander_core::api::CreateSessionOpts {
@@ -2950,9 +2950,10 @@ impl App {
                 let backend = self.backend_arc(backend_id);
                 let tx = self.event_loop.sender();
                 tokio::spawn(async move {
-                    // Judged by `judge_title` already, but the backend can
-                    // still refuse: a missing session, a transport failure,
-                    // or a remote whose title rule differs from this one.
+                    // Judged by `judge_title` unless unchanged, but the
+                    // backend can still refuse: a missing session, a
+                    // transport failure, or a remote whose title rule
+                    // differs from this one.
                     let result = backend.rename_session(session_id, value).await;
                     report_failure(&tx, "rename session", result).await;
                     let _ = tx

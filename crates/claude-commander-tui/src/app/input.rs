@@ -918,10 +918,11 @@ impl App {
                                 self.set_status_message(rejection.to_string(), 3);
                                 return;
                             }
-                            // Unchanged from when the dialog opened: sent as
-                            // typed, unjudged, for the service to compare with
-                            // the title the session has now.
                             Some(Ok(Some(title))) => title,
+                            // A title unchanged from when the dialog opened is
+                            // sent as typed, unjudged, for the service to
+                            // compare with the title the session has now; text
+                            // that is no title is passed on as it is.
                             Some(Ok(None)) | None => value,
                         };
                         self.ui_state.modal = Modal::None;
