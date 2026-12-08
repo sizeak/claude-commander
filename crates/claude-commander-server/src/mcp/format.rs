@@ -67,10 +67,19 @@ pub fn title_from_prompt(prompt: &str) -> String {
         title = cut_title_text(&line, TITLE_CHARS);
     }
     // Spaces go with the punctuation, so the title said back is the one the
-    // session is created with ("Fix it ." is "Fix it").
-    let title = title.trim_end_matches(|c: char| c.is_ascii_punctuation() || c == ' ');
+    // session is created with ("Fix it ." is "Fix it"). That can leave a word
+    // of nothing but joiners, which `title_text` drops — and which may in
+    // turn leave punctuation: until neither changes it.
+    loop {
+        let trimmed = title.trim_end_matches(|c: char| c.is_ascii_punctuation() || c == ' ');
+        let cleaned = title_text(trimmed);
+        if cleaned == title {
+            break;
+        }
+        title = cleaned;
+    }
     if title.chars().any(char::is_alphanumeric) {
-        title.to_string()
+        title
     } else {
         // Nothing but punctuation: no name to say back or to branch from.
         DEFAULT_TITLE.to_string()
@@ -982,6 +991,14 @@ pub(crate) mod tests {
         assert_eq!(title_from_prompt("Fix it?"), "Fix it");
         assert_eq!(title_from_prompt("Fix it ."), "Fix it");
         assert_eq!(title_from_prompt("Fix it . ."), "Fix it");
+        // Stripping the punctuation can leave a word of nothing but joiners,
+        // which the title rule refuses: it goes too.
+        let title = title_from_prompt("Fix \u{200D}.");
+        assert_eq!(title, "Fix");
+        assert_eq!(
+            claude_commander_protocol::title::normalize_title(&title).unwrap(),
+            title
+        );
     }
 
     /// A prompt may carry characters the title rule refuses (only a line's
