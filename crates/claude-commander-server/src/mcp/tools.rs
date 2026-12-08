@@ -110,8 +110,10 @@ pub struct CreateSessionArgs {
     pub project: String,
     /// What the new session's agent should do: its first prompt.
     pub prompt: String,
-    /// A short title for the session: one line, at most 100 characters. When
-    /// omitted, the first words of the prompt are used.
+    /// A short title for the session: one line of visible text, at most 100
+    /// characters, with no control, bidi or other invisible character (such
+    /// as a zero-width space). When omitted, or nothing in it is visible, the
+    /// first words of the prompt are used.
     #[serde(default)]
     pub title: Option<String>,
     /// The remote server to start it on, by name. Omit it for this machine.

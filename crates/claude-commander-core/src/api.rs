@@ -2680,39 +2680,19 @@ impl CommanderService {
         Ok(compute_branch_diff(&worktree_path, &main_branch).await)
     }
 
-    /// The title `typed` gives session `id`, by
-    /// [`changed_title`](claude_commander_protocol::title::changed_title):
-    /// `None` when it is the title the session already has. A refused title
-    /// is reported before a missing session, judged as a new one.
-    async fn title_change(&self, id: &SessionId, typed: &str) -> Result<Option<String>> {
-        // Judged after the lock is released: a title can be a whole request
-        // body, and the store's writers should not wait on reading it.
-        let current = self
-            .store
-            .read()
-            .await
-            .get_session(id)
-            .map(|s| s.title.clone());
-        let title = claude_commander_protocol::title::changed_title(current.as_deref(), typed)?;
-        current.ok_or(SessionError::NotFound(*id))?;
-        Ok(title)
-    }
-
     /// Rename a session's title, held to the shared title rule
-    /// ([`title_change`](Self::title_change)).
+    /// ([`TitleEdit`]).
     pub async fn rename_session(&self, id: &SessionId, title: impl Into<String>) -> Result<()> {
-        let Some(title) = self.title_change(id, &title.into()).await? else {
-            return Ok(());
-        };
-        self.telemetry.feature("session.rename");
+        let title = TitleEdit::new(title.into());
         let id = *id;
-        self.store
-            .mutate(move |state| {
-                if let Some(s) = state.get_session_mut(&id) {
-                    s.title = title;
-                }
-            })
-            .await
+        let renamed = self
+            .store
+            .try_mutate(move |state| title.apply(id, state))
+            .await?;
+        if renamed {
+            self.telemetry.feature("session.rename");
+        }
+        Ok(())
     }
 
     /// Change a session's launch program (which agent harness runs) and relaunch
@@ -2753,10 +2733,7 @@ impl CommanderService {
         edit: claude_commander_protocol::api::EditSession,
     ) -> Result<claude_commander_protocol::api::EditSessionOutcome> {
         // A title the session already has is not judged, nor set.
-        let title = match edit.title.as_deref() {
-            Some(typed) => self.title_change(id, typed).await?,
-            None => None,
-        };
+        let title = edit.title.map(TitleEdit::new);
         let program = edit.program.map(|v| v.trim().to_string());
         if program.as_ref().is_some_and(|v| v.is_empty()) {
             return Err(SessionError::InvalidProgram("program cannot be empty".into()).into());
@@ -2773,6 +2750,9 @@ impl CommanderService {
             let (base, pending) = self
                 .store
                 .try_mutate(move |state| {
+                    if let Some(title) = title {
+                        title.apply(sid, state)?;
+                    }
                     if state.get_session(&sid).is_none() {
                         return Err(SessionError::NotFound(sid).into());
                     }
@@ -2787,9 +2767,6 @@ impl CommanderService {
                     let session = state
                         .get_session_mut(&sid)
                         .ok_or(SessionError::NotFound(sid))?;
-                    if let Some(title) = title {
-                        session.title = title;
-                    }
                     if let Some(program) = program {
                         session.pending_program = (program != session.program).then_some(program);
                     }
@@ -4458,6 +4435,42 @@ fn remove_partial_clone(dest: &Path) {
         Ok(()) => debug!("removed partial clone at {}", dest.display()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => warn!("failed to remove partial clone at {}: {e}", dest.display()),
+    }
+}
+
+/// A title typed for an existing session (a rename, or an edit's). Judged by
+/// the shared rule when made, before the store's lock is taken — a title can
+/// be a whole request body, and the store's writers should not wait on
+/// reading it — then applied under the lock, against the title on disk:
+/// another instance sharing `state.json` may have changed it since this
+/// one's cache was read.
+struct TitleEdit {
+    typed: String,
+    judged: std::result::Result<String, claude_commander_protocol::title::TitleRejection>,
+}
+
+impl TitleEdit {
+    fn new(typed: String) -> Self {
+        let judged = claude_commander_protocol::title::normalize_title(&typed);
+        Self { typed, judged }
+    }
+
+    /// Set session `id`'s title in `state`, unless it is the title the session
+    /// already has ([`title_unchanged`]), which is not judged — so a session
+    /// titled before the rule can still be saved. Whether it was set, or why
+    /// not: a refused title before a missing session.
+    ///
+    /// [`title_unchanged`]: claude_commander_protocol::title::title_unchanged
+    fn apply(self, id: SessionId, state: &mut AppState) -> Result<bool> {
+        let Some(session) = state.get_session_mut(&id) else {
+            self.judged?;
+            return Err(SessionError::NotFound(id).into());
+        };
+        if claude_commander_protocol::title::title_unchanged(&session.title, &self.typed) {
+            return Ok(false);
+        }
+        session.title = self.judged?;
+        Ok(true)
     }
 }
 
@@ -7946,6 +7959,45 @@ mod tests {
         let session = state.get_session(&sid).unwrap();
         assert_eq!(session.title, long);
         assert!(session.keep_alive);
+    }
+
+    /// Whether a title is unchanged is decided against the state on disk,
+    /// not this instance's cache: another instance sharing `state.json` may
+    /// have renamed the session, and renaming it back must not be dropped as
+    /// a no-op.
+    #[tokio::test]
+    async fn a_title_set_back_is_not_lost_to_another_instances_rename() {
+        use crate::config::{AppState, store::atomic_write};
+        let dir = tempfile::TempDir::new().unwrap();
+        let svc = service(&dir);
+        let (_pid, sid) = seed_project_session(&svc).await;
+        svc.rename_session(&sid, "A").await.unwrap();
+        let path = svc.store().data_dir().join("state.json");
+        let renamed_elsewhere = || {
+            let mut other = AppState::load_from(&path).unwrap();
+            other.get_session_mut(&sid).unwrap().title = "B".into();
+            atomic_write(&path, &other).unwrap();
+        };
+        let title_on_disk = || {
+            AppState::load_from(&path)
+                .unwrap()
+                .get_session(&sid)
+                .unwrap()
+                .title
+                .clone()
+        };
+
+        renamed_elsewhere();
+        svc.rename_session(&sid, "A").await.unwrap();
+        assert_eq!(title_on_disk(), "A", "rename");
+
+        renamed_elsewhere();
+        let edit = claude_commander_protocol::api::EditSession {
+            title: Some("A".into()),
+            ..Default::default()
+        };
+        svc.edit_session(&sid, edit).await.unwrap();
+        assert_eq!(title_on_disk(), "A", "edit");
     }
 
     #[tokio::test]

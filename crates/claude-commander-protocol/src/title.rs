@@ -207,13 +207,17 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
 /// is not judged again — so a session titled before the rule can still be
 /// saved — else the title by [`normalize_title`], or why it is refused.
 pub fn changed_title(current: Option<&str>, typed: &str) -> Result<Option<String>, TitleRejection> {
-    // Typed back as it is, or trimmed, is unchanged; any other difference —
-    // tidying a title stored before the rule, say — is a new title.
-    let same = |current: &str| typed == current || plain_spaced(typed).trim() == current;
-    if current.is_some_and(same) {
+    if current.is_some_and(|current| title_unchanged(current, typed)) {
         return Ok(None);
     }
     normalize_title(typed).map(Some)
+}
+
+/// Whether `typed` is the title `current` already is: typed back as it is,
+/// or trimmed. Any other difference — tidying a title stored before the
+/// rule, say — is a new title.
+pub fn title_unchanged(current: &str, typed: &str) -> bool {
+    typed == current || plain_spaced(typed).trim() == current
 }
 
 /// `text` with every space made a plain one ([`OTHER_SPACES`]).
