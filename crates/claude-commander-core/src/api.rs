@@ -2680,8 +2680,7 @@ impl CommanderService {
         Ok(compute_branch_diff(&worktree_path, &main_branch).await)
     }
 
-    /// Rename a session's title, held to the shared title rule
-    /// ([`TitleEdit`]).
+    /// Rename a session's title, held to the shared title rule (`TitleEdit`).
     pub async fn rename_session(&self, id: &SessionId, title: impl Into<String>) -> Result<()> {
         let title = TitleEdit::new(title.into());
         let id = *id;
@@ -2732,7 +2731,6 @@ impl CommanderService {
         id: &SessionId,
         edit: claude_commander_protocol::api::EditSession,
     ) -> Result<claude_commander_protocol::api::EditSessionOutcome> {
-        // A title the session already has is not judged, nor set.
         let title = edit.title.map(TitleEdit::new);
         let program = edit.program.map(|v| v.trim().to_string());
         if program.as_ref().is_some_and(|v| v.is_empty()) {
@@ -2750,11 +2748,14 @@ impl CommanderService {
             let (base, pending) = self
                 .store
                 .try_mutate(move |state| {
-                    if let Some(title) = title {
-                        title.apply(sid, state)?;
-                    }
-                    if state.get_session(&sid).is_none() {
-                        return Err(SessionError::NotFound(sid).into());
+                    // A refused title, then a missing session (which a title
+                    // reports itself), before anything is retargeted.
+                    match title {
+                        Some(title) => _ = title.apply(sid, state)?,
+                        None if state.get_session(&sid).is_none() => {
+                            return Err(SessionError::NotFound(sid).into());
+                        }
+                        None => {}
                     }
                     let base = edit
                         .base
@@ -4438,12 +4439,12 @@ fn remove_partial_clone(dest: &Path) {
     }
 }
 
-/// A title typed for an existing session (a rename, or an edit's). Judged by
-/// the shared rule when made, before the store's lock is taken — a title can
-/// be a whole request body, and the store's writers should not wait on
-/// reading it — then applied under the lock, against the title on disk:
-/// another instance sharing `state.json` may have changed it since this
-/// one's cache was read.
+/// A title typed for an existing session (a rename, or an edit's), held to
+/// [`changed_title`]'s rule in two halves: judged when made, before the
+/// store's lock is taken (a title can be a whole request body), and compared
+/// under it with the title on disk, which another instance may have changed.
+///
+/// [`changed_title`]: claude_commander_protocol::title::changed_title
 struct TitleEdit {
     typed: String,
     judged: std::result::Result<String, claude_commander_protocol::title::TitleRejection>,
@@ -4455,12 +4456,8 @@ impl TitleEdit {
         Self { typed, judged }
     }
 
-    /// Set session `id`'s title in `state`, unless it is the title the session
-    /// already has ([`title_unchanged`]), which is not judged — so a session
-    /// titled before the rule can still be saved. Whether it was set, or why
-    /// not: a refused title before a missing session.
-    ///
-    /// [`title_unchanged`]: claude_commander_protocol::title::title_unchanged
+    /// Set session `id`'s title in `state` unless unchanged: whether it was
+    /// set, or why not — a refused title before a missing session.
     fn apply(self, id: SessionId, state: &mut AppState) -> Result<bool> {
         let Some(session) = state.get_session_mut(&id) else {
             self.judged?;
