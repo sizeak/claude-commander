@@ -195,6 +195,12 @@ pub fn normalize_title(raw: &str) -> Result<String, TitleRejection> {
     if let Some(&c) = refused.first() {
         return Err(TitleRejection::Invisible { code: c as u32 });
     }
+    // Joiners are kept for the characters they shape; a word of nothing else
+    // shapes nothing, and would be an invisible word.
+    if let Some(word) = text.split_whitespace().find(|w| ONLY_JOINERS.is_match(w)) {
+        let c = word.chars().next().expect("a word is not empty");
+        return Err(TitleRejection::Invisible { code: c as u32 });
+    }
     let chars = text.chars().count();
     if chars > MAX_TITLE_CHARS {
         return Err(TitleRejection::TooLong { chars });
@@ -363,8 +369,9 @@ mod tests {
     /// left-to-right or right-to-left mark reorders what is displayed. So any
     /// one is refused — except the joiners and variation selectors, which shape
     /// the visible characters beside them (Persian and Indic words, emoji).
-    /// Those are allowed anywhere, so they can still make two titles that look
-    /// the same differ: the price of not judging which neighbours they shape.
+    /// Those are allowed within any word, so they can still make two titles
+    /// that look the same differ: the price of not judging which neighbours
+    /// they shape. A word of nothing but joiners is refused.
     #[test]
     fn titles_refuse_invisible_characters_but_keep_joiners() {
         for (raw, code) in [
@@ -377,6 +384,11 @@ mod tests {
             ("soft\u{00AD}hyphen", 0x00AD),
             ("a\u{3164}", 0x3164),
             ("tag\u{E0041}", 0xE0041),
+            // A word of joiners alone shapes nothing: an invisible word, at
+            // either end or between two.
+            ("\u{200D} fix", 0x200D),
+            ("fix \u{FE0F}", 0xFE0F),
+            ("fix \u{200C} it", 0x200C),
         ] {
             assert_eq!(
                 normalize_title(raw),
