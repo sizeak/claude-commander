@@ -185,10 +185,11 @@ impl App {
             KeyCode::Tab | KeyCode::Down => editor.focus = (editor.focus + 1) % 5,
             KeyCode::BackTab | KeyCode::Up => editor.focus = (editor.focus + 4) % 5,
             KeyCode::Enter => {
-                if editor.name.value().trim().is_empty() || editor.program.value().trim().is_empty()
-                {
+                // The name is the shared editor plan's to judge (`plan`): an
+                // unchanged one is not, so an older blank title still saves.
+                if editor.program.value().trim().is_empty() {
                     self.ui_state.status_message = Some((
-                        "Name and program cannot be empty".into(),
+                        "Program cannot be empty".into(),
                         Instant::now() + Duration::from_secs(4),
                     ));
                 } else if editor.plan().is_ok_and(|p| p.requires_restart) {

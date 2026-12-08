@@ -14706,6 +14706,35 @@ async fn edit_session_prefills_selected_remote_and_confirms_both_restart_choices
     }
 }
 
+/// An unchanged title is not judged (the shared editor plan), so a session
+/// titled before the title rule — even with a blank title, which an older
+/// create allowed — can still have its other settings saved from the TUI.
+#[tokio::test]
+async fn an_editor_saves_settings_under_an_unchanged_blank_title() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let (mut app, sid) = app_with_remote_session().await;
+    app.ui_state.selected_session_id = Some(SessionRef::new(BackendId(1), sid));
+    app.handle_edit_session();
+    let Modal::EditSession(editor) = &mut app.ui_state.modal else {
+        panic!("editor");
+    };
+    editor.model.original.title = String::new();
+    editor.name = "".into();
+    editor.keep_alive = !editor.keep_alive;
+    app.handle_edit_session_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), app.event_loop.next())
+            .await
+            .unwrap_or_else(|_| panic!("not saved: {:?}", app.ui_state.status_message));
+        if let Some(AppEvent::StateUpdate(StateUpdate::SessionMutationApplied { .. })) = event {
+            break;
+        }
+    }
+    let edits = remote_mock(&app, BackendId(1)).session_edits();
+    assert_eq!(edits.len(), 1);
+    assert!(edits[0].1.title.is_none());
+}
+
 #[tokio::test]
 async fn edit_session_program_field_shows_alias_and_cycles_commands() {
     use claude_commander_protocol::api::{CreateOptions, ProgramInfo};

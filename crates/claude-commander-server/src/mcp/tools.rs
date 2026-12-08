@@ -112,8 +112,8 @@ pub struct CreateSessionArgs {
     pub prompt: String,
     /// A short title for the session: one line of visible text, at most 100
     /// characters, with no control, bidi or other invisible character (such
-    /// as a zero-width space). When omitted, or nothing in it is visible, the
-    /// first words of the prompt are used.
+    /// as a zero-width space). When omitted, or it is only whitespace, joiners
+    /// or invisible characters, the first words of the prompt are used.
     #[serde(default)]
     pub title: Option<String>,
     /// The remote server to start it on, by name. Omit it for this machine.

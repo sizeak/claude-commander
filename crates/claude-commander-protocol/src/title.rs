@@ -324,7 +324,9 @@ mod tests {
     }
 
     /// Emoji keep coming: one this build's Unicode tables do not know yet
-    /// (U+1FAC8, Emoji 17) is visible to the sender's phone, so an unassigned
+    /// (U+1FAC8, Emoji 17 — unassigned in regex-syntax 0.8.11's tables, which
+    /// are Unicode 16.0.0: `unicode_tables/general_category.rs`, `UNASSIGNED`
+    /// holds 1FAC7–1FACD) is visible to the sender's phone, so an unassigned
     /// code point is allowed — though not a noncharacter, which never will
     /// be one. A subdivision flag (England's) is spelled in tag characters,
     /// allowed in that shape only.
