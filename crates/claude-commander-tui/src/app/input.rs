@@ -918,13 +918,11 @@ impl App {
                                 self.set_status_message(rejection.to_string(), 3);
                                 return;
                             }
-                            // A rename that changes nothing.
-                            Some(Ok(None)) => {
-                                self.ui_state.modal = Modal::None;
-                                return;
-                            }
+                            // Unchanged from when the dialog opened: sent as
+                            // typed, unjudged, for the service to compare with
+                            // the title the session has now.
                             Some(Ok(Some(title))) => title,
-                            None => value,
+                            Some(Ok(None)) | None => value,
                         };
                         self.ui_state.modal = Modal::None;
                         self.handle_input_submit(action, value, program, backend)

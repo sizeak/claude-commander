@@ -2,6 +2,7 @@ import { type Api, act } from "./api.ts";
 import { byId, closeModal, openModal } from "./dom.ts";
 import type { EditSession, SessionEditorModel, SessionInfo } from "./generated/index.ts";
 import { state } from "./state.ts";
+import { draftTitle } from "./title_field.ts";
 
 export function initSessionEditor(
   a: Api,
@@ -28,7 +29,7 @@ async function submit(): Promise<void> {
       api.planSessionEdit({
         model,
         draft: {
-          title: field("title").value,
+          title: draftTitle(field("title").value, loadedTitle, model.original.title),
           program: select("program").value,
           section: select("section").value || null,
           keep_alive: field("keep-alive").checked,
@@ -97,6 +98,7 @@ export async function openSessionEditor(info: SessionInfo): Promise<void> {
   model = result.value;
   showFields();
   field("title").value = model.original.title;
+  loadedTitle = field("title").value;
   field("keep-alive").checked = model.original.keep_alive;
   select("program").replaceChildren(...model.programs.map((p) => new Option(p.label, p.command)));
   select("program").value = model.original.program;
@@ -119,6 +121,8 @@ let session: SessionInfo | null = null;
 let model: SessionEditorModel | null = null;
 let pending: EditSession | null = null;
 let busy = false;
+/** The title field's text as loaded, which may differ from the stored title. */
+let loadedTitle = "";
 const modal = () => byId("edit-modal");
 const field = (id: string) => byId<HTMLInputElement>(`edit-${id}`);
 const select = (id: string) => byId<HTMLSelectElement>(`edit-${id}`);

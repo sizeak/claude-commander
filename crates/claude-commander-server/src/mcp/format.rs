@@ -42,9 +42,10 @@ const DEFAULT_TITLE: &str = "New session";
 /// spoken back and makes a sensible branch name — or [`DEFAULT_TITLE`] when
 /// that line has no letter or digit.
 pub fn title_from_prompt(prompt: &str) -> String {
-    // Only the characters a title may hold: a prompt is checked for
-    // invisible ones only at a line's start, and the caller gave no title to
-    // be refused over one.
+    // Only the characters a title may hold: a prompt may still carry some a
+    // title refuses (a zero-width space mid-line, say — the prompt rules
+    // check invisible characters only at a line's start), and the caller
+    // gave no title to be refused over one.
     let line = prompt
         .lines()
         .map(title_text)

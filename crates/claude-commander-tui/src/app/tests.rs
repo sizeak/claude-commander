@@ -10865,11 +10865,13 @@ async fn a_refused_title_keeps_the_dialog_open_with_its_text() {
     }
 }
 
-/// Renaming to the title a session already has is no change, so it is not
-/// judged: a session titled before the rule can open Rename and press Enter
-/// without being told its own title is refused.
+/// Renaming to the title a session had when the dialog opened is not judged
+/// here: a session titled before the rule can open Rename and press Enter
+/// without being told its own title is refused. It is still sent, for the
+/// service to compare with the title the session has now — another client
+/// may have renamed it meanwhile.
 #[tokio::test]
-async fn an_unchanged_rename_closes_without_judging_the_title() {
+async fn an_unchanged_rename_is_sent_unjudged() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
     let mut app = make_test_app();
@@ -10885,6 +10887,21 @@ async fn an_unchanged_rename_closes_without_judging_the_title() {
         .await;
     assert!(matches!(app.ui_state.modal, Modal::None));
     assert!(app.ui_state.status_message.is_none());
+    // Sent: the backend answers (this session does not exist) or applies it.
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), app.event_loop.next())
+            .await
+            .expect("the rename was sent")
+            .expect("the loop is open");
+        if matches!(
+            event,
+            AppEvent::StateUpdate(
+                StateUpdate::Error { .. } | StateUpdate::SessionMutationApplied { .. }
+            )
+        ) {
+            break;
+        }
+    }
 }
 
 /// A rename the backend refuses — here, of a session that is gone — is

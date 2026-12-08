@@ -1336,7 +1336,8 @@ impl App {
 
         // Use the branch name as the session title. This keeps
         // `display_branch` from rendering a redundant `[branch]` annotation
-        // in the list (it short-circuits on exact title == branch match)
+        // in the list (it short-circuits on exact title == branch match —
+        // except for a name the service fits, whose title then differs)
         // and the worktree directory still comes out sensibly because
         // `sanitize_name` handles slashes and special chars. A name the title
         // rule would refuse is fitted to it by the service, which recognises
