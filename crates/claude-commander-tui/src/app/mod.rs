@@ -1577,6 +1577,9 @@ pub enum InputAction {
     ScanDirectory,
     RenameSession {
         session_id: SessionId,
+        /// The title the dialog opened with: submitting it unchanged renames
+        /// nothing.
+        current: String,
     },
     /// Step 1 of the add-remote-server flow: the server's display name.
     AddRemoteServerName,
@@ -1603,6 +1606,25 @@ pub enum InputAction {
         backend: BackendId,
         source: claude_commander_protocol::hosting::CloneSource,
     },
+}
+
+impl InputAction {
+    /// For an action whose text is a session's title, that title judged by
+    /// the shared rule: `Ok(None)` for a rename that changes nothing.
+    pub fn judge_title(
+        &self,
+        typed: &str,
+    ) -> Option<std::result::Result<Option<String>, claude_commander_protocol::title::TitleRejection>>
+    {
+        use claude_commander_protocol::title::changed_title;
+        match self {
+            Self::CreateSession { .. } | Self::CreateStackedSession { .. } => {
+                Some(changed_title(None, typed))
+            }
+            Self::RenameSession { current, .. } => Some(changed_title(Some(current), typed)),
+            _ => None,
+        }
+    }
 }
 
 /// Action to perform when confirm modal is confirmed

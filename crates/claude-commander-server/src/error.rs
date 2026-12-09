@@ -119,6 +119,7 @@ impl ApiError {
             | CoreError::Session(SessionError::InvalidEdit(_))
             | CoreError::Session(SessionError::InvalidImage(_))
             | CoreError::Session(SessionError::InvalidMessage(_))
+            | CoreError::Session(SessionError::InvalidTitle(_))
             | CoreError::Session(SessionError::PasteNotAccepted { .. })
             // A message for a session whose program can't take one, like the
             // paste refusal above: nothing about it will change on a retry.

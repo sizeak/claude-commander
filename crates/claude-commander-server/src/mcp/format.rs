@@ -13,6 +13,7 @@ use claude_commander_core::git::UntrackedCoverage;
 use claude_commander_protocol::api::{ProjectInfo, SessionInfo};
 use claude_commander_protocol::pr::{PrState, ReviewDecision};
 use claude_commander_protocol::session::{AgentState, SessionId};
+use claude_commander_protocol::title::{cut_title_text, title_text};
 use claude_commander_viewmodel::activity::Activity;
 use serde_json::{Map, Value, json};
 
@@ -41,9 +42,17 @@ const DEFAULT_TITLE: &str = "New session";
 /// spoken back and makes a sensible branch name — or [`DEFAULT_TITLE`] when
 /// that line has no letter or digit.
 pub fn title_from_prompt(prompt: &str) -> String {
-    let line = prompt.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
+    // Only the characters a title may hold: a prompt may still carry some a
+    // title refuses (a zero-width space mid-line, say — the prompt rules
+    // check invisible characters only at a line's start), and the caller
+    // gave no title to be refused over one.
+    let line = prompt
+        .lines()
+        .map(title_text)
+        .find(|l| !l.is_empty())
+        .unwrap_or_default();
     let mut title = String::new();
-    for word in line.split_whitespace().take(TITLE_WORDS) {
+    for word in line.split(' ').take(TITLE_WORDS) {
         let next = title.chars().count() + usize::from(!title.is_empty()) + word.chars().count();
         if next > TITLE_CHARS {
             break;
@@ -55,11 +64,22 @@ pub fn title_from_prompt(prompt: &str) -> String {
     }
     if title.is_empty() {
         // A single over-long first word: cut it rather than return nothing.
-        title = line.trim().chars().take(TITLE_CHARS).collect();
+        title = cut_title_text(&line, TITLE_CHARS);
     }
-    let title = title.trim_end_matches(|c: char| c.is_ascii_punctuation());
+    // Spaces go with the punctuation, so the title said back is the one the
+    // session is created with ("Fix it ." is "Fix it"). That can leave a word
+    // of nothing but joiners, which `title_text` drops — and which may in
+    // turn leave punctuation: until neither changes it.
+    loop {
+        let trimmed = title.trim_end_matches(|c: char| c.is_ascii_punctuation() || c == ' ');
+        let cleaned = title_text(trimmed);
+        if cleaned == title {
+            break;
+        }
+        title = cleaned;
+    }
     if title.chars().any(char::is_alphanumeric) {
-        title.to_string()
+        title
     } else {
         // Nothing but punctuation: no name to say back or to branch from.
         DEFAULT_TITLE.to_string()
@@ -969,5 +989,40 @@ pub(crate) mod tests {
             assert_eq!(title_from_prompt(prompt), DEFAULT_TITLE, "{prompt:?}");
         }
         assert_eq!(title_from_prompt("Fix it?"), "Fix it");
+        assert_eq!(title_from_prompt("Fix it ."), "Fix it");
+        assert_eq!(title_from_prompt("Fix it . ."), "Fix it");
+        // Stripping the punctuation can leave a word of nothing but joiners,
+        // which the title rule refuses: it goes too.
+        let title = title_from_prompt("Fix \u{200D}.");
+        assert_eq!(title, "Fix");
+        assert_eq!(
+            claude_commander_protocol::title::normalize_title(&title).unwrap(),
+            title
+        );
+    }
+
+    /// A prompt may carry characters the title rule refuses (only a line's
+    /// start is checked for invisible ones), so the title made from it drops
+    /// them rather than failing a create the caller gave no title for.
+    #[test]
+    fn a_title_from_a_prompt_drops_what_the_title_rule_refuses() {
+        let title = title_from_prompt("Fix\u{200B} the\u{202E} login\u{200E}\tbug");
+        assert_eq!(title, "Fix the login bug");
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        let cut = title_from_prompt(&format!("{}{england} release", "a".repeat(48)));
+        assert_eq!(
+            claude_commander_protocol::title::normalize_title(&cut).unwrap(),
+            cut,
+            "a cut through a flag must not leave its tags loose"
+        );
+        assert_eq!(
+            title_from_prompt("\u{FE0F}\nFix the login bug"),
+            "Fix the login bug",
+            "a line of only joiners has no word to take"
+        );
+        assert_eq!(
+            claude_commander_protocol::title::normalize_title(&title).unwrap(),
+            title
+        );
     }
 }

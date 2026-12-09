@@ -1,6 +1,7 @@
 //! Modal rendering: help, input, confirm, error, settings, quick-switch, checkout overlays.
 
 use super::*;
+use claude_commander_protocol::title::TitleRejection;
 
 /// Place the real terminal cursor for a single-line text input whose visible
 /// text starts at `(text_x, text_y)` and spans `text_width` columns. Uses
@@ -323,6 +324,7 @@ impl App {
                 title,
                 prompt,
                 value,
+                on_submit,
                 existing_branches,
                 project_picker,
                 program_picker,
@@ -345,7 +347,24 @@ impl App {
                         &self.config.branch_prefix,
                         branches,
                     )
-                    .map(|b| format!("↳ existing branch: {} — will check out", b))
+                    // New Session checks the branch out only through its title,
+                    // so a name too long for one cannot reach it. Checkout
+                    // Branch can, since the service fits that title — but
+                    // only when it names its branch as the branch itself (no
+                    // prefix to add, nothing to sanitize). Any other refusal
+                    // is said, to fix by editing.
+                    .map(|b| match on_submit.judge_title(value.value()) {
+                        Some(Err(TitleRejection::TooLong { .. }))
+                            if claude_commander_core::session::candidate_branch_name(
+                                b,
+                                &self.config.branch_prefix,
+                            ) == b =>
+                        {
+                            format!("↳ existing branch — use Checkout Branch: {b}")
+                        }
+                        Some(Err(rejection)) => format!("↳ {rejection}"),
+                        _ => format!("↳ existing branch: {b} — will check out"),
+                    })
                 });
 
                 // Secret entry (e.g. a bearer token) renders as bullets; the

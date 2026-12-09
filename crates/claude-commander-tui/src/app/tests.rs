@@ -3095,6 +3095,57 @@ fn keybindings_settings_state(app: &App, search: Option<&str>) -> crate::app::Se
     }
 }
 
+/// New Session names an existing branch only through its title, and a title
+/// the rule refuses never reaches the service — so the existing-branch hint
+/// promises a checkout only for a title the rule accepts: a name too long
+/// for one is pointed at Checkout Branch, any other refusal is said.
+#[test]
+fn the_existing_branch_hint_follows_the_title_rule() {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    let branch = format!(
+        "fix-{}",
+        "x".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS)
+    );
+    // A name refused for anything but its length is fixed by editing it, so
+    // the hint says why instead. And under a branch prefix a checkout names
+    // its own branch `prefix/prefix-…`, forking rather than checking this one
+    // out, so Checkout Branch is no advice there either.
+    let prefixed = format!("si/{branch}");
+    for (prefix, name, existing, says) in [
+        ("", "fix-login", "fix-login", "will check out"),
+        ("", branch.as_str(), branch.as_str(), "use Checkout Branch"),
+        ("", "fix-login\u{200B}", "fix-login", "U+200B"),
+        ("si", branch.as_str(), prefixed.as_str(), "too long"),
+    ] {
+        let mut app = make_test_app();
+        app.config.branch_prefix = prefix.into();
+        let mut modal = input_modal(
+            name,
+            InputAction::CreateSession {
+                project_id: ProjectId::new(),
+                section: None,
+            },
+            false,
+        );
+        if let Modal::Input {
+            existing_branches, ..
+        } = &mut modal
+        {
+            *existing_branches = Some(vec![existing.into()]);
+        }
+        app.ui_state.modal = modal;
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| app.render(f)).unwrap();
+        let text = buffer_text(&terminal);
+        assert!(text.contains(says), "{prefix:?} {name}: {says}");
+        if !prefix.is_empty() {
+            assert!(!text.contains("Checkout Branch"), "{prefix:?} {name}");
+        }
+    }
+}
+
 #[test]
 fn render_keybindings_tab_draws_section_headers() {
     use ratatui::Terminal;
@@ -10733,6 +10784,117 @@ async fn a_failed_clone_poll_reports_the_transport_error() {
     }
 }
 
+/// A title the shared rule refuses is refused while the dialog is still
+/// open — with the rule's sentence, and the typed text kept to fix — rather
+/// than after the create or rename has closed it.
+#[tokio::test]
+async fn a_refused_title_keeps_the_dialog_open_with_its_text() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+    let actions = [
+        InputAction::CreateSession {
+            project_id: ProjectId::new(),
+            section: None,
+        },
+        InputAction::CreateStackedSession {
+            project_id: ProjectId::new(),
+            parent_session_id: SessionId::new(),
+        },
+        InputAction::RenameSession {
+            session_id: SessionId::new(),
+            current: "short".to_string(),
+        },
+    ];
+    for action in actions {
+        let mut app = make_test_app();
+        app.ui_state.modal = input_modal(&long, action.clone(), false);
+        app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await;
+        match &app.ui_state.modal {
+            Modal::Input { value, .. } => assert_eq!(value.value(), long, "{action:?}"),
+            other => panic!("{action:?}: the dialog must stay open, got {other:?}"),
+        }
+        let (message, _) = app
+            .ui_state
+            .status_message
+            .as_ref()
+            .unwrap_or_else(|| panic!("{action:?}: no status message"));
+        assert!(
+            message.contains("The title is too long"),
+            "{action:?}: {message}"
+        );
+    }
+}
+
+/// Renaming to the title a session had when the dialog opened is no change,
+/// so it is neither judged nor sent: a session titled before the rule can
+/// open Rename and press Enter without being told its own title is refused,
+/// and a stale view cannot undo another client's rename.
+#[tokio::test]
+async fn an_unchanged_rename_closes_without_sending() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+    let mut app = make_test_app();
+    app.ui_state.modal = input_modal(
+        &long,
+        InputAction::RenameSession {
+            session_id: SessionId::new(),
+            current: long.clone(),
+        },
+        false,
+    );
+    app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    assert!(matches!(app.ui_state.modal, Modal::None));
+    assert!(app.ui_state.status_message.is_none());
+    // Not sent: a rename would answer (this session does not exist).
+    while let Ok(Some(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(300), app.event_loop.next()).await
+    {
+        assert!(
+            !matches!(
+                event,
+                AppEvent::StateUpdate(
+                    StateUpdate::Error { .. } | StateUpdate::SessionMutationApplied { .. }
+                )
+            ),
+            "an unchanged rename was sent"
+        );
+    }
+}
+
+/// A rename the backend refuses — here, of a session that is gone — is
+/// reported, not dropped: the dialog has closed, so this is the only word.
+#[tokio::test]
+async fn a_failed_rename_is_reported() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = make_test_app();
+    app.ui_state.modal = input_modal(
+        "new title",
+        InputAction::RenameSession {
+            session_id: SessionId::new(),
+            current: "old title".into(),
+        },
+        false,
+    );
+    app.handle_modal_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+        .await;
+    let message = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), app.event_loop.next())
+            .await
+            .expect("an event")
+            .expect("the loop is open");
+        match event {
+            AppEvent::StateUpdate(StateUpdate::Error { message }) => break message,
+            AppEvent::StateUpdate(StateUpdate::SessionMutationApplied { .. }) => {
+                panic!("the rename's failure was not reported")
+            }
+            _ => {}
+        }
+    };
+    assert!(message.starts_with("Failed to rename session"), "{message}");
+}
+
 #[tokio::test]
 async fn ctrl_r_refetches_the_repo_list_but_plain_r_types_into_the_filter() {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -11750,11 +11912,16 @@ fn toast(app: &App) -> String {
 
 /// A plain text prompt (the Add Project flow's), optionally masked.
 fn text_input_modal(value: &str, mask: bool) -> Modal {
+    input_modal(value, InputAction::AddProject, mask)
+}
+
+/// An input dialog holding `value`, submitting `action`.
+fn input_modal(value: &str, action: InputAction, mask: bool) -> Modal {
     Modal::Input {
         title: String::new(),
         prompt: String::new(),
         value: Input::from(value),
-        on_submit: InputAction::AddProject,
+        on_submit: action,
         existing_branches: None,
         project_picker: None,
         program_picker: None,
@@ -14456,6 +14623,35 @@ async fn edit_session_prefills_selected_remote_and_confirms_both_restart_choices
         assert_eq!(edits[0].1.program.as_deref(), Some("codex"));
         assert_eq!(edits[0].1.restart, restart);
     }
+}
+
+/// An unchanged title is not judged (the shared editor plan), so a session
+/// titled before the title rule — even with a blank title, which an older
+/// create allowed — can still have its other settings saved from the TUI.
+#[tokio::test]
+async fn an_editor_saves_settings_under_an_unchanged_blank_title() {
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let (mut app, sid) = app_with_remote_session().await;
+    app.ui_state.selected_session_id = Some(SessionRef::new(BackendId(1), sid));
+    app.handle_edit_session();
+    let Modal::EditSession(editor) = &mut app.ui_state.modal else {
+        panic!("editor");
+    };
+    editor.model.original.title = String::new();
+    editor.name = "".into();
+    editor.keep_alive = !editor.keep_alive;
+    app.handle_edit_session_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(2), app.event_loop.next())
+            .await
+            .unwrap_or_else(|_| panic!("not saved: {:?}", app.ui_state.status_message));
+        if let Some(AppEvent::StateUpdate(StateUpdate::SessionMutationApplied { .. })) = event {
+            break;
+        }
+    }
+    let edits = remote_mock(&app, BackendId(1)).session_edits();
+    assert_eq!(edits.len(), 1);
+    assert!(edits[0].1.title.is_none());
 }
 
 #[tokio::test]

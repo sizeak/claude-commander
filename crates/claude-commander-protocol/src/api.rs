@@ -223,6 +223,9 @@ pub struct ReviewSnapshot {
 #[cfg_attr(feature = "ts", derive(ts_rs::TS))]
 pub struct CreateSessionOpts {
     pub project_path: PathBuf,
+    /// Must meet the session title rule (protocol's `title.rs`), except in a
+    /// checkout: a title equal to `base_branch`, which the server fits to the
+    /// rule (`is_checkout`).
     pub title: String,
     #[serde(default)]
     pub program: Option<String>,
@@ -243,6 +246,27 @@ pub struct CreateSessionOpts {
     /// "new stacked session" flow. Additive; older clients omit it.
     #[serde(default)]
     pub stack_parent: Option<SessionId>,
+}
+
+impl CreateSessionOpts {
+    /// Whether this create checks out an existing branch: titled with the
+    /// branch it names as `base_branch`, as every client's Checkout Branch
+    /// has sent it. A branch name may break the title rule (git allows a
+    /// longer one), so the server fits such a title to the rule rather than
+    /// refusing it, and names the session's branch from the whole base.
+    pub fn is_checkout(&self) -> bool {
+        !self.title.trim().is_empty() && self.base_branch.as_deref() == Some(self.title.as_str())
+    }
+
+    /// Why the server would refuse this create for its title, if it would: a
+    /// title breaking the rule, unless it is a checkout's, which is fitted.
+    /// For a caller checking before it sends, or before other work.
+    pub fn title_rejection(&self) -> Option<crate::title::TitleRejection> {
+        if self.is_checkout() {
+            return None;
+        }
+        crate::title::normalize_title(&self.title).err()
+    }
 }
 
 /// A project (git repository) as returned by the workspace/list endpoints.
@@ -782,6 +806,33 @@ impl ApiErrorBody {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A create's title is judged by the rule, except a checkout's.
+    #[test]
+    fn a_create_title_is_judged_unless_it_is_a_checkouts() {
+        let opts = |title: &str, base: Option<&str>| CreateSessionOpts {
+            project_path: "/repo".into(),
+            title: title.into(),
+            program: None,
+            initial_prompt: None,
+            effort: None,
+            mode: None,
+            model: None,
+            base_branch: base.map(String::from),
+            section: None,
+            stack_parent: None,
+        };
+        assert!(opts("fix auth", None).title_rejection().is_none());
+        assert!(opts("a\nb", None).title_rejection().is_some());
+        let long = "x".repeat(crate::title::MAX_TITLE_CHARS + 1);
+        assert!(opts(&long, Some(&long)).title_rejection().is_none());
+        assert!(opts(&long, Some("main")).title_rejection().is_some());
+        // A blank title is no checkout, even with a blank base to match.
+        for blank in ["", "  "] {
+            assert!(!opts(blank, Some(blank)).is_checkout(), "{blank:?}");
+            assert!(opts(blank, Some(blank)).title_rejection().is_some());
+        }
+    }
 
     /// The small response envelopes are built by the server and parsed by every
     /// client, so their exact JSON is pinned here — these were ad-hoc `json!`

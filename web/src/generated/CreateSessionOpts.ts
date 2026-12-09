@@ -5,7 +5,13 @@ import type { SessionId } from "./SessionId";
  * Options for creating a session (request body for `POST /sessions`). Optional
  * fields default to absent so a minimal `{project_path, title}` body is valid.
  */
-export type CreateSessionOpts = { project_path: string, title: string, program: string | null, initial_prompt: string | null, effort: string | null, mode: string | null, model: string | null, base_branch: string | null, section: string | null, 
+export type CreateSessionOpts = { project_path: string, 
+/**
+ * Must meet the session title rule (protocol's `title.rs`), except in a
+ * checkout: a title equal to `base_branch`, which the server fits to the
+ * rule (`is_checkout`).
+ */
+title: string, program: string | null, initial_prompt: string | null, effort: string | null, mode: string | null, model: string | null, base_branch: string | null, section: string | null, 
 /**
  * Local stack-parent hint: fork this new session's branch from the parent
  * session's branch and inject the PR-base context at launch. Set by the

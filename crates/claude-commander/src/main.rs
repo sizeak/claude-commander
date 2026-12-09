@@ -39,6 +39,11 @@ fn exit_with(exit: claude_commander_core::cli::CliExit) -> ! {
     std::process::exit(exit.code);
 }
 
+/// Exit the way clap reports a usage error, with `message` as its text.
+fn usage_exit(kind: clap::error::ErrorKind, message: impl std::fmt::Display) -> ! {
+    clap::Error::raw(kind, format!("{message}\n")).exit()
+}
+
 /// Unwrap a session lookup for a one-shot command, exiting on a miss or an
 /// ambiguous query ([`claude_commander_core::cli::session_lookup_exit`]).
 fn session_or_exit<T>(lookup: claude_commander_core::Result<Option<T>>, query: &str) -> Result<T> {
@@ -654,6 +659,24 @@ async fn main() -> Result<()> {
                 }
             };
 
+            let opts = claude_commander_core::api::CreateSessionOpts {
+                project_path,
+                title: name,
+                program,
+                initial_prompt,
+                effort,
+                mode,
+                model,
+                base_branch,
+                section,
+                stack_parent: None,
+            };
+            // A title the service would refuse is refused before `--workspace`
+            // registers anything (the service checks it again).
+            if let Some(rejection) = opts.title_rejection() {
+                usage_exit(clap::error::ErrorKind::InvalidValue, rejection);
+            }
+
             // `--workspace` (clap-bound to `--path`): register the project in that
             // workspace first, so `create_session`'s own ensure finds it. An
             // existing project keeps its workspace — say so rather than
@@ -663,13 +686,12 @@ async fn main() -> Result<()> {
                 let tag =
                     claude_commander_core::cli::resolve_new_session_workspace(&snapshot, typed);
                 let id = match backend
-                    .ensure_project(project_path.clone(), tag.clone())
+                    .ensure_project(opts.project_path.clone(), tag.clone())
                     .await
                 {
                     Ok(id) => id,
                     Err(claude_commander_core::backend::BackendError::InvalidRequest(msg)) => {
-                        clap::Error::raw(clap::error::ErrorKind::InvalidValue, format!("{msg}\n"))
-                            .exit();
+                        usage_exit(clap::error::ErrorKind::InvalidValue, msg);
                     }
                     Err(e) => return Err(e.into()),
                 };
@@ -685,31 +707,18 @@ async fn main() -> Result<()> {
             }
 
             match &remote {
-                Some(server) => println!("Creating session '{name}' on remote '{server}'..."),
-                None => println!("Creating session '{name}'..."),
+                Some(server) => {
+                    println!("Creating session '{}' on remote '{server}'...", opts.title)
+                }
+                None => println!("Creating session '{}'...", opts.title),
             }
-            let session_id = match backend
-                .create_session(claude_commander_core::api::CreateSessionOpts {
-                    project_path,
-                    title: name,
-                    program,
-                    initial_prompt,
-                    effort,
-                    mode,
-                    model,
-                    base_branch,
-                    section,
-                    stack_parent: None,
-                })
-                .await
-            {
+            let session_id = match backend.create_session(opts).await {
                 Ok(id) => id,
                 // Bad input (invalid program flags/name) is a usage error, not a
                 // transport failure — surface it the way clap would, whether it
                 // came from the local backend or a remote server's 400.
                 Err(claude_commander_core::backend::BackendError::InvalidRequest(msg)) => {
-                    clap::Error::raw(clap::error::ErrorKind::ArgumentConflict, format!("{msg}\n"))
-                        .exit();
+                    usage_exit(clap::error::ErrorKind::ArgumentConflict, msg);
                 }
                 Err(e) => return Err(e.into()),
             };

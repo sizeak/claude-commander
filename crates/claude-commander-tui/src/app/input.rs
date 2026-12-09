@@ -908,9 +908,25 @@ impl App {
                         let backend = server_picker.as_ref().and_then(|p| p.selected_backend());
                         let value = value.value().to_string();
                         let program = program_picker.as_ref().and_then(|p| p.selected_command());
+                        let value = match action.judge_title(&value) {
+                            // A title the service would refuse is refused here,
+                            // with the dialog — and the typed text — still open.
+                            Some(Err(rejection)) => {
+                                self.set_status_message(rejection.to_string(), 3);
+                                return;
+                            }
+                            // A rename that changes nothing is not sent, as the
+                            // session editor sends no unchanged title: from a
+                            // stale view it would undo another client's rename.
+                            Some(Ok(None)) => None,
+                            Some(Ok(Some(title))) => Some(title),
+                            None => Some(value),
+                        };
                         self.ui_state.modal = Modal::None;
-                        self.handle_input_submit(action, value, program, backend)
-                            .await;
+                        if let Some(value) = value {
+                            self.handle_input_submit(action, value, program, backend)
+                                .await;
+                        }
                     }
                 }
             }

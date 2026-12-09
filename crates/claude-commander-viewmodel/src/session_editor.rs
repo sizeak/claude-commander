@@ -113,12 +113,12 @@ pub fn load_options(model: &mut SessionEditorModel, options: &CreateOptions) {
 
 pub fn plan(
     model: &SessionEditorModel,
-    mut draft: SessionEditorDraft,
+    draft: SessionEditorDraft,
 ) -> Result<SessionEditorPlan, String> {
-    draft.title = draft.title.trim().into();
-    if draft.title.is_empty() {
-        return Err("Session name cannot be empty".into());
-    }
+    // Only a changed title is sent, so only it meets the rule.
+    let title =
+        claude_commander_protocol::title::changed_title(Some(&model.original.title), &draft.title)
+            .map_err(|e| e.to_string())?;
     if !model.programs.iter().any(|p| p.command == draft.program) {
         return Err("Choose a configured or retained program".into());
     }
@@ -138,7 +138,7 @@ pub fn plan(
     let changed_program = draft.program != original.program;
     let requires_restart = changed_program && draft.program != model.live_program;
     let edit = claude_commander_protocol::api::EditSession {
-        title: (draft.title != original.title).then_some(draft.title),
+        title,
         program: changed_program.then_some(draft.program),
         section: (draft.section != original.section).then_some(draft.section),
         keep_alive: (draft.keep_alive != original.keep_alive).then_some(draft.keep_alive),
@@ -250,6 +250,32 @@ mod tests {
         let decoded: claude_commander_protocol::api::EditSession =
             serde_json::from_value(json).unwrap();
         assert_eq!(decoded.section, Some(None));
+    }
+    /// A changed title must meet the shared title rule, so the editor refuses
+    /// one the server would; an unchanged title is not re-judged, so a
+    /// session titled before the rule can still have its other settings saved.
+    #[test]
+    fn a_changed_title_meets_the_title_rule_and_an_unchanged_one_is_kept() {
+        let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+        let model = model(&session(&long), &[], Some("main"), None);
+        let mut draft = model.original.clone();
+        draft.keep_alive = !draft.keep_alive;
+        let edit = plan(&model, draft).unwrap().edit;
+        assert!(edit.title.is_none());
+
+        for (title, says) in [
+            ("  ", "The title is empty"),
+            ("one\ntwo", "control character"),
+            ("a\u{202E}b", "U+202E"),
+        ] {
+            let mut draft = model.original.clone();
+            draft.title = title.into();
+            let err = plan(&model, draft).unwrap_err();
+            assert!(err.contains(says), "{title:?}: {err}");
+        }
+        let mut draft = model.original.clone();
+        draft.title = format!("{long}x");
+        assert!(plan(&model, draft).unwrap_err().contains("too long"));
     }
     #[test]
     fn unknown_pr_base_is_preserved_until_explicit_selection() {

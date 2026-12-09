@@ -617,7 +617,15 @@ impl RemoteClient {
     // timeout here is ClientError::TimedOut, which it answers with "may
     // still have happened" rather than as a failure to retry.
 
+    /// Create a session (`POST /sessions`). Its title is checked first
+    /// ([`CreateSessionOpts::title_rejection`]), so a refused one is a local
+    /// [`ClientError::InvalidRequest`] without a round trip. A rename's or
+    /// edit's is not: a title the session already has is accepted whatever
+    /// it is, and only the server knows that title.
     pub async fn create_session(&self, opts: CreateSessionOpts) -> ClientResult<SessionId> {
+        if let Some(rejection) = opts.title_rejection() {
+            return Err(ClientError::InvalidRequest(rejection.to_string()));
+        }
         let env: CreatedId<SessionId> = self
             .post_json_within(
                 self.endpoint(&["sessions"]),
@@ -656,6 +664,7 @@ impl RemoteClient {
         self.delete_ok(self.session_url(id, &[])).await
     }
 
+    /// Edit a session.
     pub async fn edit_session(
         &self,
         id: SessionId,
@@ -1487,6 +1496,58 @@ mod tests {
             ),
             other => panic!("expected a local InvalidRequest, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_refused_title_is_rejected_without_a_request() {
+        let opts = |title: &str| CreateSessionOpts {
+            project_path: "/repo".into(),
+            title: title.into(),
+            program: None,
+            initial_prompt: None,
+            effort: None,
+            mode: None,
+            model: None,
+            base_branch: None,
+            section: None,
+            stack_parent: None,
+        };
+        let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
+        let client = unreachable_client();
+        let id = SessionId::new();
+        for title in ["  ", "one\ntwo", "a\u{202E}b", "a\u{200B}b", long.as_str()] {
+            let err = client.create_session(opts(title)).await.unwrap_err();
+            assert!(
+                matches!(&err, ClientError::InvalidRequest(m) if m.starts_with("The title")),
+                "{title:?}: expected a local InvalidRequest, got {err:?}"
+            );
+        }
+        // A rename's or edit's goes to the wire whatever it is: it may be the
+        // title the session already has, which the server accepts.
+        let edit = claude_commander_protocol::api::EditSession {
+            title: Some(long.clone()),
+            ..Default::default()
+        };
+        for err in [
+            client.rename_session(id, long.clone()).await.unwrap_err(),
+            client.edit_session(id, edit).await.unwrap_err(),
+        ] {
+            assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
+        }
+        // A plain title goes to the wire (nothing listens, so it fails there).
+        let err = unreachable_client()
+            .create_session(opts("fix auth"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
+        // So does a checkout's (title == base_branch), which the server fits
+        // to the rule rather than refusing.
+        let checkout = CreateSessionOpts {
+            base_branch: Some(long.clone()),
+            ..opts(&long)
+        };
+        let err = client.create_session(checkout).await.unwrap_err();
+        assert!(matches!(err, ClientError::Unavailable { .. }), "{err:?}");
     }
 
     #[tokio::test]

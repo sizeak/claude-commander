@@ -33,13 +33,23 @@ pub(super) async fn delete_sessions_in_sequence(
     tx: tokio::sync::mpsc::Sender<AppEvent>,
 ) {
     for (backend, sid) in deletes {
-        if let Err(e) = backend.delete_session(sid).await {
-            let _ = tx
-                .send(AppEvent::StateUpdate(StateUpdate::Error {
-                    message: format!("Failed to delete session: {e}"),
-                }))
-                .await;
-        }
+        report_failure(&tx, "delete session", backend.delete_session(sid).await).await;
+    }
+}
+
+/// Report a spawned mutation's failure, if it failed, as "Failed to {what}":
+/// its dialog has closed, so this is the only word the user gets.
+async fn report_failure<T>(
+    tx: &tokio::sync::mpsc::Sender<AppEvent>,
+    what: &str,
+    result: std::result::Result<T, impl std::fmt::Display>,
+) {
+    if let Err(e) = result {
+        let _ = tx
+            .send(AppEvent::StateUpdate(StateUpdate::Error {
+                message: format!("Failed to {what}: {e}"),
+            }))
+            .await;
     }
 }
 
@@ -1324,12 +1334,14 @@ impl App {
             return;
         };
 
-        // Use the branch name verbatim as the session title. This keeps
+        // Use the branch name as the session title. This keeps
         // `display_branch` from rendering a redundant `[branch]` annotation
         // in the list (it short-circuits on exact title == branch match)
         // and the worktree directory still comes out sensibly because
-        // `sanitize_name` handles slashes and special chars. `base_branch`
-        // forks the worktree from the existing branch.
+        // `sanitize_name` handles slashes and special chars. A name the title
+        // rule would refuse is fitted to it by the service, which recognises
+        // a title equal to `base_branch` (so that row does show the
+        // annotation).
         self.spawn_create_session(
             backend_id,
             claude_commander_core::api::CreateSessionOpts {
@@ -1864,13 +1876,8 @@ impl App {
         let backend = self.backend_arc(self.backend_of_session(session_id));
         let tx = self.event_loop.sender();
         tokio::spawn(async move {
-            if let Err(e) = backend.delete_session(session_id).await {
-                let _ = tx
-                    .send(AppEvent::StateUpdate(StateUpdate::Error {
-                        message: format!("Failed to delete session: {e}"),
-                    }))
-                    .await;
-            }
+            let result = backend.delete_session(session_id).await;
+            report_failure(&tx, "delete session", result).await;
         });
     }
 
@@ -2791,8 +2798,11 @@ impl App {
         self.ui_state.modal = Modal::Input {
             title: "Rename Session".to_string(),
             prompt: "Enter new session name:".to_string(),
-            value: current_title.into(),
-            on_submit: InputAction::RenameSession { session_id },
+            value: current_title.clone().into(),
+            on_submit: InputAction::RenameSession {
+                session_id,
+                current: current_title,
+            },
             existing_branches: None,
             project_picker: None,
             program_picker: None,
@@ -2846,13 +2856,6 @@ impl App {
                 project_id,
                 section,
             } => {
-                if value.trim().is_empty() {
-                    self.ui_state.status_message = Some((
-                        "Session name cannot be empty".to_string(),
-                        Instant::now() + Duration::from_secs(3),
-                    ));
-                    return;
-                }
                 self.ui_state.modal = Modal::None;
                 // The Server field is authoritative when present; only fall back
                 // to deriving the backend from the project when it isn't shown.
@@ -2890,13 +2893,6 @@ impl App {
                 project_id,
                 parent_session_id,
             } => {
-                if value.trim().is_empty() {
-                    self.ui_state.status_message = Some((
-                        "Session name cannot be empty".to_string(),
-                        Instant::now() + Duration::from_secs(3),
-                    ));
-                    return;
-                }
                 self.ui_state.modal = Modal::None;
                 let backend_id = self.backend_of_project(project_id);
                 let Some(project_path) = self
@@ -2946,15 +2942,7 @@ impl App {
                 let workspace = self.active_workspace();
                 self.spawn_add_local_project(path, workspace);
             }
-            InputAction::RenameSession { session_id } => {
-                let new_title = value.trim().to_string();
-                if new_title.is_empty() {
-                    self.ui_state.status_message = Some((
-                        "Session name cannot be empty".to_string(),
-                        Instant::now() + Duration::from_secs(3),
-                    ));
-                    return;
-                }
+            InputAction::RenameSession { session_id, .. } => {
                 // Spawn the rename so a slow/degraded remote never blocks the
                 // event loop; `SessionMutationApplied` refreshes the view/tree
                 // and keeps the renamed session selected.
@@ -2962,7 +2950,11 @@ impl App {
                 let backend = self.backend_arc(backend_id);
                 let tx = self.event_loop.sender();
                 tokio::spawn(async move {
-                    let _ = backend.rename_session(session_id, new_title).await;
+                    // Judged by `judge_title` already, but the backend can
+                    // still refuse: a missing session, a transport failure,
+                    // or a remote whose title rule differs from this one.
+                    let result = backend.rename_session(session_id, value).await;
+                    report_failure(&tx, "rename session", result).await;
                     let _ = tx
                         .send(AppEvent::StateUpdate(StateUpdate::SessionMutationApplied {
                             backend_id: backend_id.0,
@@ -3249,13 +3241,8 @@ impl App {
                 let backend = self.backend_arc(backend_id);
                 let tx = self.event_loop.sender();
                 tokio::spawn(async move {
-                    if let Err(e) = backend.remove_project(project_id).await {
-                        let _ = tx
-                            .send(AppEvent::StateUpdate(StateUpdate::Error {
-                                message: format!("Failed to remove project: {e}"),
-                            }))
-                            .await;
-                    }
+                    let result = backend.remove_project(project_id).await;
+                    report_failure(&tx, "remove project", result).await;
                 });
             }
             ConfirmAction::AddRemoteServerAnyway { server } => {

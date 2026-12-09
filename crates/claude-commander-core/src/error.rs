@@ -55,6 +55,12 @@ pub enum SessionError {
     #[error("{0}")]
     InvalidMessage(#[from] claude_commander_protocol::message::MessageRejection),
 
+    /// A session title (on create, rename or edit) that breaks the shared title rule
+    /// ([`claude_commander_protocol::title::normalize_title`]). Its own
+    /// `Display` is already a sentence, so it is shown as-is.
+    #[error("{0}")]
+    InvalidTitle(#[from] claude_commander_protocol::title::TitleRejection),
+
     /// A multi-line or tabbed message for an agent whose program has not
     /// asked for bracketed paste, so a paste would reach it a line at a time,
     /// each line submitted. `title` is the session's. tmux before 3.7 cannot
@@ -219,6 +225,13 @@ impl From<crate::session::SetBaseRejection> for Error {
 impl From<claude_commander_protocol::message::MessageRejection> for Error {
     fn from(e: claude_commander_protocol::message::MessageRejection) -> Self {
         Error::Session(SessionError::InvalidMessage(e))
+    }
+}
+
+/// The same hop for a refused session title.
+impl From<claude_commander_protocol::title::TitleRejection> for Error {
+    fn from(e: claude_commander_protocol::title::TitleRejection) -> Self {
+        Error::Session(SessionError::InvalidTitle(e))
     }
 }
 

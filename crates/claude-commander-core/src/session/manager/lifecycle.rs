@@ -18,17 +18,18 @@ impl SessionManager {
     /// spinner. Call `finalize_session` in a background task to do the heavy
     /// git/tmux work.
     ///
-    /// When `base_branch` is `Some`, the worktree will be created against
-    /// that branch (existing local branch, or created from `origin/<branch>`
-    /// if only the remote tracking branch exists). When `None`, a new branch
-    /// is generated from `title` using the configured branch prefix.
+    /// When `branch` is `Some`, it is the session's own branch: the worktree
+    /// will be created against it (existing local branch, or created from
+    /// `origin/<branch>` if only the remote tracking branch exists). When
+    /// `None`, a branch is generated from `title` using the configured branch
+    /// prefix.
     #[instrument(skip(self))]
     pub async fn prepare_session(
         &self,
         project_id: &ProjectId,
         title: String,
         program: Option<String>,
-        base_branch: Option<String>,
+        branch: Option<String>,
     ) -> Result<SessionId> {
         let program = program.unwrap_or_else(|| self.config_store.read().default_session_program());
 
@@ -40,10 +41,7 @@ impl SessionManager {
                 .ok_or_else(|| SessionError::ProjectNotFound(project_id.to_string()))?;
         }
 
-        let branch_name = match base_branch {
-            Some(b) => b,
-            None => self.generate_branch_name(&title),
-        };
+        let branch_name = branch.unwrap_or_else(|| self.generate_branch_name(&title));
 
         let session = WorktreeSession::new_creating(*project_id, title, branch_name, program);
         let session_id = session.id;

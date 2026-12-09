@@ -22,6 +22,7 @@ use claude_commander_core::telemetry::FrontendInfo;
 use claude_commander_protocol::api::{CreateSessionOpts, ProjectInfo, SessionInfo};
 use claude_commander_protocol::message::normalize_message;
 use claude_commander_protocol::session::AgentState;
+use claude_commander_protocol::title::{TitleRejection, normalize_title};
 use claude_commander_viewmodel::resolve::match_projects;
 use rmcp::{
     ErrorData, ServerHandler,
@@ -34,7 +35,7 @@ use serde_json::Value;
 
 use super::backends::{Fleet, McpBackends, NoServer, Target, TimedOut, Write};
 use super::format;
-use super::input::{normalize_prompt, normalize_title};
+use super::input::normalize_prompt;
 use super::resolve::{
     Resolved, no_project_matches, resolve, resolve_confident, resolve_project_confident,
 };
@@ -109,8 +110,11 @@ pub struct CreateSessionArgs {
     pub project: String,
     /// What the new session's agent should do: its first prompt.
     pub prompt: String,
-    /// A short title for the session: one line, at most 100 characters. When
-    /// omitted, the first words of the prompt are used.
+    /// A short title for the session: one line of visible text, at most 100
+    /// characters, with no control, bidi or other invisible character (such
+    /// as a zero-width space). When omitted, or it is only whitespace, joiners
+    /// or invisible characters, the first words of the prompt are used; a
+    /// control character is refused even alone.
     #[serde(default)]
     pub title: Option<String>,
     /// The remote server to start it on, by name. Omit it for this machine.
@@ -581,14 +585,14 @@ impl CommanderMcp {
         answer(async {
             let prompt = normalize_prompt(&prompt)
                 .map_err(|r| text(format!("About the prompt: {r}"), None))?;
-            // An explicit title follows the title rules; an omitted (or blank)
-            // one is made from the prompt's first words below.
-            let title = title
-                .as_deref()
-                .filter(|t| !t.trim().is_empty())
-                .map(normalize_title)
-                .transpose()
-                .map_err(|r| text(r.to_string(), None))?;
+            // An explicit title follows the shared title rule, checked here
+            // before the fleet lookup (a server of this version or later
+            // checks it again in its `create_session`); an omitted one, or one
+            // the rule finds empty, is made from the prompt's first words below.
+            let title = match title.as_deref().map(normalize_title) {
+                None | Some(Err(TitleRejection::Empty)) => None,
+                Some(title) => Some(title.map_err(|r| text(r.to_string(), None))?),
+            };
             let fleet = self.fleet("look up projects").await?;
             let server = server.as_deref().map(str::trim).filter(|s| !s.is_empty());
             let target = fleet
@@ -1656,9 +1660,9 @@ mod tests {
         );
     }
 
-    /// create_session's prompt follows the message rules, and its title its
-    /// own: one line, no bidi controls, at most 100 characters. Nothing is
-    /// started for a refused one.
+    /// create_session's prompt follows the message rules, and its title the
+    /// shared title rule (`claude_commander_protocol::title::normalize_title`).
+    /// Nothing is started for a refused one.
     #[tokio::test]
     async fn create_session_refuses_a_bad_prompt_or_title() {
         let dir = TempDir::new().unwrap();
@@ -1699,7 +1703,7 @@ mod tests {
             two_lines.contains("The title contains a control"),
             "{two_lines}"
         );
-        let long = "t".repeat(crate::mcp::input::MAX_TITLE_CHARS + 1);
+        let long = "t".repeat(claude_commander_protocol::title::MAX_TITLE_CHARS + 1);
         let long = create_with("Fix it", Some(&long)).await;
         assert!(long.contains("The title is too long"), "{long}");
         let rlo = create_with("Fix it", Some("a\u{2067}b")).await;
@@ -2048,6 +2052,28 @@ mod tests {
         assert!(restart.contains("Did you mean"), "{restart}");
         assert!(buildbox.sent_messages().is_empty());
         assert!(buildbox.restarted_sessions().is_empty());
+    }
+
+    /// A title with nothing to read — blank, or only joiners or invisible
+    /// characters, which the title rule counts as empty — is taken as
+    /// omitted: the session is titled from the prompt, not refused.
+    #[tokio::test]
+    async fn create_session_titles_an_empty_title_from_the_prompt() {
+        let dir = TempDir::new().unwrap();
+        let buildbox = remote("buildbox", "webapp", &[]);
+        let mcp = fleet_with(
+            &dir,
+            &[],
+            &[("buildbox", buildbox.clone())],
+            McpAccess::Write,
+        );
+        for blank in ["  ", "\u{FE0F}", "\u{200D} \u{200D}", "\u{200B}"] {
+            let created = create_on(&mcp, Some("buildbox"), "webapp", Some(blank)).await;
+            assert_eq!(
+                created, "Started Look into the hung tmux server in webapp on buildbox.",
+                "{blank:?}"
+            );
+        }
     }
 
     /// `server` picks where create_session starts the session: a named remote

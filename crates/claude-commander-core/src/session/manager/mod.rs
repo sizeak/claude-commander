@@ -134,15 +134,8 @@ impl SessionManager {
     }
 
     /// Generate branch name from title
-    fn generate_branch_name(&self, title: &str) -> String {
-        let sanitized = self.sanitize_name(title);
-
-        let config = self.config_store.read();
-        if config.branch_prefix.is_empty() {
-            sanitized
-        } else {
-            format!("{}/{}", config.branch_prefix, sanitized)
-        }
+    pub(crate) fn generate_branch_name(&self, title: &str) -> String {
+        candidate_branch_name(title, &self.config_store.read().branch_prefix)
     }
 
     /// Sanitize a name for use as branch/directory name
@@ -194,8 +187,8 @@ pub fn sanitize_name(name: &str) -> String {
 }
 
 /// Compute the branch name a new session would target, given the user's typed
-/// title and the configured `branch_prefix`. Mirrors the logic in
-/// `SessionManager::generate_branch_name`, but as a free function so the new
+/// title and the configured `branch_prefix`: what
+/// `SessionManager::generate_branch_name` uses, as a free function so the new
 /// session dialog can preview the result without holding a `SessionManager`.
 pub fn candidate_branch_name(title: &str, branch_prefix: &str) -> String {
     let sanitized = sanitize_name(title);
