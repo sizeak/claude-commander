@@ -26,7 +26,7 @@ chrono = { version = "0.4", features = ["serde"] }
 # The session title's character allow-list (`title.rs`), by Unicode general
 # category. Already in both lockfiles, so no new crate is downloaded. This
 # crate asks for only the two Unicode tables the rule reads, of the seven
-# regex's `unicode` feature bundles (regex-1.13.2 Cargo.toml, `[features]`:
+# regex's `unicode` feature bundles (regex-1.12.4 Cargo.toml, `[features]`:
 # `unicode` = age, bool, case, gencat, perl, script, segment), so the cdylib
 # compiles the rest only if another of its dependencies asks for them.
 regex = { version = "1.12", default-features = false, features = [

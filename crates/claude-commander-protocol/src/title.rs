@@ -163,11 +163,12 @@ pub fn title_text(text: &str) -> String {
     title
 }
 
-/// `text` made a title of at most `max` characters, by [`title_text`]: cut
-/// first, then cleaned, so a cut through a subdivision flag drops its loose
-/// tags rather than leaving what the rule refuses.
+/// `text` made a title of at most `max` characters, by [`title_text`]:
+/// cleaned, so only kept characters count towards `max`, then cut, then
+/// cleaned again, so a cut through a subdivision flag drops its loose tags
+/// rather than leaving what the rule refuses.
 pub fn cut_title_text(text: &str, max: usize) -> String {
-    title_text(&text.chars().take(max).collect::<String>())
+    title_text(&title_text(text).chars().take(max).collect::<String>())
 }
 
 /// The session title to use for `raw` — trimmed, its spaces made plain
@@ -381,6 +382,22 @@ mod tests {
             format!("{england} release")
         );
         assert_eq!(title_text("❤\u{FE0F} fix"), "❤\u{FE0F} fix");
+    }
+
+    /// The cut counts only what is kept: refused characters ahead of it use
+    /// none of the budget, and a flag the cut goes through still loses its
+    /// loose tags.
+    #[test]
+    fn cut_title_text_spends_its_budget_on_kept_characters() {
+        let hidden = format!("{}{}", "\u{200B}".repeat(40), "a".repeat(20));
+        assert_eq!(cut_title_text(&hidden, 10), "a".repeat(10));
+        let england = "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}";
+        // The cut leaves the black flag and one tag; the tag goes, the flag
+        // (a character in its own right) stays.
+        assert_eq!(
+            cut_title_text(&format!("fix {england}"), 6),
+            "fix \u{1F3F4}"
+        );
     }
 
     /// An invisible character hides or disguises what a title says: a
